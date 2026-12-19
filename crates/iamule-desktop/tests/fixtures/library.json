@@ -1,0 +1,178 @@
+{
+  "models": [
+    {
+      "id": "qwen3-4b",
+      "label": "Qwen3-4B",
+      "role": "ladder",
+      "status": "listo",
+      "selected": true,
+      "selectable": true,
+      "note": "",
+      "needs_network": false,
+      "downloaded": {
+        "bytes": 3136726944,
+        "gib": 2.921,
+        "gb": 3.137
+      },
+      "total": {
+        "bytes": 3136726944,
+        "gib": 2.921,
+        "gb": 3.137
+      },
+      "percent": 100.0,
+      "pieces_disk": 0,
+      "pieces_total": 0,
+      "pieces_ram": 0,
+      "pieces_gpu": 0,
+      "free": {
+        "bytes": 214748364800,
+        "gib": 200.0,
+        "gb": 214.748
+      },
+      "choose": null,
+      "keep": null,
+      "need": null,
+      "reserve": null,
+      "files": [],
+      "memory": {
+        "bytes": 2600000000,
+        "gib": 2.421,
+        "gb": 2.6
+      },
+      "downloading": false,
+      "deletable": true
+    },
+    {
+      "id": "qwen3.5-0.8b",
+      "label": "Qwen3.5-0.8B",
+      "role": "library",
+      "status": "no disponible",
+      "selected": false,
+      "selectable": true,
+      "note": "chosen by hand: it is not on Auto's ladder",
+      "needs_network": false,
+      "downloaded": {
+        "bytes": 0,
+        "gib": 0.0,
+        "gb": 0.0
+      },
+      "total": {
+        "bytes": 532517120,
+        "gib": 0.496,
+        "gb": 0.533
+      },
+      "percent": 0.0,
+      "pieces_disk": 0,
+      "pieces_total": 0,
+      "pieces_ram": 0,
+      "pieces_gpu": 0,
+      "free": {
+        "bytes": 214748364800,
+        "gib": 200.0,
+        "gb": 214.748
+      },
+      "choose": null,
+      "keep": null,
+      "need": null,
+      "reserve": null,
+      "files": [],
+      "memory": {
+        "bytes": 560000000,
+        "gib": 0.522,
+        "gb": 0.56
+      },
+      "downloading": false,
+      "deletable": false
+    },
+    {
+      "id": "hy3",
+      "label": "Hy3",
+      "role": "library",
+      "status": "no disponible",
+      "selected": false,
+      "selectable": true,
+      "note": "needs the network: it is far larger than this PC's memory; it answers once enough nodes serve it",
+      "needs_network": true,
+      "downloaded": {
+        "bytes": 0,
+        "gib": 0.0,
+        "gb": 0.0
+      },
+      "total": {
+        "bytes": 193273528320,
+        "gib": 180.0,
+        "gb": 193.274
+      },
+      "percent": 0.0,
+      "pieces_disk": 0,
+      "pieces_total": 0,
+      "pieces_ram": 0,
+      "pieces_gpu": 0,
+      "free": {
+        "bytes": 214748364800,
+        "gib": 200.0,
+        "gb": 214.748
+      },
+      "choose": null,
+      "keep": null,
+      "need": null,
+      "reserve": null,
+      "files": [],
+      "memory": {
+        "bytes": 42949672960,
+        "gib": 40.0,
+        "gb": 42.95
+      },
+      "downloading": false,
+      "deletable": false
+    },
+    {
+      "id": "qwen3-0.6b",
+      "label": "Qwen3-0.6B",
+      "role": "draft",
+      "status": "listo",
+      "selected": false,
+      "selectable": false,
+      "note": "draft only: it does not change the network's model",
+      "needs_network": false,
+      "downloaded": {
+        "bytes": 639446688,
+        "gib": 0.596,
+        "gb": 0.639
+      },
+      "total": {
+        "bytes": 639446688,
+        "gib": 0.596,
+        "gb": 0.639
+      },
+      "percent": 100.0,
+      "pieces_disk": 0,
+      "pieces_total": 0,
+      "pieces_ram": 0,
+      "pieces_gpu": 0,
+      "free": {
+        "bytes": 214748364800,
+        "gib": 200.0,
+        "gb": 214.748
+      },
+      "choose": null,
+      "keep": null,
+      "need": null,
+      "reserve": null,
+      "files": [],
+      "memory": {
+        "bytes": 639446688,
+        "gib": 0.596,
+        "gb": 0.639
+      },
+      "downloading": false,
+      "deletable": false
+    }
+  ],
+  "selected": "qwen3-4b",
+  "download": {
+    "running": false,
+    "id": null,
+    "error": null
+  }
+}

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect width="64" height="64" rx="14" fill="#1a1d24"/>
+  <!-- Far ear (behind) -->
+  <path d="M33 22 L37 8 L40 12 L36 24 Z" fill="#2563eb"/>
+  <path d="M35 17 L37 10 L38 12 L36 19 Z" fill="#4f8cff"/>
+  <!-- Main head, near ear and neck -->
+  <path d="M23 23 L25 5 L30 11 L28 22 L37 25 L49 37 L49 42 L43 43 L34 39 L35 56 L15 56 L15 45 L22 24 Z" fill="#4f8cff"/>
+  <!-- Near ear inner facet -->
+  <path d="M25 9 L28 13 L26 21 L24 17 Z" fill="#2563eb"/>
+  <!-- Neck shadow facet -->
+  <path d="M15 56 L15 45 L22 24 L27 34 L32 40 L35 56 Z" fill="#2563eb"/>
+  <!-- Jaw facet -->
+  <path d="M34 39 L43 43 L37 42 L32 40 Z" fill="#2563eb"/>
+  <!-- Cybernetic circular eye -->
+  <circle cx="34" cy="30" r="4.5" fill="#2563eb"/>
+  <circle cx="34" cy="30" r="3" fill="#ffffff"/>
+  <!-- Nose dot / node -->
+  <circle cx="46" cy="40" r="1.5" fill="#ffffff"/>
+</svg>

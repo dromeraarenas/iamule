@@ -1,0 +1,4 @@
+# Link the C runtime statically so iamule.exe runs on a clean Windows install
+# (no Visual C++ Redistributable needed).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

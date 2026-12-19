@@ -1,0 +1,22 @@
+[package]
+name = "iamule-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+either = "1.19.0"
+futures = "0.3.34"
+# `rsa`: to read the keys of peers with RSA identities, as five of the six
+# Amino entry nodes have; without it every handshake with them fails.
+libp2p = { version = "0.57.1", features = ["tokio", "tcp", "quic", "noise", "yamux", "identify", "ping", "mdns", "macros", "request-response", "kad", "dns", "upnp", "autonat", "relay", "dcutr", "rsa"] }
+# One stream per chat question, so the answer flows back as it is written.
+libp2p-stream = "0.5.0-alpha"
+sha2 = "0.11.1"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1.44"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "test-util"] }

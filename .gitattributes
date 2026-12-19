@@ -1,0 +1,4 @@
+*.vocab binary
+packaging/unix/* text eol=lf
+packaging/windows/* text eol=crlf
+*.sh text eol=lf

@@ -1,0 +1,215 @@
+#!/bin/sh
+# Tests install.sh and uninstall.sh with a throwaway HOME whose name has spaces and
+# non-ASCII characters.
+#
+#   sh packaging/unix/test-install.sh /path/to/iamule
+set -u
+
+[ $# -eq 1 ] || { echo "usage: sh test-install.sh /path/to/iamule" >&2; exit 2; }
+binary=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+scripts=$(cd "$(dirname "$0")" && pwd)
+icons="$scripts/../../assets/icon"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+checks=0
+
+fail() {
+    echo "FAIL: $1"
+    [ $# -gt 1 ] && echo "  $2"
+    exit 1
+}
+check() { # name, command...
+    name="$1"
+    shift
+    "$@" || fail "$name"
+    checks=$((checks + 1))
+}
+
+HOME="$work/a b ñ"
+export HOME
+unset XDG_DATA_HOME XDG_CONFIG_HOME
+mkdir -p "$HOME"
+base_path="$PATH"
+
+# The "archive": binary and scripts side by side.
+archive="$work/archive"
+mkdir -p "$archive"
+cp "$binary" "$archive/iamule"
+cp "$scripts/install.sh" "$scripts/uninstall.sh" "$archive/"
+chmod +x "$archive/iamule"
+pack_icons() {
+    mkdir -p "$archive/icons"
+    cp "$icons/png"/iamule-*.png "$icons/iamule.svg" "$archive/icons/" || fail packs_the_icons
+}
+pack_icons
+
+case "$(uname -s)" in
+    Darwin) bin_dir="$HOME/Library/Application Support/IAMule/bin" ;;
+    *) bin_dir="$HOME/.local/share/iamule/bin" ;;
+esac
+config="$HOME/.config/iamule"
+case "$(uname -s)" in
+    Darwin) models_default="$HOME/Library/Application Support/IAMule/models" ;;
+    *) models_default="$HOME/.local/share/iamule/models" ;;
+esac
+
+installed() { [ -x "$bin_dir/iamule" ] && [ -f "$bin_dir/uninstall.sh" ] && [ -L "$HOME/.local/bin/iamule" ]; }
+runs_link() { "$HOME/.local/bin/iamule" --version >/dev/null; }
+marks() { grep -c '>>> IAMule >>>' "$HOME/.profile"; }
+one_mark() { [ "$(marks)" = 1 ]; }
+no_profile_touched() { [ ! -e "$HOME/.profile" ] && [ ! -e "$HOME/.bashrc" ]; }
+desktop_opens_panel() {
+    if [ "$(uname -s)" = Linux ]; then
+        grep -q 'ui --open' "$HOME/.local/share/applications/iamule.desktop"
+    else
+        grep -q 'ui --open' "$HOME/Applications/IAMule.command"
+    fi
+}
+pointer_is() { [ "$(cat "$config/models-dir.txt")" = "$1" ]; }
+the_icons_installed() {
+    [ "$(uname -s)" != Linux ] && return 0
+    [ -f "$HOME/.local/share/icons/hicolor/16x16/apps/iamule.png" ] &&
+    [ -f "$HOME/.local/share/icons/hicolor/512x512/apps/iamule.png" ] &&
+    [ -f "$HOME/.local/share/icons/hicolor/scalable/apps/iamule.svg" ] &&
+    grep -q '^Icon=iamule$' "$HOME/.local/share/applications/iamule.desktop"
+}
+the_entry_has_no_icon() {
+    [ "$(uname -s)" != Linux ] && return 0
+    ! grep -q 'Icon=' "$HOME/.local/share/applications/iamule.desktop"
+}
+the_icons_uninstalled() {
+    [ "$(uname -s)" != Linux ] && return 0
+    [ -z "$(find "$HOME/.local/share/icons/hicolor" -name 'iamule.*' 2>/dev/null)" ]
+}
+adopted() {
+    pointer_is "$archive/models" &&
+        [ "$("$bin_dir/iamule" models --dir)" = "$archive/models" ] &&
+        [ -f "$archive/models/Qwen3-4B-Q4_K_M/pieces/x" ]
+}
+kept_after_uninstall() {
+    [ ! -e "$bin_dir" ] && [ ! -e "$HOME/.local/bin/iamule" ] &&
+        [ -f "$models_default/Qwen3-0.6B-Q8_0.gguf" ] && [ -f "$config/identity.key" ] &&
+        ! grep -q 'IAMule' "$HOME/.profile" &&
+        grep -q 'export EDITOR=vi' "$HOME/.profile" && grep -q 'alias ll=' "$HOME/.profile"
+}
+
+printf '%s\n' 'export EDITOR=vi' > "$HOME/.profile"
+printf '%s\n' "alias ll='ls -l'" >> "$HOME/.profile"
+sh "$archive/install.sh" >"$work/out1" 2>&1 || { cat "$work/out1"; fail installs_the_binary_the_uninstaller_and_the_link; }
+check installs_the_binary_the_uninstaller_and_the_link installed
+check the_link_runs_the_installed_binary runs_link
+sh "$archive/install.sh" >/dev/null 2>&1
+check the_profile_gets_the_path_block_once one_mark
+
+# A PATH that already has ~/.local/bin leaves the profiles alone.
+saved_home="$HOME"
+HOME="$work/second home"
+mkdir -p "$HOME/.local/bin"
+PATH="$HOME/.local/bin:$base_path" sh "$archive/install.sh" >/dev/null 2>&1
+check a_path_that_already_has_local_bin_is_left_alone no_profile_touched
+HOME="$saved_home"
+
+check the_desktop_entry_opens_the_panel desktop_opens_panel
+check the_icons_are_installed the_icons_installed
+
+# Without icons in the archive: install succeeds and entry has no Icon=.
+rm -rf "$archive/icons"
+sh "$archive/install.sh" >/dev/null 2>&1
+check without_icons_in_the_archive_the_entry_has_no_icon the_entry_has_no_icon
+pack_icons
+
+# With the app in the archive: it is copied and the entry runs it. A script that ends at
+# once plays the app (the uninstaller also asks it to --quit).
+printf '#!/bin/sh\nexit 0\n' > "$archive/iamule-app"
+chmod +x "$archive/iamule-app"
+sh "$archive/install.sh" >/dev/null 2>&1
+desktop_runs_app() {
+    if [ "$(uname -s)" = Linux ]; then
+        grep -q "iamule-app\"\$" "$HOME/.local/share/applications/iamule.desktop" &&
+            ! grep -q 'ui --open' "$HOME/.local/share/applications/iamule.desktop"
+    else
+        grep -q 'iamule-app"$' "$HOME/Applications/IAMule.command"
+    fi
+}
+check copies_iamule_app_when_it_is_in_the_archive test -x "$bin_dir/iamule-app"
+check the_desktop_entry_runs_the_app desktop_runs_app
+rm -f "$archive/iamule-app" "$bin_dir/iamule-app"
+sh "$archive/install.sh" >/dev/null 2>&1
+check without_the_app_the_desktop_entry_runs_the_panel desktop_opens_panel
+
+# The GPU libraries travel in two folders; a reinstall leaves nothing of the old ones.
+mkdir -p "$archive/cuda" "$archive/ggml" "$bin_dir/ggml"
+echo a > "$archive/cuda/a.so"
+echo b > "$archive/ggml/b.so"
+echo old > "$bin_dir/ggml/old.so"
+sh "$archive/install.sh" >/dev/null 2>&1
+check copies_the_gpu_folders sh -c '[ -f "$1/cuda/a.so" ] && [ -f "$1/ggml/b.so" ]' _ "$bin_dir"
+check a_reinstall_leaves_no_stale_gpu_library test ! -e "$bin_dir/ggml/old.so"
+
+# Models next to the installer are adopted by pointer, never moved.
+mkdir -p "$archive/models/Qwen3-4B-Q4_K_M/pieces"
+echo data > "$archive/models/Qwen3-4B-Q4_K_M/pieces/x"
+rm -f "$config/models-dir.txt"
+sh "$archive/install.sh" >/dev/null 2>&1
+check models_next_to_the_installer_are_adopted_by_pointer adopted
+
+sh "$archive/install.sh" --models-dir "$work/my models" >/dev/null 2>&1
+check an_explicit_models_dir_is_written_to_the_pointer pointer_is "$work/my models"
+
+# Uninstall keeps models and configuration, and the rest of the profile.
+rm -f "$config/models-dir.txt"
+echo key > "$config/identity.key"
+mkdir -p "$models_default"
+echo model > "$models_default/Qwen3-0.6B-Q8_0.gguf"
+sh "$bin_dir/uninstall.sh" >/dev/null 2>&1 || fail uninstall_keeps_the_models_and_the_config "uninstall.sh failed"
+check uninstall_keeps_the_models_and_the_config kept_after_uninstall
+check uninstall_removes_the_icons the_icons_uninstalled
+
+# --purge-models: no models next to the installer now, so none is adopted again.
+rm -rf "$archive/models"
+sh "$archive/install.sh" >/dev/null 2>&1
+sh "$bin_dir/uninstall.sh" --purge-models >/dev/null 2>&1 || fail uninstall_with_purge_removes_the_models "uninstall.sh failed"
+check uninstall_with_purge_removes_the_models test ! -e "$models_default/Qwen3-0.6B-Q8_0.gguf"
+
+# Profiles of the user: no final newline, a symlinked one, and a block that is not closed.
+HOME="$work/profiles"
+mkdir -p "$HOME/dots"
+printf '%s' 'export X=1' > "$HOME/.profile"
+printf '%s\n' 'export Z=1' > "$HOME/dots/zshrc"
+ln -s "$HOME/dots/zshrc" "$HOME/.zshrc"
+sh "$archive/install.sh" >/dev/null 2>&1
+check_block_on_its_own_line() {
+    grep -q '^export X=1$' "$HOME/.profile" && grep -q '^# >>> IAMule >>>$' "$HOME/.profile"
+}
+check a_profile_without_final_newline_keeps_its_last_line check_block_on_its_own_line
+sh "$archive/uninstall.sh" >/dev/null 2>&1
+clean_profiles() {
+    ! grep -q 'IAMule' "$HOME/.profile" "$HOME/dots/zshrc" && grep -q '^export X=1$' "$HOME/.profile" &&
+        [ -L "$HOME/.zshrc" ] && grep -q '^export Z=1$' "$HOME/dots/zshrc"
+}
+check uninstall_cleans_profiles_and_keeps_symlinks clean_profiles
+
+printf '%s\n' 'export A=1' '# >>> IAMule >>>' 'export B=2' > "$HOME/.profile"
+cp "$HOME/.profile" "$work/unclosed"
+sh "$archive/uninstall.sh" >/dev/null 2>&1
+check a_profile_with_an_unclosed_block_is_left_untouched cmp -s "$HOME/.profile" "$work/unclosed"
+HOME="$saved_home"
+
+# Refusals.
+mkdir -p "$work/fake"
+printf '#!/bin/sh\necho MINGW64_NT-10.0\n' > "$work/fake/uname"
+chmod +x "$work/fake/uname"
+refused=$(PATH="$work/fake:$base_path" sh "$archive/install.sh" 2>&1)
+status=$?
+check an_unsupported_system_is_refused sh -c '[ "$1" -eq 1 ] && printf "%s" "$2" | grep -q "unsupported system"' _ "$status" "$refused"
+
+broken="$work/broken"
+mkdir -p "$broken"
+printf '#!/bin/sh\nexit 1\n' > "$broken/iamule"
+chmod +x "$broken/iamule"
+cp "$scripts/install.sh" "$broken/"
+sh "$broken/install.sh" >/dev/null 2>&1
+status=$?
+check a_binary_that_does_not_run_is_refused test "$status" -eq 1
+
+echo "PASS: $checks checks"

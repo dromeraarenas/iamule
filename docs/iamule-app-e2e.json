@@ -1,0 +1,419 @@
+﻿{
+    "model":  {
+                  "chosen":  "qwen3-4b",
+                  "ladder":  [
+                                 {
+                                     "id":  "glm-4.7-flash",
+                                     "need":  {
+                                                  "bytes":  17864235520,
+                                                  "gib":  16.637,
+                                                  "gb":  17.864
+                                              },
+                                     "need_gib":  16.637,
+                                     "reserve":  {
+                                                     "bytes":  2765474146,
+                                                     "gib":  2.576,
+                                                     "gb":  2.765
+                                                 },
+                                     "reserve_gib":  2.576
+                                 },
+                                 {
+                                     "id":  "qwen3-14b",
+                                     "need":  {
+                                                  "bytes":  7920066560,
+                                                  "gib":  7.376,
+                                                  "gb":  7.92
+                                              },
+                                     "need_gib":  7.376,
+                                     "reserve":  {
+                                                     "bytes":  6289999454,
+                                                     "gib":  5.858,
+                                                     "gb":  6.29
+                                                 },
+                                     "reserve_gib":  5.858
+                                 },
+                                 {
+                                     "id":  "qwen3-4b",
+                                     "need":  {
+                                                  "bytes":  2172248064,
+                                                  "gib":  2.023,
+                                                  "gb":  2.172
+                                              },
+                                     "need_gib":  2.023,
+                                     "reserve":  {
+                                                     "bytes":  5264912478,
+                                                     "gib":  4.903,
+                                                     "gb":  5.265
+                                                 },
+                                     "reserve_gib":  4.903
+                                 }
+                             ]
+              },
+    "nodes":  {
+                  "local":  {
+                                "peer":  "12D3KooWFF6L3ifu3fAHnjGBiLemKViNeXjS4Cz87AbYVf9VLpRh",
+                                "device":  "unknown",
+                                "ram":  {
+                                            "total":  {
+                                                          "bytes":  17091149824,
+                                                          "gib":  15.917,
+                                                          "gb":  17.091
+                                                      },
+                                            "free":  {
+                                                         "bytes":  5355270144,
+                                                         "gib":  4.987,
+                                                         "gb":  5.355
+                                                     },
+                                            "own":  {
+                                                        "bytes":  9760768,
+                                                        "gib":  0.009,
+                                                        "gb":  0.01
+                                                    },
+                                            "disk_free":  {
+                                                              "bytes":  1035252498432,
+                                                              "gib":  964.154,
+                                                              "gb":  1035.252
+                                                          },
+                                            "offered":  {
+                                                            "bytes":  0,
+                                                            "gib":  0.0,
+                                                            "gb":  0.0
+                                                        }
+                                        },
+                                "gpu":  null,
+                                "caches":  null,
+                                "layers":  [
+                                               {
+                                                   "model":  "Qwen3-4B-Q4_K_M.gguf",
+                                                   "tramos":  [
+                                                                  {
+                                                                      "tramo":  "0..8",
+                                                                      "experts":  "0..0",
+                                                                      "trunk":  true,
+                                                                      "on_gpu":  false
+                                                                  }
+                                                              ],
+                                                   "disk":  [
+                                                                "8..36"
+                                                            ],
+                                                   "taking":  [
+
+                                                              ],
+                                                   "disk_taking":  [
+
+                                                                   ]
+                                               }
+                                           ],
+                                "rtt_ms":  null,
+                                "link":  null,
+                                "layer_micros":  4374
+                            },
+                  "peers":  [
+
+                            ]
+              },
+    "models":  [
+                   {
+                       "id":  "glm-4.7-flash",
+                       "pieces":  {
+                                      "count":  0,
+                                      "total":  2991,
+                                      "bytes":  {
+                                                    "bytes":  0,
+                                                    "gib":  0.0,
+                                                    "gb":  0.0
+                                                },
+                                      "total_bytes":  {
+                                                          "bytes":  17864235520,
+                                                          "gib":  16.637,
+                                                          "gb":  17.864
+                                                      },
+                                      "percent":  0.0
+                                  },
+                       "downloaded":  {
+                                          "count":  0,
+                                          "total":  3,
+                                          "bytes":  {
+                                                        "bytes":  0,
+                                                        "gib":  0.0,
+                                                        "gb":  0.0
+                                                    },
+                                          "total_bytes":  {
+                                                              "bytes":  1746258274,
+                                                              "gib":  1.626,
+                                                              "gb":  1.746
+                                                          },
+                                          "percent":  0.0
+                                      },
+                       "error":  null,
+                       "needed":  [
+                                      [
+                                          "GLM-4.7-Flash-tokenizer.json",
+                                          20217442,
+                                          false
+                                      ],
+                                      [
+                                          "glm-4.7-flash ends",
+                                          438628352,
+                                          false
+                                      ],
+                                      [
+                                          "glm-4.7-flash mtp",
+                                          1287412480,
+                                          false
+                                      ]
+                                  ]
+                   },
+                   {
+                       "id":  "qwen3-14b",
+                       "pieces":  {
+                                      "count":  0,
+                                      "total":  40,
+                                      "bytes":  {
+                                                    "bytes":  0,
+                                                    "gib":  0.0,
+                                                    "gb":  0.0
+                                                },
+                                      "total_bytes":  {
+                                                          "bytes":  7920066560,
+                                                          "gib":  7.376,
+                                                          "gb":  7.92
+                                                      },
+                                      "percent":  0.0
+                                  },
+                       "downloaded":  {
+                                          "count":  2,
+                                          "total":  3,
+                                          "bytes":  {
+                                                        "bytes":  650869342,
+                                                        "gib":  0.606,
+                                                        "gb":  0.651
+                                                    },
+                                          "total_bytes":  {
+                                                              "bytes":  1726596702,
+                                                              "gib":  1.608,
+                                                              "gb":  1.727
+                                                          },
+                                          "percent":  37.7
+                                      },
+                       "error":  null,
+                       "needed":  [
+                                      [
+                                          "tokenizer.json",
+                                          11422654,
+                                          true
+                                      ],
+                                      [
+                                          "Qwen3-0.6B-Q8_0.gguf",
+                                          639446688,
+                                          true
+                                      ],
+                                      [
+                                          "qwen3-14b ends",
+                                          1075727360,
+                                          false
+                                      ]
+                                  ]
+                   },
+                   {
+                       "id":  "qwen3-4b",
+                       "pieces":  {
+                                      "count":  36,
+                                      "total":  36,
+                                      "bytes":  {
+                                                    "bytes":  2172248064,
+                                                    "gib":  2.023,
+                                                    "gb":  2.172
+                                                },
+                                      "total_bytes":  {
+                                                          "bytes":  2172248064,
+                                                          "gib":  2.023,
+                                                          "gb":  2.172
+                                                      },
+                                      "percent":  100.0
+                                  },
+                       "downloaded":  {
+                                          "count":  3,
+                                          "total":  3,
+                                          "bytes":  {
+                                                        "bytes":  969945182,
+                                                        "gib":  0.903,
+                                                        "gb":  0.97
+                                                    },
+                                          "total_bytes":  {
+                                                              "bytes":  969945182,
+                                                              "gib":  0.903,
+                                                              "gb":  0.97
+                                                          },
+                                          "percent":  100.0
+                                      },
+                       "error":  null,
+                       "needed":  [
+                                      [
+                                          "tokenizer.json",
+                                          11422654,
+                                          true
+                                      ],
+                                      [
+                                          "Qwen3-0.6B-Q8_0.gguf",
+                                          639446688,
+                                          true
+                                      ],
+                                      [
+                                          "qwen3-4b ends",
+                                          319075840,
+                                          true
+                                      ]
+                                  ]
+                   }
+               ],
+    "downloads":  {
+                      "queued":  {
+                                     "count":  4,
+                                     "total":  7,
+                                     "bytes":  {
+                                                   "bytes":  2821985634,
+                                                   "gib":  2.628,
+                                                   "gb":  2.822
+                                               },
+                                     "total_bytes":  {
+                                                         "bytes":  3791930816,
+                                                         "gib":  3.532,
+                                                         "gb":  3.792
+                                                     },
+                                     "percent":  74.4
+                                 },
+                      "downloading":  {
+                                          "count":  0,
+                                          "total":  0,
+                                          "bytes":  {
+                                                        "bytes":  0,
+                                                        "gib":  0.0,
+                                                        "gb":  0.0
+                                                    },
+                                          "total_bytes":  {
+                                                              "bytes":  0,
+                                                              "gib":  0.0,
+                                                              "gb":  0.0
+                                                          },
+                                          "percent":  0.0
+                                      },
+                      "done":  {
+                                   "count":  3,
+                                   "total":  7,
+                                   "bytes":  {
+                                                 "bytes":  969945182,
+                                                 "gib":  0.903,
+                                                 "gb":  0.97
+                                             },
+                                   "total_bytes":  {
+                                                       "bytes":  3791930816,
+                                                       "gib":  3.532,
+                                                       "gb":  3.792
+                                                   },
+                                   "percent":  25.6
+                               },
+                      "failed":  {
+                                     "count":  0,
+                                     "total":  0,
+                                     "bytes":  {
+                                                   "bytes":  0,
+                                                   "gib":  0.0,
+                                                   "gb":  0.0
+                                               },
+                                     "total_bytes":  {
+                                                         "bytes":  0,
+                                                         "gib":  0.0,
+                                                         "gb":  0.0
+                                                     },
+                                     "percent":  0.0
+                                 },
+                      "note":  "downloading and failed only exist during a download; they are reported as 0"
+                  },
+    "contribution":  {
+                         "requests_local":  4,
+                         "turns_for_peers":  3,
+                         "bytes_shared":  {
+                                              "bytes":  0,
+                                              "gib":  0.0,
+                                              "gb":  0.0
+                                          },
+                         "layers":  8,
+                         "pieces":  36,
+                         "bytes":  {
+                                       "bytes":  2172248064,
+                                       "gib":  2.023,
+                                       "gb":  2.172
+                                   },
+                         "node_status_at":  1796493499
+                     },
+    "credits":  {
+                    "value":  50.0,
+                    "formula":  "2 por turno atendido a otros + 1 por capa servida + 1 por pieza guardada",
+                    "note":  "estimaciÃ³n local; M3 no activo, sin economÃ­a P2P ni crÃ©dito canjeable"
+                },
+    "clients":  [
+                    {
+                        "kind":  "openai-api",
+                        "endpoint":  "/v1/chat/completions",
+                        "last_seen":  1796493492,
+                        "requests":  4
+                    }
+                ],
+    "models_dir":  {
+                       "path":  "D:\\apps\\iamule\\models",
+                       "source":  "env"
+                   },
+    "network":  [
+                    {
+                        "name":  "Qwen3-4B-Q4_K_M.gguf",
+                        "id":  "qwen3-4b",
+                        "layers":  36,
+                        "covered":  36,
+                        "state":  "ready",
+                        "tokens_per_second":  0.3592129500579051,
+                        "nodes":  [
+                                      {
+                                          "peer":  "12D3KooWPqysFdm3qGttUFkVeAGDCDGHLGuBhCZuC9uCMcSHEyzn",
+                                          "local":  true,
+                                          "serving":  [
+                                                          [
+                                                              0,
+                                                              8
+                                                          ]
+                                                      ],
+                                          "disk":  [
+                                                       [
+                                                           8,
+                                                           36
+                                                       ]
+                                                   ],
+                                          "loading":  [
+
+                                                      ],
+                                          "layer_micros":  4374
+                                      }
+                                  ]
+                    }
+                ],
+    "votes":  [
+                  {
+                      "peer":  "12D3KooWPqysFdm3qGttUFkVeAGDCDGHLGuBhCZuC9uCMcSHEyzn",
+                      "local":  true,
+                      "model":  "Qwen3-4B-Q4_K_M.gguf",
+                      "offer":  {
+                                    "bytes":  4928307200,
+                                    "gib":  4.59,
+                                    "gb":  4.928
+                                },
+                      "ram":  {
+                                  "bytes":  4928307200,
+                                  "gib":  4.59,
+                                  "gb":  4.928
+                              },
+                      "accepts":  [
+                                      "qwen3-4b"
+                                  ]
+                  }
+              ]
+}

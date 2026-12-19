@@ -1,0 +1,338 @@
+{
+  "llama_cpp_release": "b12503",
+  "binary": "llama-b12503-bin-win-cpu-x64.zip",
+  "server": "llama-server -m models/GLM-4.7-Flash-first4.gguf --port 8090 -c 512 -np 1",
+  "request": {
+    "n_predict": 8,
+    "temperature": 0,
+    "n_probs": 5,
+    "cache_prompt": false
+  },
+  "probabilities": "exp of the server's top_logprobs at the first generated step: the softmax of the raw logits over the whole vocabulary (post_sampling_probs false), not affected by the sampler chain or temperature",
+  "prompts": [
+    {
+      "name": "chat",
+      "text": "[gMASK]<sop><|user|>Hola<|assistant|></think>",
+      "ids": [
+        154822,
+        154824,
+        154827,
+        67518,
+        154828,
+        154842
+      ],
+      "top5": [
+        [
+          262,
+          0.476193
+        ],
+        [
+          39649,
+          0.045829
+        ],
+        [
+          14797,
+          0.040865
+        ],
+        [
+          256,
+          0.032734
+        ],
+        [
+          2328,
+          0.014743
+        ]
+      ],
+      "greedy": [
+        262,
+        8685,
+        112857,
+        3374,
+        2187,
+        555,
+        3374,
+        664
+      ],
+      "greedy_logprobs": [
+        -0.741932,
+        -2.007562,
+        -3.02825,
+        -1.288212,
+        -4.053432,
+        -1.115336,
+        -0.951959,
+        -1.820027
+      ],
+      "flash_attn_off": {
+        "top5": [
+          [
+            262,
+            0.461992
+          ],
+          [
+            39649,
+            0.045819
+          ],
+          [
+            14797,
+            0.040622
+          ],
+          [
+            256,
+            0.035006
+          ],
+          [
+            2328,
+            0.014706
+          ]
+        ],
+        "greedy": [
+          262,
+          8685,
+          112857,
+          1060,
+          26186,
+          22061,
+          15853,
+          53686
+        ]
+      }
+    },
+    {
+      "name": "english",
+      "text": "The quick brown fox jumps over the lazy dog while the farmer watches from the old wooden porch, wondering whether the rain will come before the harvest is finished.",
+      "ids": [
+        785,
+        3974,
+        13867,
+        38627,
+        34041,
+        916,
+        279,
+        15666,
+        5562,
+        1393,
+        279,
+        36216,
+        31627,
+        504,
+        279,
+        2310,
+        22303,
+        44388,
+        11,
+        20252,
+        3425,
+        279,
+        11169,
+        686,
+        2525,
+        1573,
+        279,
+        23364,
+        374,
+        8059,
+        13
+      ],
+      "top5": [
+        [
+          26186,
+          0.81427
+        ],
+        [
+          25794,
+          0.03743
+        ],
+        [
+          20072,
+          0.003706
+        ],
+        [
+          68372,
+          0.003145
+        ],
+        [
+          64565,
+          0.001422
+        ]
+      ],
+      "greedy": [
+        26186,
+        27182,
+        7451,
+        6274,
+        26186,
+        22061,
+        2683,
+        26
+      ],
+      "greedy_logprobs": [
+        -0.205463,
+        -1.873055,
+        -2.236456,
+        -0.21916,
+        -0.189638,
+        -2.671921,
+        -2.6065,
+        -1.957644
+      ],
+      "flash_attn_off": {
+        "top5": [
+          [
+            26186,
+            0.835568
+          ],
+          [
+            25794,
+            0.037853
+          ],
+          [
+            20072,
+            0.003281
+          ],
+          [
+            68372,
+            0.002061
+          ],
+          [
+            143860,
+            0.001294
+          ]
+        ],
+        "greedy": [
+          26186,
+          27182,
+          7451,
+          6274,
+          26186,
+          22061,
+          2683,
+          26
+        ]
+      }
+    },
+    {
+      "name": "spanish",
+      "text": "The first 40 tokens of: En un lugar de la Mancha, de cuyo nombre no quiero acordarme, no ha mucho tiempo que vivia un hidalgo de los de lanza en astillero, ...",
+      "ids": [
+        1702,
+        650,
+        33737,
+        409,
+        1187,
+        2363,
+        6447,
+        11,
+        409,
+        145127,
+        12730,
+        902,
+        90950,
+        138761,
+        73286,
+        11,
+        902,
+        6386,
+        41580,
+        28639,
+        1709,
+        17923,
+        7431,
+        650,
+        305,
+        25799,
+        3346,
+        409,
+        2478,
+        409,
+        326,
+        26381,
+        662,
+        11757,
+        483,
+        2328,
+        11,
+        993,
+        17895,
+        67344
+      ],
+      "top5": [
+        [
+          26186,
+          0.273272
+        ],
+        [
+          25794,
+          0.206395
+        ],
+        [
+          394,
+          0.178822
+        ],
+        [
+          90600,
+          0.105833
+        ],
+        [
+          10204,
+          0.065921
+        ]
+      ],
+      "greedy": [
+        26186,
+        7875,
+        6274,
+        51049,
+        25794,
+        26186,
+        3778,
+        2791
+      ],
+      "greedy_logprobs": [
+        -1.297289,
+        -1.414992,
+        -0.880331,
+        -0.878832,
+        -0.669686,
+        -0.253609,
+        -2.692341,
+        -0.77343
+      ],
+      "flash_attn_off": {
+        "top5": [
+          [
+            26186,
+            0.306585
+          ],
+          [
+            25794,
+            0.222984
+          ],
+          [
+            394,
+            0.139622
+          ],
+          [
+            90600,
+            0.115502
+          ],
+          [
+            10204,
+            0.057827
+          ]
+        ],
+        "greedy": [
+          26186,
+          7875,
+          6274,
+          51049,
+          25794,
+          26186,
+          3778,
+          2791
+        ]
+      }
+    }
+  ],
+  "flash_attn_off": "The same requests to the same release started with -fa off (the results above come from the default, -fa auto, which therefore used flash attention). Not compared by the test: they show how far llama.cpp moves on this truncated model from its own way of computing attention."
+}

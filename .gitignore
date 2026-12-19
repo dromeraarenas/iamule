@@ -1,0 +1,23 @@
+# build
+/target
+/target-*
+/dist
+# modelos
+/models
+*.gguf
+*.safetensors
+*.prefetch
+*.verified
+*.part
+# local, agentes y bucle
+CLAUDE.local.md
+.claude/settings.local.json
+/scripts/
+/REVIEW_RESULT.txt
+/HANDOFF.md
+/iamule-report.txt
+# logs
+*.log
+# python
+__pycache__/
+*.pyc

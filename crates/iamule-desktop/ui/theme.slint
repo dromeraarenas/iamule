@@ -1,0 +1,39 @@
+﻿import { Palette } from "std-widgets.slint";
+
+// Colors of the app. `mode` is "dark", "light" or "system"; the window sets it.
+export global Theme {
+    in-out property <string> mode: "dark";
+    out property <bool> dark: mode == "dark" || (mode == "system" && Palette.color-scheme == ColorScheme.dark);
+    out property <color> background: dark ? #111318 : #f5f6f8;
+    out property <color> surface: dark ? #1a1d24 : #ffffff;
+    out property <color> sidebar: dark ? #0c0e12 : #e9ebf0;
+    out property <color> text: dark ? #e6e8ee : #1b1d22;
+    out property <color> muted: dark ? #8b90a0 : #5c6170;
+    out property <color> accent: dark ? #4f8cff : #2563eb;
+    out property <color> accent-text: dark ? #cfe0ff : #1d4ed8;
+    out property <color> on-accent: dark ? #0b1220 : #ffffff;
+    out property <color> border: dark ? #2a2e38 : #d5d8e0;
+    out property <color> hover: dark ? #1f232c : #dde0e8;
+    out property <color> overlay: #000000a0;
+    out property <color> ok: dark ? #4ade80 : #15803d;
+    out property <color> warn: dark ? #fbbf24 : #b45309;
+    out property <color> bad: dark ? #fb7185 : #b91c1c;
+    out property <length> space-xs: 4px;
+    out property <length> space-s: 8px;
+    out property <length> space-m: 12px;
+    out property <length> space-l: 16px;
+    out property <length> space-xl: 24px;
+    out property <length> radius-s: 4px;
+    out property <length> radius-m: 8px;
+    out property <length> radius-l: 12px;
+    out property <length> font-small: 12px;
+    out property <length> font-body: 14px;
+    out property <length> font-title: 18px;
+    out property <length> font-hero: 24px;
+    out property <string> font-family: "system-ui, sans-serif";
+    out property <length> shadow-blur: 18px;
+    out property <color> shadow-color: #00000066;
+    out property <float> loading-opacity: 0.72;
+    out property <float> disabled-opacity: 0.45;
+}
+

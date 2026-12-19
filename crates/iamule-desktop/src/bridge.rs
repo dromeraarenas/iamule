@@ -1,0 +1,464 @@
+//! Puts what the view says into the models of the window, in place: a row that
+//! did not change is not touched, so the lists neither flicker nor lose their scroll.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use slint::{Model, ModelRc, SharedString, VecModel};
+
+use crate::agent_config::{self, ConfigKind};
+use crate::agents::{AgentsReply, Entry};
+use crate::client::Fetch;
+use crate::library::Library;
+use crate::session::ChatSession;
+use crate::status::Status;
+use crate::view::{self, BusyKind, SegmentKind, StateKind};
+use crate::{
+    ActivityRow, AgentRow, AppWindow, CatalogueRow, ChatMessageRow, ChatRow, KeyValue, ModelRow,
+    NodeRow, PeerRow, SegmentRow, VoteRow,
+};
+
+/// What the window says when the API does not give a status.
+pub const STARTING: &str = "Arrancando…";
+pub const NO_DATA: &str = "Sin datos: el nodo no está en marcha.";
+
+/// Makes `model` hold `rows`: rows that are equal stay as they are, the ones that
+/// changed are replaced, and the model grows or shrinks at the end.
+pub fn sync_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    let current = model.row_count();
+    for (index, row) in rows.iter().enumerate() {
+        if index >= current {
+            model.push(row.clone());
+        } else if model.row_data(index).as_ref() != Some(row) {
+            model.set_row_data(index, row.clone());
+        }
+    }
+    while model.row_count() > rows.len() {
+        model.remove(model.row_count() - 1);
+    }
+}
+
+/// The models the window reads, kept to update them in place.
+pub struct Models {
+    peers: Rc<VecModel<PeerRow>>,
+    traffic: Rc<VecModel<KeyValue>>,
+    models: Rc<VecModel<ModelRow>>,
+    catalogue: Rc<VecModel<CatalogueRow>>,
+    /// The last catalogue the API gave: the Downloads screen lists its models too.
+    library: RefCell<Option<Library>>,
+    nodes: Rc<VecModel<NodeRow>>,
+    segments: Rc<VecModel<SegmentRow>>,
+    votes: Rc<VecModel<VoteRow>>,
+    downloads: Rc<VecModel<KeyValue>>,
+    credits: Rc<VecModel<KeyValue>>,
+    agents: Rc<VecModel<AgentRow>>,
+    activity: Rc<VecModel<ActivityRow>>,
+    model_options: Rc<VecModel<SharedString>>,
+    chats: Rc<VecModel<ChatRow>>,
+    chat_messages: Rc<VecModel<ChatMessageRow>>,
+    chat_model_options: Rc<VecModel<SharedString>>,
+    node_summary: Rc<VecModel<KeyValue>>,
+    api_http: &'static str,
+}
+
+fn key_values(rows: Vec<(String, String)>) -> Vec<KeyValue> {
+    rows.into_iter()
+        .map(|(key, value)| KeyValue {
+            key: key.into(),
+            value: value.into(),
+        })
+        .collect()
+}
+
+fn state_kind(kind: StateKind) -> i32 {
+    match kind {
+        StateKind::Ready => 0,
+        StateKind::Loading => 1,
+        StateKind::Missing => 2,
+        StateKind::Unknown => 3,
+    }
+}
+
+fn busy_kind(kind: BusyKind) -> i32 {
+    match kind {
+        BusyKind::Idle => 0,
+        BusyKind::Queued => 1,
+        BusyKind::Working => 2,
+    }
+}
+
+fn segment_kind(kind: SegmentKind) -> i32 {
+    match kind {
+        SegmentKind::Serving => 0,
+        SegmentKind::Disk => 1,
+        SegmentKind::Loading => 2,
+    }
+}
+
+impl Models {
+    /// Creates the models and hands them to the window.
+    pub fn attach(window: &AppWindow, api_http: &'static str) -> Self {
+        let me = Self {
+            peers: Rc::default(),
+            traffic: Rc::default(),
+            models: Rc::default(),
+            catalogue: Rc::default(),
+            library: RefCell::default(),
+            nodes: Rc::default(),
+            segments: Rc::default(),
+            votes: Rc::default(),
+            downloads: Rc::default(),
+            credits: Rc::default(),
+            agents: Rc::default(),
+            activity: Rc::default(),
+            model_options: Rc::default(),
+            chats: Rc::default(),
+            chat_messages: Rc::default(),
+            chat_model_options: Rc::default(),
+            node_summary: Rc::default(),
+            api_http,
+        };
+        window.set_peers(ModelRc::from(me.peers.clone()));
+        window.set_traffic(ModelRc::from(me.traffic.clone()));
+        window.set_models(ModelRc::from(me.models.clone()));
+        window.set_catalogue(ModelRc::from(me.catalogue.clone()));
+        window.set_model_nodes(ModelRc::from(me.nodes.clone()));
+        window.set_model_segments(ModelRc::from(me.segments.clone()));
+        window.set_votes(ModelRc::from(me.votes.clone()));
+        window.set_downloads(ModelRc::from(me.downloads.clone()));
+        window.set_credit_rows(ModelRc::from(me.credits.clone()));
+        window.set_agents(ModelRc::from(me.agents.clone()));
+        window.set_agent_activity(ModelRc::from(me.activity.clone()));
+        window.set_agent_model_options(ModelRc::from(me.model_options.clone()));
+        window.set_chats(ModelRc::from(me.chats.clone()));
+        window.set_chat_messages(ModelRc::from(me.chat_messages.clone()));
+        window.set_chat_model_options(ModelRc::from(me.chat_model_options.clone()));
+        window.set_node_summary(ModelRc::from(me.node_summary.clone()));
+        me
+    }
+
+    /// Shows a fresh status.
+    pub fn apply(&self, window: &AppWindow, status: &Status) {
+        let network = view::network_view(status);
+        sync_model(
+            &self.peers,
+            network
+                .peers
+                .into_iter()
+                .map(|row| PeerRow {
+                    peer: row.peer.into(),
+                    short: row.short.into(),
+                    local: row.local,
+                    hardware: row.hardware.into(),
+                    serving: row.serving.into(),
+                    latency: row.latency.into(),
+                    link: row.link.into(),
+                })
+                .collect(),
+        );
+        sync_model(&self.traffic, key_values(network.traffic));
+        window.set_network_summary(network.summary.into());
+        window.set_credits(network.credits.into());
+        window.set_credits_note(network.credits_note.into());
+
+        let models = view::models_view(status);
+        let (mut rows, mut nodes, mut segments) = (Vec::new(), Vec::new(), Vec::new());
+        for (model_index, model) in models.models.iter().enumerate() {
+            let model_index = model_index as i32;
+            rows.push(ModelRow {
+                name: model.name.clone().into(),
+                id: model.id.clone().into(),
+                nodes: model.nodes as i32,
+                covered: model.covered.clone().into(),
+                fraction: model.fraction,
+                state: model.state.clone().into(),
+                state_kind: state_kind(model.state_kind),
+                speed: model.speed.clone().into(),
+                chosen: model.chosen,
+            });
+            for (node_index, node) in model.detail.iter().enumerate() {
+                let node_index = node_index as i32;
+                nodes.push(NodeRow {
+                    model_index,
+                    node_index,
+                    short: node.short.clone().into(),
+                    local: node.local,
+                    text: node.text.clone().into(),
+                });
+                segments.extend(node.segments.iter().map(|segment| SegmentRow {
+                    model_index,
+                    node_index,
+                    start: segment.start,
+                    len: segment.len,
+                    kind: segment_kind(segment.kind),
+                }));
+            }
+        }
+        if window.get_selected_model() >= rows.len() as i32 {
+            window.set_selected_model(-1);
+        }
+        sync_model(&self.models, rows);
+        sync_model(&self.nodes, nodes);
+        sync_model(&self.segments, segments);
+        sync_model(
+            &self.votes,
+            models
+                .votes
+                .into_iter()
+                .map(|vote| VoteRow {
+                    short: vote.short.into(),
+                    local: vote.local,
+                    offer: vote.offer.into(),
+                    model: vote.model.into(),
+                    accepts: vote.accepts.into(),
+                })
+                .collect(),
+        );
+        let library = self.library.borrow();
+        sync_model(
+            &self.downloads,
+            key_values(view::downloads_view(status, library.as_ref())),
+        );
+        sync_model(&self.credits, key_values(view::credits_view(status)));
+        window.set_folder_hint(view::needs_folder_hint(status));
+        window.set_data_state(SharedString::new());
+    }
+
+    /// Shows the catalogue the API gave. With `None` (the API stopped or starting) the last
+    /// rows stay and the buttons turn off: nothing is asked of an API that does not answer.
+    pub fn show_library(&self, window: &AppWindow, library: Option<&Library>) {
+        window.set_catalogue_fresh(library.is_some());
+        let Some(library) = library else { return };
+        let view = view::catalogue_view(library);
+        sync_model(
+            &self.catalogue,
+            view.rows
+                .into_iter()
+                .map(|row| CatalogueRow {
+                    id: row.id.into(),
+                    name: row.name.into(),
+                    size: row.size.into(),
+                    memory: row.memory.into(),
+                    place: row.place.into(),
+                    state: row.state.into(),
+                    state_kind: state_kind(row.state_kind),
+                    chosen: row.chosen,
+                    can_choose: row.can_choose,
+                    can_download: row.can_download,
+                    can_delete: row.can_delete,
+                    note: row.note.into(),
+                })
+                .collect(),
+        );
+        window.set_auto_chosen(view.auto);
+        // A failed download says so until the next one starts (from here or the web
+        // panel); an order's own notice (set by the caller) stays while the last
+        // download did not fail.
+        if !view.notice.is_empty() {
+            window.set_catalogue_notice(view.notice.into());
+        } else if library.download.running {
+            window.set_catalogue_notice(SharedString::new());
+        }
+        *self.library.borrow_mut() = Some(library.clone());
+    }
+
+    /// Shows the agents, and the activity, connection and model of the selected one.
+    /// The selection stays if it still exists; if not, it is cleared.
+    pub fn show_agents(
+        &self,
+        window: &AppWindow,
+        reply: &AgentsReply,
+        entries: &[Entry],
+        status: Option<&Status>,
+        now: u64,
+    ) {
+        let rows = view::agents_view(reply, now);
+        let mut selected = window.get_selected_agent().to_string();
+        if !rows.iter().any(|row| row.key == selected) {
+            selected.clear();
+            window.set_selected_agent(SharedString::new());
+        }
+        sync_model(
+            &self.agents,
+            rows.into_iter()
+                .map(|row| AgentRow {
+                    preset: if row.known {
+                        String::new()
+                    } else {
+                        view::kind_name(row.key.trim_start_matches('?')).to_string()
+                    }
+                    .into(),
+                    key: row.key.into(),
+                    name: row.name.into(),
+                    state: row.state.into(),
+                    model: row.model.into(),
+                    usage: row.usage.into(),
+                    busy: row.busy.into(),
+                    busy_kind: busy_kind(row.busy_kind),
+                    known: row.known,
+                    revoked: row.revoked,
+                })
+                .collect(),
+        );
+        sync_model(
+            &self.activity,
+            view::activity_view(entries, &selected, now)
+                .into_iter()
+                .map(|row| ActivityRow {
+                    when: row.when.into(),
+                    model: row.model.into(),
+                    tokens: row.tokens.into(),
+                    speed: row.speed.into(),
+                    nodes: row.nodes.into(),
+                    note: row.note.into(),
+                })
+                .collect(),
+        );
+        // Those without a key or without access have no connection to show.
+        let agent = reply
+            .agents
+            .iter()
+            .find(|agent| agent.id == selected && !agent.revoked);
+        let options = view::model_options(status, agent.and_then(|a| a.model.as_deref()));
+        let chosen = agent.and_then(|a| a.model.as_deref()).unwrap_or("Auto");
+        let index = options.iter().position(|o| o == chosen).unwrap_or(0) as i32;
+        sync_model(
+            &self.model_options,
+            options.into_iter().map(SharedString::from).collect(),
+        );
+        window.set_agent_model_index(index);
+        let key = agent.map_or("", |agent| agent.key.as_str());
+        let base_url = agent_config::base_url(self.api_http);
+        let kind = ConfigKind::of_index(window.get_config_kind());
+        window.set_agent_key(key.into());
+        window.set_config_text(if key.is_empty() {
+            SharedString::new()
+        } else {
+            agent_config::config_text(kind, &base_url, key).into()
+        });
+        window.set_agent_base_url(base_url.into());
+    }
+
+    /// Shows the chats list, the open chat, its model selector and its context. The
+    /// agent selection is not touched: the chat waits behind the agent's detail.
+    pub fn show_chat(
+        &self,
+        window: &AppWindow,
+        session: &ChatSession,
+        status: Option<&Status>,
+        now: u64,
+    ) {
+        let open = session.open();
+        let chats = session.chats();
+        let saved = chats.iter().any(|chat| chat.id == open.id);
+        window.set_selected_chat(if saved {
+            open.id.to_string().into()
+        } else {
+            SharedString::new()
+        });
+        sync_model(
+            &self.chats,
+            view::chats_view(chats, now)
+                .into_iter()
+                .map(|row| ChatRow {
+                    id: row.id.into(),
+                    title: row.title.into(),
+                    when: row.when.into(),
+                })
+                .collect(),
+        );
+        sync_model(
+            &self.chat_messages,
+            session
+                .messages()
+                .into_iter()
+                .map(|message| ChatMessageRow {
+                    mine: message.role == "user",
+                    text: message.content.into(),
+                    model: message.model.into(),
+                })
+                .collect(),
+        );
+        window.set_chat_busy(session.busy());
+        window.set_chat_notice(session.notice().into());
+        let fixed = open.model.as_deref();
+        let options = view::model_options(status, fixed);
+        let index = options
+            .iter()
+            .position(|option| option == fixed.unwrap_or("Auto"))
+            .unwrap_or(0);
+        sync_model(
+            &self.chat_model_options,
+            options.into_iter().map(SharedString::from).collect(),
+        );
+        window.set_chat_model_index(index as i32);
+        window.set_chat_model_label(view::model_label(fixed, session.answering()).into());
+        window.set_chat_context(view::context_text(open.usage.as_ref()).into());
+    }
+
+    /// Shows the summary of the node in the foot of the home column.
+    pub fn show_summary(&self, status: Option<&Status>) {
+        sync_model(&self.node_summary, key_values(view::node_summary(status)));
+    }
+
+    /// Shows what the API gave: a status is applied; without one the last good rows stay
+    /// and the window says why.
+    pub fn show(&self, window: &AppWindow, fetch: &Fetch) {
+        match fetch {
+            Fetch::Ok(status) => self.apply(window, status),
+            Fetch::Starting => window.set_data_state(STARTING.into()),
+            Fetch::Down => window.set_data_state(NO_DATA.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row whose `serial` tells whether it was written again: equality ignores it.
+    #[derive(Clone, Debug)]
+    struct Row {
+        value: i32,
+        serial: u32,
+    }
+
+    impl PartialEq for Row {
+        fn eq(&self, other: &Self) -> bool {
+            self.value == other.value
+        }
+    }
+
+    fn rows(values: &[i32], serial: u32) -> Vec<Row> {
+        values.iter().map(|&value| Row { value, serial }).collect()
+    }
+
+    fn serials(model: &VecModel<Row>) -> Vec<(i32, u32)> {
+        model.iter().map(|row| (row.value, row.serial)).collect()
+    }
+
+    #[test]
+    fn equal_rows_are_not_rewritten() {
+        let model = VecModel::from(rows(&[1, 2, 3], 1));
+        sync_model(&model, rows(&[1, 2, 3], 2));
+        assert_eq!(serials(&model), [(1, 1), (2, 1), (3, 1)]);
+    }
+
+    #[test]
+    fn a_changed_row_is_the_only_one_touched() {
+        let model = VecModel::from(rows(&[1, 2, 3], 1));
+        sync_model(&model, rows(&[1, 9, 3], 2));
+        assert_eq!(serials(&model), [(1, 1), (9, 2), (3, 1)]);
+    }
+
+    #[test]
+    fn rows_are_added_and_removed_at_the_end() {
+        let model = VecModel::from(rows(&[1, 2], 1));
+        sync_model(&model, rows(&[1, 2, 3, 4], 2));
+        assert_eq!(serials(&model), [(1, 1), (2, 1), (3, 2), (4, 2)]);
+        sync_model(&model, rows(&[1], 3));
+        assert_eq!(serials(&model), [(1, 1)]);
+        sync_model(&model, Vec::new());
+        assert_eq!(model.row_count(), 0);
+    }
+}

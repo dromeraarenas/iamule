@@ -1,0 +1,1443 @@
+//! What the screens show, as plain data: no Slint types, so every text and every
+//! number can be tested without a window.
+
+use crate::agents::{Agent, AgentsReply, Busy, Entry};
+use crate::chats::{Summary, Usage};
+use crate::library::{Library, LibraryModel};
+use crate::status::{
+    Contribution, Memory, NetworkModel, NetworkState, NodeShare, NodeStatus, Progress, Status,
+};
+
+/// Whether Home and Downloads should nudge the person to point at an existing models folder.
+pub fn needs_folder_hint(status: &Status) -> bool {
+    status
+        .models_dir
+        .as_ref()
+        .is_some_and(|dir| matches!(dir.source.as_str(), "default" | "legacy"))
+        && status.downloads.done.count == 0
+        && status.models.iter().all(|model| model.pieces.count == 0)
+}
+
+/// A row of the peers table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerRow {
+    pub peer: String,
+    pub short: String,
+    pub local: bool,
+    pub hardware: String,
+    pub serving: String,
+    pub latency: String,
+    pub link: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetworkView {
+    pub peers: Vec<PeerRow>,
+    pub summary: String,
+    pub traffic: Vec<(String, String)>,
+    pub credits: String,
+    pub credits_note: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentKind {
+    Serving,
+    Disk,
+    Loading,
+}
+
+/// A stretch of a model's layers, as fractions (0 to 1) of all of them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Segment {
+    pub start: f32,
+    pub len: f32,
+    pub kind: SegmentKind,
+}
+
+/// What one node holds of a model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeLayers {
+    pub peer: String,
+    pub short: String,
+    pub local: bool,
+    pub segments: Vec<Segment>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateKind {
+    Ready,
+    Loading,
+    Missing,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelRow {
+    pub name: String,
+    pub id: String,
+    pub nodes: usize,
+    pub covered: String,
+    pub fraction: f32,
+    pub state: String,
+    pub state_kind: StateKind,
+    pub speed: String,
+    pub chosen: bool,
+    pub detail: Vec<NodeLayers>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoteRow {
+    pub short: String,
+    pub local: bool,
+    pub offer: String,
+    pub model: String,
+    pub accepts: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelsView {
+    pub models: Vec<ModelRow>,
+    pub votes: Vec<VoteRow>,
+}
+
+const NONE: &str = "—";
+const UNMEASURED: &str = "sin medir";
+/// What a summary row says when it does not know the value.
+const UNKNOWN: &str = "—";
+
+/// The last 8 characters of a peer id, with `…` in front; a shorter id as it is.
+pub fn short_peer(peer: &str) -> String {
+    let count = peer.chars().count();
+    if count <= 8 {
+        return peer.to_string();
+    }
+    let tail: String = peer.chars().skip(count - 8).collect();
+    format!("…{tail}")
+}
+
+/// A number with a decimal comma.
+fn decimal(value: f64, digits: usize) -> String {
+    format!("{value:.digits$}").replace('.', ",")
+}
+
+/// `5,3`: gibibytes with one digit, half rounded up.
+fn gib_number(bytes: u64) -> String {
+    let gib = bytes as f64 / (1u64 << 30) as f64;
+    decimal((gib * 10.0).round() / 10.0, 1)
+}
+
+/// `5,3 GiB`.
+pub fn gib(memory: &Memory) -> String {
+    format!("{} GiB", gib_number(memory.bytes))
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// The model as a person reads it: without the `.gguf`.
+fn model_name(announced: &str) -> &str {
+    announced.strip_suffix(".gguf").unwrap_or(announced)
+}
+
+/// `0..18` is layers 0 to 17: `0–17`.
+fn layers_text(start: u32, end: u32) -> String {
+    format!("{start}–{}", end.saturating_sub(1).max(start))
+}
+
+/// Parses `start..end`, or `start..end (trunk)` as the node announces what it takes.
+fn parse_range(text: &str) -> Option<(u32, u32)> {
+    let (start, rest) = text.split_once("..")?;
+    let end = rest.split_whitespace().next()?;
+    Some((start.trim().parse().ok()?, end.parse().ok()?))
+}
+
+fn link_text(node: &NodeStatus, local: bool) -> String {
+    if local {
+        return "Este PC".into();
+    }
+    match node.link.as_deref() {
+        Some("direct") => "Directa",
+        Some("hole-punched") => "Directa (perforada)",
+        Some("relay-only") => "Por relé",
+        _ => NONE,
+    }
+    .into()
+}
+
+fn latency_text(node: &NodeStatus, local: bool) -> String {
+    match node.rtt_ms {
+        Some(rtt) if !local => format!("{rtt:.0} ms"),
+        _ => NONE.into(),
+    }
+}
+
+fn hardware_text(node: &NodeStatus, local: bool) -> String {
+    let mut parts = Vec::new();
+    if local {
+        if !node.device.is_empty() && node.device != "unknown" {
+            parts.push(node.device.clone());
+        }
+        if node.ram.total.bytes > 0 {
+            parts.push(format!(
+                "RAM {} (libre {})",
+                gib(&node.ram.total),
+                gib_number(node.ram.free.bytes)
+            ));
+        }
+    } else {
+        if node.ram.offered.bytes > 0 {
+            parts.push(format!("RAM ofrecida {}", gib(&node.ram.offered)));
+        }
+        if node.layer_micros > 0 {
+            parts.push(format!(
+                "{} ms/capa",
+                decimal(f64::from(node.layer_micros) / 1000.0, 1)
+            ));
+        }
+    }
+    join_or(parts, NONE)
+}
+
+/// The parts joined with ` · `, or `empty` when there are none.
+fn join_or(parts: Vec<String>, empty: &str) -> String {
+    if parts.is_empty() {
+        empty.into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// The credits figure, or `sin medir` while the API has none.
+fn credits_text(status: &Status) -> String {
+    status
+        .credits
+        .value
+        .map_or(UNMEASURED.into(), |v| decimal(v, 0))
+}
+
+/// What this node did for others, as `(name, value)` rows.
+fn contribution_rows(c: &Contribution) -> Vec<(String, String)> {
+    vec![
+        (
+            "Turnos atendidos a otros".into(),
+            c.turns_for_peers
+                .map_or(UNMEASURED.into(), |n| n.to_string()),
+        ),
+        ("Capas servidas".into(), c.layers.to_string()),
+        ("Piezas guardadas".into(), c.pieces.to_string()),
+    ]
+}
+
+fn disk_text(start: u32, end: u32) -> String {
+    format!("disco {}", layers_text(start, end))
+}
+
+fn loading_text(start: u32, end: u32) -> String {
+    format!("cargando {}", layers_text(start, end))
+}
+
+/// What a node serves, as its layers say: `Qwen3-4B-Q4_K_M 0–17 · cargando 18–35`.
+fn serving_text(node: &NodeStatus) -> String {
+    let mut parts = Vec::new();
+    for layers in &node.layers {
+        let name = model_name(&layers.model);
+        for tramo in layers.tramos.iter().filter(|t| t.trunk) {
+            if let Some((start, end)) = parse_range(&tramo.tramo) {
+                parts.push(format!("{name} {}", layers_text(start, end)));
+            }
+        }
+        for (start, end) in layers.disk.iter().filter_map(|d| parse_range(d)) {
+            parts.push(disk_text(start, end));
+        }
+        for (start, end) in layers.taking.iter().filter_map(|t| parse_range(t)) {
+            parts.push(loading_text(start, end));
+        }
+    }
+    join_or(parts, "nada")
+}
+
+fn peer_row(node: &NodeStatus, local: bool) -> PeerRow {
+    PeerRow {
+        peer: node.peer.clone(),
+        short: short_peer(&node.peer),
+        local,
+        hardware: hardware_text(node, local),
+        serving: serving_text(node),
+        latency: latency_text(node, local),
+        link: link_text(node, local),
+    }
+}
+
+/// The Network screen: the local node first, then the peers.
+pub fn network_view(status: &Status) -> NetworkView {
+    let peers: Vec<PeerRow> = std::iter::once(peer_row(&status.nodes.local, true))
+        .chain(status.nodes.peers.iter().map(|node| peer_row(node, false)))
+        .collect();
+    let model = status
+        .model
+        .chosen
+        .as_deref()
+        .map_or("sin modelo".to_string(), |id| format!("modelo {id}"));
+    let summary = format!(
+        "{} · {} · {model}",
+        plural(peers.len(), "nodo", "nodos"),
+        plural(status.nodes.peers.len(), "par", "pares"),
+    );
+    let c = &status.contribution;
+    let traffic = vec![
+        (
+            "Peticiones a esta API".to_string(),
+            c.requests_local.to_string(),
+        ),
+        (
+            "Turnos atendidos a otros".into(),
+            c.turns_for_peers
+                .map_or(UNMEASURED.into(), |n| n.to_string()),
+        ),
+        (
+            "Bytes compartidos".into(),
+            c.bytes_shared.as_ref().map_or(UNMEASURED.into(), gib),
+        ),
+        ("Capas servidas".into(), c.layers.to_string()),
+        ("Piezas guardadas".into(), c.pieces.to_string()),
+    ];
+    NetworkView {
+        peers,
+        summary,
+        traffic,
+        credits: credits_text(status),
+        credits_note: "estimación local".into(),
+    }
+}
+
+fn segments(share: &NodeShare, total: u32) -> Vec<Segment> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let total = total as f32;
+    let kinds = [
+        (&share.serving, SegmentKind::Serving),
+        (&share.disk, SegmentKind::Disk),
+        (&share.loading, SegmentKind::Loading),
+    ];
+    kinds
+        .into_iter()
+        .flat_map(|(ranges, kind)| {
+            ranges.iter().map(move |&(start, end)| Segment {
+                start: start as f32 / total,
+                len: end.saturating_sub(start) as f32 / total,
+                kind,
+            })
+        })
+        .collect()
+}
+
+fn share_text(share: &NodeShare) -> String {
+    let parts: Vec<String> = share
+        .serving
+        .iter()
+        .map(|&(s, e)| layers_text(s, e))
+        .chain(share.disk.iter().map(|&(s, e)| disk_text(s, e)))
+        .chain(share.loading.iter().map(|&(s, e)| loading_text(s, e)))
+        .collect();
+    join_or(parts, "nada")
+}
+
+fn model_row(model: &NetworkModel, chosen: Option<&str>) -> ModelRow {
+    let total = model.layers.unwrap_or_else(|| {
+        model
+            .nodes
+            .iter()
+            .flat_map(|n| n.serving.iter().chain(&n.disk).chain(&n.loading))
+            .map(|&(_, end)| end)
+            .max()
+            .unwrap_or(0)
+    });
+    let (state, state_kind) = match model.state {
+        NetworkState::Ready => ("Listo", StateKind::Ready),
+        NetworkState::Loading => ("Cargando", StateKind::Loading),
+        NetworkState::Missing => ("Faltan capas", StateKind::Missing),
+        NetworkState::Unknown => ("Desconocido", StateKind::Unknown),
+    };
+    ModelRow {
+        name: model_name(&model.name).to_string(),
+        id: model.id.clone().unwrap_or_default(),
+        nodes: model.nodes.len(),
+        covered: match model.layers {
+            Some(layers) => format!("{}/{layers} capas", model.covered),
+            None => format!("{} capas", model.covered),
+        },
+        fraction: match model.layers {
+            Some(layers) if layers > 0 => (model.covered as f32 / layers as f32).min(1.0),
+            _ => 0.0,
+        },
+        state: state.into(),
+        state_kind,
+        speed: model.tokens_per_second.map_or(NONE.into(), |tps| {
+            // A slow but measured speed must not read as zero.
+            let digits = if tps < 1.0 { 3 } else { 1 };
+            format!("≈ {} tok/s", decimal(tps, digits))
+        }),
+        chosen: model.id.as_deref().is_some_and(|id| Some(id) == chosen),
+        detail: model
+            .nodes
+            .iter()
+            .map(|share| NodeLayers {
+                peer: share.peer.clone(),
+                short: short_peer(&share.peer),
+                local: share.local,
+                segments: segments(share, total),
+                text: share_text(share),
+            })
+            .collect(),
+    }
+}
+
+/// The Models in the network screen: what each model has and the votes.
+pub fn models_view(status: &Status) -> ModelsView {
+    let chosen = status.model.chosen.as_deref();
+    ModelsView {
+        models: status
+            .network
+            .iter()
+            .map(|m| model_row(m, chosen))
+            .collect(),
+        votes: status
+            .votes
+            .iter()
+            .map(|vote| VoteRow {
+                short: short_peer(&vote.peer),
+                local: vote.local,
+                offer: gib(&vote.offer),
+                model: if vote.model.is_empty() {
+                    "ninguno".into()
+                } else {
+                    model_name(&vote.model).to_string()
+                },
+                accepts: if vote.accepts.is_empty() {
+                    "solo el suyo".into()
+                } else {
+                    vote.accepts.join(", ")
+                },
+            })
+            .collect(),
+    }
+}
+
+/// A model of the catalogue, as the Models screen shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogueRow {
+    pub id: String,
+    pub name: String,
+    pub size: String,
+    pub memory: String,
+    /// "Cabe en este PC" or "Necesita la red".
+    pub place: String,
+    /// "En disco", "Descargando 42 %", "Parcial 42 %" or "No descargado".
+    pub state: String,
+    pub state_kind: StateKind,
+    pub chosen: bool,
+    pub can_choose: bool,
+    pub can_download: bool,
+    pub can_delete: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogueView {
+    pub rows: Vec<CatalogueRow>,
+    /// Whether Auto is the choice (no model fixed by hand).
+    pub auto: bool,
+    /// What went wrong with the last download, or empty.
+    pub notice: String,
+}
+
+fn catalogue_row(model: &LibraryModel, download_running: bool) -> CatalogueRow {
+    let percent = decimal(model.percent, 0);
+    let (state, state_kind) = if model.downloading {
+        (format!("Descargando {percent} %"), StateKind::Loading)
+    } else if model.status == "listo" {
+        ("En disco".to_string(), StateKind::Ready)
+    } else if model.downloaded.bytes > 0 {
+        (format!("Parcial {percent} %"), StateKind::Missing)
+    } else {
+        ("No descargado".to_string(), StateKind::Missing)
+    };
+    let note = match (model.role.as_str(), model.needs_network) {
+        ("draft", _) => "solo borrador: no cambia el modelo de la red",
+        ("library", false) => "fuera de la escalera de Auto: se elige a mano",
+        _ => "",
+    };
+    CatalogueRow {
+        id: model.id.clone(),
+        name: model.label.clone(),
+        size: gib(&model.total),
+        memory: gib(&model.memory),
+        place: if model.needs_network {
+            "Necesita la red"
+        } else {
+            "Cabe en este PC"
+        }
+        .into(),
+        state,
+        state_kind,
+        chosen: model.selected,
+        can_choose: model.selectable && !model.selected,
+        can_download: model.status != "listo" && !download_running,
+        can_delete: model.deletable && !model.selected && !download_running,
+        note: note.into(),
+    }
+}
+
+/// The catalogue of the Models screen: a row per model, with what can be done to it.
+pub fn catalogue_view(library: &Library) -> CatalogueView {
+    let running = library.download.running;
+    CatalogueView {
+        rows: (library.models.iter())
+            .map(|model| catalogue_row(model, running))
+            .collect(),
+        auto: library.selected.is_empty(),
+        notice: if library.download.error.is_some() {
+            "La última descarga falló.".into()
+        } else {
+            String::new()
+        },
+    }
+}
+
+/// The Downloads screen as `(name, value)`: the totals are the sum of the model rows, so the
+/// figures add up; the download queue (files of the client, each counted once) has its own row.
+/// With the catalogue, the models outside the ladder that have something on disk (or are
+/// downloading) get a row too.
+pub fn downloads_view(status: &Status, library: Option<&Library>) -> Vec<(String, String)> {
+    let readable = || status.models.iter().filter(|model| model.error.is_none());
+    let on_disk: u64 = readable().map(|model| model.pieces.bytes.bytes).sum();
+    let pending: u64 = readable().map(|model| pending_bytes(&model.pieces)).sum();
+    let mut rows = vec![
+        ("En el disco".to_string(), gib(&Memory { bytes: on_disk })),
+        ("Pendiente de bajar".into(), gib(&Memory { bytes: pending })),
+    ];
+    for model in &status.models {
+        let value = match &model.error {
+            Some(_) => "no se pudo leer".to_string(),
+            None => format!(
+                "{}/{} piezas · {} en disco · {} pendiente ({} %)",
+                model.pieces.count,
+                model.pieces.total,
+                gib(&model.pieces.bytes),
+                gib(&Memory {
+                    bytes: pending_bytes(&model.pieces)
+                }),
+                decimal(model.pieces.percent, 0)
+            ),
+        };
+        rows.push((model.id.clone(), value));
+    }
+    let outside = (library.into_iter().flat_map(|library| &library.models))
+        .filter(|model| model.role != "ladder")
+        .filter(|model| model.downloaded.bytes > 0 || model.downloading);
+    for model in outside {
+        rows.push((
+            model.label.clone(),
+            format!(
+                "{} de {} ({} %)",
+                gib(&model.downloaded),
+                gib(&model.total),
+                decimal(model.percent, 0)
+            ),
+        ));
+    }
+    let queue = &status.downloads;
+    rows.push((
+        "Cola de descarga".into(),
+        format!(
+            "{}/{} ficheros · {} en disco · {} pendiente",
+            queue.done.count,
+            queue.done.total,
+            gib(&queue.done.bytes),
+            gib(&queue.queued.bytes)
+        ),
+    ));
+    rows
+}
+
+fn pending_bytes(progress: &Progress) -> u64 {
+    progress
+        .total_bytes
+        .bytes
+        .saturating_sub(progress.bytes.bytes)
+}
+
+/// The Credits screen, as `(name, value)`.
+pub fn credits_view(status: &Status) -> Vec<(String, String)> {
+    let mut rows = vec![
+        (
+            "Créditos (estimación local)".to_string(),
+            credits_text(status),
+        ),
+        ("Fórmula".into(), status.credits.formula.clone()),
+    ];
+    rows.extend(contribution_rows(&status.contribution));
+    rows
+}
+
+/// What an agent is doing now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusyKind {
+    Idle,
+    /// A request came in and no text has been written yet.
+    Queued,
+    /// Writing an answer.
+    Working,
+}
+
+/// A row of the agents list. `key` is what a click selects: the agent's id, or
+/// `?<kind>` for the requests that came without a key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentRowView {
+    pub key: String,
+    pub name: String,
+    /// "Con acceso", "Sin acceso" or "Sin clave".
+    pub state: String,
+    /// "Auto" or the fixed model; empty for those without a key.
+    pub model: String,
+    pub usage: String,
+    /// "Trabajando 3 min", "En cola" or empty.
+    pub busy: String,
+    pub busy_kind: BusyKind,
+    pub known: bool,
+    pub revoked: bool,
+}
+
+/// A row of the activity table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivityRowView {
+    pub when: String,
+    pub model: String,
+    pub tokens: String,
+    pub speed: String,
+    pub nodes: String,
+    pub note: String,
+}
+
+/// How a kind of client reads in the window.
+pub fn kind_name(kind: &str) -> &'static str {
+    match kind {
+        "opencode" => "OpenCode",
+        "vscode" => "VS Code",
+        "iamule" => "IAMule",
+        _ => "Otro cliente",
+    }
+}
+
+/// `hace 2 min`; a moment in the future (clocks differ) is `hace 0 s`.
+fn ago(at: u64, now: u64) -> String {
+    format!(
+        "hace {}",
+        iamule_control::human_age(std::time::Duration::from_secs(now.saturating_sub(at)))
+    )
+}
+
+/// What an agent with `busy` requests in flight is doing, and how to say it.
+fn busy_text(busy: Option<Busy>, now: u64) -> (String, BusyKind) {
+    match busy {
+        None => (String::new(), BusyKind::Idle),
+        Some(busy) if busy.answering => {
+            let minutes = now.saturating_sub(busy.since) / 60;
+            let text = match minutes {
+                0 => "Trabajando <1 min".to_string(),
+                n => format!("Trabajando {n} min"),
+            };
+            (text, BusyKind::Working)
+        }
+        Some(_) => ("En cola".into(), BusyKind::Queued),
+    }
+}
+
+fn usage_text(requests: u64, last: Option<u64>, now: u64) -> String {
+    if requests == 0 {
+        return "Sin uso".into();
+    }
+    let count = plural(requests as usize, "petición", "peticiones");
+    match last {
+        Some(last) => format!("{count} · {}", ago(last, now)),
+        None => count,
+    }
+}
+
+/// The agents list: those with access, then the requests without a key, then those
+/// whose access was removed.
+pub fn agents_view(reply: &AgentsReply, now: u64) -> Vec<AgentRowView> {
+    let known = |agent: &Agent| {
+        let (busy, busy_kind) = busy_text(agent.busy, now);
+        AgentRowView {
+            key: agent.id.clone(),
+            name: agent.name.clone(),
+            state: if agent.revoked {
+                "Sin acceso"
+            } else {
+                "Con acceso"
+            }
+            .into(),
+            model: agent.model.clone().unwrap_or_else(|| "Auto".into()),
+            usage: usage_text(agent.requests, agent.last, now),
+            busy,
+            busy_kind,
+            known: true,
+            revoked: agent.revoked,
+        }
+    };
+    let unknown = reply.unknown.iter().map(|unknown| {
+        let (busy, busy_kind) = busy_text(unknown.busy, now);
+        AgentRowView {
+            key: format!("?{}", unknown.kind),
+            name: format!("Desconocida ({})", kind_name(&unknown.kind)),
+            state: "Sin clave".into(),
+            model: String::new(),
+            usage: usage_text(unknown.requests, Some(unknown.last), now),
+            busy,
+            busy_kind,
+            known: false,
+            revoked: false,
+        }
+    });
+    let (revoked, live): (Vec<_>, Vec<_>) = reply.agents.iter().partition(|a| a.revoked);
+    live.into_iter()
+        .map(known)
+        .chain(unknown)
+        .chain(revoked.into_iter().map(known))
+        .collect()
+}
+
+/// The activity of the `selected` row (an agent id or `?<kind>`), newest first as the API gives it.
+pub fn activity_view(entries: &[Entry], selected: &str, now: u64) -> Vec<ActivityRowView> {
+    let is_selected = |entry: &Entry| match selected.strip_prefix('?') {
+        Some(kind) => entry.agent.is_none() && entry.kind == kind,
+        None => entry.agent.as_deref() == Some(selected),
+    };
+    entries
+        .iter()
+        .filter(|entry| is_selected(entry))
+        .map(|entry| ActivityRowView {
+            when: ago(entry.at, now),
+            model: entry.model.clone(),
+            tokens: format!("{} + {}", entry.prompt_tokens, entry.completion_tokens),
+            speed: format!("{} tok/s", decimal(entry.tokens_per_sec, 1)),
+            nodes: entry.nodes.to_string(),
+            note: route_note(entry),
+        })
+        .collect()
+}
+
+/// What the activity says of how the model of `entry` was chosen.
+fn route_note(entry: &Entry) -> String {
+    if let Some(asked) = &entry.unavailable {
+        return format!(
+            "pedido {asked}, no disponible: atendido por {}",
+            entry.model
+        );
+    }
+    let Some(route) = &entry.route else {
+        return String::new();
+    };
+    let auto = match route.weight.as_str() {
+        "light" => "Auto (petición ligera)",
+        "heavy" => "Auto (petición pesada)",
+        _ => "Auto",
+    };
+    match &route.skipped {
+        Some(skipped) => format!("{auto}: {skipped} saturado, atendido por {}", entry.model),
+        None => auto.to_string(),
+    }
+}
+
+/// What an agent's model selector offers: Auto, the network's models, and the
+/// agent's fixed one if the network does not have it now.
+pub fn model_options(status: Option<&Status>, fixed: Option<&str>) -> Vec<String> {
+    let mut options = vec!["Auto".to_string()];
+    let network = status.into_iter().flat_map(|status| &status.network);
+    for id in network
+        .filter_map(|model| model.id.clone())
+        .chain(fixed.map(str::to_string))
+    {
+        if !options.contains(&id) {
+            options.push(id);
+        }
+    }
+    options
+}
+
+/// A row of the chats list. `id` is the chat's id in decimal, what a click selects.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatRowView {
+    pub id: String,
+    pub title: String,
+    pub when: String,
+}
+
+pub fn chats_view(chats: &[Summary], now: u64) -> Vec<ChatRowView> {
+    chats
+        .iter()
+        .map(|chat| ChatRowView {
+            id: chat.id.to_string(),
+            title: chat.title.clone(),
+            when: ago(chat.updated, now),
+        })
+        .collect()
+}
+
+/// "Pares", "Créditos" and "GPU" of the node, as `(name, value)`; "—" for what is not known.
+pub fn node_summary(status: Option<&Status>) -> Vec<(String, String)> {
+    let unknown = || UNKNOWN.to_string();
+    let peers = status.map_or_else(unknown, |s| s.nodes.peers.len().to_string());
+    let credits = status
+        .and_then(|s| s.credits.value)
+        .map_or_else(unknown, |v| decimal(v, 1));
+    let gpu = status
+        .map(|s| s.nodes.local.device.as_str())
+        .filter(|device| !device.is_empty() && *device != "unknown")
+        .map_or_else(unknown, str::to_string);
+    vec![
+        ("Pares".into(), peers),
+        ("Créditos".into(), credits),
+        ("GPU".into(), gpu),
+    ]
+}
+
+/// "Modelo: Auto", "Modelo: Auto · qwen3-4b" or "Modelo: qwen3-4b"; a fixed model that
+/// another one answered for says so.
+pub fn model_label(fixed: Option<&str>, answering: &str) -> String {
+    match (fixed, answering) {
+        (None, "") => "Modelo: Auto".into(),
+        (None, answered) => format!("Modelo: Auto · {answered}"),
+        (Some(fixed), "") => format!("Modelo: {fixed}"),
+        (Some(fixed), answered) if fixed == answered => format!("Modelo: {fixed}"),
+        (Some(fixed), answered) => format!("Modelo: {fixed} · atendido por {answered}"),
+    }
+}
+
+/// "Contexto: 1234 tokens (800 ya en los nodos)"; empty before the first answer.
+pub fn context_text(usage: Option<&Usage>) -> String {
+    usage.map_or_else(String::new, |u| {
+        format!(
+            "Contexto: {} tokens ({} ya en los nodos)",
+            u.prompt_tokens + u.completion_tokens,
+            u.cached_tokens
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::Route;
+    use crate::status::{ModelPieces, NodeShare, Progress, Vote};
+
+    const FIXTURE: &str = include_str!("../tests/fixtures/status.json");
+
+    fn library_fixture() -> Library {
+        serde_json::from_str(include_str!("../tests/fixtures/library.json"))
+            .expect("the fixture is what the API serializes")
+    }
+
+    #[test]
+    fn the_catalogue_rows_say_size_memory_place_and_state() {
+        let view = catalogue_view(&library_fixture());
+        let row = |id: &str| view.rows.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(view.rows.len(), 4);
+        assert!(!view.auto);
+        assert_eq!(row("qwen3-4b").state, "En disco");
+        let chosen = row("qwen3-4b");
+        assert!(chosen.chosen && !chosen.can_choose && !chosen.can_delete);
+        let small = row("qwen3.5-0.8b");
+        assert_eq!(small.state, "No descargado");
+        assert_eq!(small.place, "Cabe en este PC");
+        assert!(small.can_download && small.can_choose);
+        assert_eq!(row("hy3").place, "Necesita la red");
+        assert!(row("hy3").can_choose);
+        assert!(!row("qwen3-0.6b").can_choose);
+        assert!(small.size.ends_with("GiB") && small.memory.ends_with("GiB"));
+    }
+
+    #[test]
+    fn a_running_download_shows_its_percent_and_locks_the_other_buttons() {
+        let mut library = library_fixture();
+        library.download.running = true;
+        library.download.id = Some("qwen3.5-0.8b".into());
+        let small = library
+            .models
+            .iter_mut()
+            .find(|m| m.id == "qwen3.5-0.8b")
+            .unwrap();
+        small.downloading = true;
+        small.percent = 42.0;
+        let view = catalogue_view(&library);
+        let row = view.rows.iter().find(|r| r.id == "qwen3.5-0.8b").unwrap();
+        assert_eq!(row.state, "Descargando 42 %");
+        assert_eq!(row.state_kind, StateKind::Loading);
+        assert!(view.rows.iter().all(|r| !r.can_download && !r.can_delete));
+    }
+
+    #[test]
+    fn a_partial_download_and_a_failed_one_and_auto_are_shown() {
+        let mut library = library_fixture();
+        library.selected.clear();
+        library.download.error = Some("the download failed".into());
+        let small = library
+            .models
+            .iter_mut()
+            .find(|m| m.id == "qwen3.5-0.8b")
+            .unwrap();
+        small.status = "parcial".into();
+        small.downloaded.bytes = 1;
+        small.percent = 42.0;
+        let view = catalogue_view(&library);
+        assert!(view.auto);
+        assert_eq!(view.notice, "La última descarga falló.");
+        let row = view.rows.iter().find(|r| r.id == "qwen3.5-0.8b").unwrap();
+        assert_eq!(row.state, "Parcial 42 %");
+    }
+
+    #[test]
+    fn the_downloads_list_models_outside_the_ladder_that_are_on_disk() {
+        let mut library = library_fixture();
+        let small = library
+            .models
+            .iter_mut()
+            .find(|m| m.id == "qwen3.5-0.8b")
+            .unwrap();
+        small.downloaded.bytes = small.total.bytes / 2;
+        small.percent = 50.0;
+        let rows = downloads_view(&Status::default(), Some(&library));
+        let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+        // The ladder's model and the one with nothing on disk are not listed again.
+        assert!(names.contains(&"Qwen3.5-0.8B"), "{names:?}");
+        assert!(names.contains(&"Qwen3-0.6B"), "{names:?}");
+        assert!(!names.contains(&"Hy3") && !names.contains(&"Qwen3-4B"));
+        assert_eq!(downloads_view(&Status::default(), None).len(), 3);
+    }
+
+    fn fixture() -> Status {
+        serde_json::from_str(FIXTURE).expect("the fixture is what the API serializes")
+    }
+
+    #[test]
+    fn the_contract_fixture_parses_and_fills_both_screens() {
+        let status = fixture();
+        let network = network_view(&status);
+        assert_eq!(network.peers.len(), 2);
+        assert!(network.peers[0].local);
+        assert_eq!(network.peers[0].link, "Este PC");
+        assert_eq!(network.peers[0].latency, "—");
+        assert_eq!(network.peers[1].latency, "12 ms");
+        assert_eq!(network.peers[1].link, "Por relé");
+
+        let models = models_view(&status);
+        let row = &models.models[0];
+        assert_eq!(row.name, "Qwen3-4B-Q4_K_M");
+        assert_eq!(row.covered, "36/36 capas");
+        assert_eq!(row.fraction, 1.0);
+        assert_eq!(row.state, "Listo");
+        assert_eq!(row.speed, "≈ 13,9 tok/s");
+        assert_eq!(row.detail.len(), 2);
+        assert_eq!(models.votes[0].model, "ninguno");
+        assert_eq!(models.votes[0].accepts, "glm-4.7-flash, qwen3-4b");
+    }
+
+    #[test]
+    fn a_slow_measured_speed_is_not_shown_as_zero() {
+        let mut status = fixture();
+        status.network[0].tokens_per_second = Some(0.034);
+        let models = models_view(&status);
+        assert_eq!(models.models[0].speed, "≈ 0,034 tok/s");
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    fn pieces(
+        id: &str,
+        count: usize,
+        total: usize,
+        bytes: u64,
+        total_bytes: u64,
+        percent: f64,
+    ) -> ModelPieces {
+        ModelPieces {
+            id: id.into(),
+            pieces: Progress {
+                count,
+                total,
+                bytes: Memory { bytes },
+                total_bytes: Memory { bytes: total_bytes },
+                percent,
+            },
+            error: None,
+        }
+    }
+
+    fn row(rows: &[(String, String)], key: &str) -> String {
+        rows.iter().find(|(k, _)| k == key).unwrap().1.clone()
+    }
+
+    #[test]
+    fn the_downloads_totals_are_the_sum_of_the_model_rows() {
+        let mut status = Status {
+            models: vec![
+                pieces("qwen3-4b", 36, 36, 2 * GIB, 2 * GIB, 100.0),
+                pieces("qwen3-14b", 0, 40, 0, 8 * GIB, 0.0),
+            ],
+            ..Status::default()
+        };
+        status.downloads.done = Progress {
+            count: 4,
+            total: 7,
+            bytes: Memory { bytes: GIB },
+            ..Progress::default()
+        };
+        status.downloads.queued.bytes = Memory { bytes: 3 * GIB };
+        let rows = downloads_view(&status, None);
+        assert_eq!(row(&rows, "En el disco"), "2,0 GiB");
+        assert_eq!(row(&rows, "Pendiente de bajar"), "8,0 GiB");
+        assert_eq!(
+            row(&rows, "qwen3-4b"),
+            "36/36 piezas · 2,0 GiB en disco · 0,0 GiB pendiente (100 %)"
+        );
+        assert_eq!(
+            row(&rows, "qwen3-14b"),
+            "0/40 piezas · 0,0 GiB en disco · 8,0 GiB pendiente (0 %)"
+        );
+        assert_eq!(
+            row(&rows, "Cola de descarga"),
+            "4/7 ficheros · 1,0 GiB en disco · 3,0 GiB pendiente"
+        );
+        assert!(rows.iter().all(|(key, _)| key != "Piezas en el disco"));
+    }
+
+    #[test]
+    fn a_model_that_could_not_be_read_adds_nothing_to_the_totals() {
+        let mut status = Status::default();
+        let mut failed = pieces("broken", 1, 4, GIB, 4 * GIB, 25.0);
+        failed.error = Some("unreadable".into());
+        status.models = vec![failed, pieces("qwen3-4b", 36, 36, 2 * GIB, 2 * GIB, 100.0)];
+        let rows = downloads_view(&status, None);
+        assert_eq!(row(&rows, "En el disco"), "2,0 GiB");
+        assert_eq!(row(&rows, "Pendiente de bajar"), "0,0 GiB");
+        assert_eq!(row(&rows, "broken"), "no se pudo leer");
+    }
+
+    #[test]
+    fn the_status_carries_the_total_bytes_of_a_progress() {
+        let json = r#"{"count":1,"total":2,"bytes":{"bytes":5},"total_bytes":{"bytes":9}}"#;
+        let progress: Progress = serde_json::from_str(json).unwrap();
+        assert_eq!(progress.total_bytes.bytes, 9);
+        let progress: Progress = serde_json::from_str(r#"{"count":1}"#).unwrap();
+        assert_eq!(progress.total_bytes.bytes, 0);
+    }
+
+    #[test]
+    fn the_folder_hint_is_on_for_a_default_folder_with_no_pieces() {
+        let mut status = fixture();
+        assert!(needs_folder_hint(&status));
+
+        status.models_dir.as_mut().unwrap().source = "legacy".into();
+        assert!(needs_folder_hint(&status));
+
+        status.models_dir.as_mut().unwrap().source = "config".into();
+        assert!(!needs_folder_hint(&status));
+
+        status.models_dir.as_mut().unwrap().source = "env".into();
+        assert!(!needs_folder_hint(&status));
+    }
+
+    #[test]
+    fn the_folder_hint_is_off_when_there_are_pieces_or_downloads() {
+        let mut status = fixture();
+        status.downloads.done.count = 1;
+        assert!(!needs_folder_hint(&status));
+
+        status.downloads.done.count = 0;
+        status.models.push(ModelPieces {
+            id: "qwen3-4b".into(),
+            pieces: Progress {
+                count: 1,
+                total: 36,
+                ..Progress::default()
+            },
+            ..ModelPieces::default()
+        });
+        assert!(!needs_folder_hint(&status));
+    }
+
+    #[test]
+    fn the_folder_hint_is_off_without_models_dir() {
+        let status = Status::default();
+        assert!(!needs_folder_hint(&status));
+    }
+
+    #[test]
+    fn an_empty_status_shows_no_rows_and_does_not_panic() {
+        let status = Status::default();
+        let network = network_view(&status);
+        assert_eq!(network.summary, "1 nodo · 0 pares · sin modelo");
+        assert_eq!(network.peers.len(), 1, "only this PC");
+        let models = models_view(&status);
+        assert!(models.models.is_empty() && models.votes.is_empty());
+        assert_eq!(network.peers[0].serving, "nada");
+        assert_eq!(network.peers[0].hardware, "—");
+        let _ = (downloads_view(&status, None), credits_view(&status));
+    }
+
+    #[test]
+    fn an_older_api_without_network_gives_an_empty_models_screen() {
+        let status: Status =
+            serde_json::from_str(r#"{"model":{"chosen":null,"ladder":[]}}"#).unwrap();
+        let models = models_view(&status);
+        assert!(models.models.is_empty() && models.votes.is_empty());
+    }
+
+    #[test]
+    fn unknown_state_and_link_values_are_shown_as_unknown() {
+        let status: Status = serde_json::from_str(
+            r#"{"network":[{"name":"X","state":"weird","covered":2}],
+                "nodes":{"peers":[{"peer":"p","link":"weird"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(models_view(&status).models[0].state, "Desconocido");
+        assert_eq!(network_view(&status).peers[1].link, "—");
+    }
+
+    fn share(serving: &[(u32, u32)], loading: &[(u32, u32)]) -> NodeShare {
+        NodeShare {
+            peer: "p".into(),
+            serving: serving.to_vec(),
+            loading: loading.to_vec(),
+            ..NodeShare::default()
+        }
+    }
+
+    #[test]
+    fn segments_are_fractions_of_the_model() {
+        let found = segments(&share(&[(0, 18)], &[(18, 36)]), 36);
+        assert_eq!(
+            found,
+            vec![
+                Segment {
+                    start: 0.0,
+                    len: 0.5,
+                    kind: SegmentKind::Serving
+                },
+                Segment {
+                    start: 0.5,
+                    len: 0.5,
+                    kind: SegmentKind::Loading
+                },
+            ]
+        );
+        assert_eq!(
+            share_text(&share(&[(0, 18)], &[(18, 36)])),
+            "0–17 · cargando 18–35"
+        );
+    }
+
+    #[test]
+    fn a_model_without_a_measured_speed_shows_a_dash_and_not_zero_tok_s() {
+        let model = NetworkModel {
+            name: "X".into(),
+            tokens_per_second: None,
+            ..NetworkModel::default()
+        };
+        assert_eq!(model_row(&model, None).speed, NONE);
+    }
+
+    #[test]
+    fn a_model_with_zero_layers_has_no_bar_and_no_division_by_zero() {
+        assert!(segments(&share(&[(0, 4)], &[]), 0).is_empty());
+        let model = NetworkModel {
+            name: "X".into(),
+            layers: Some(0),
+            ..NetworkModel::default()
+        };
+        let row = model_row(&model, None);
+        assert_eq!(row.fraction, 0.0);
+        assert_eq!(row.covered, "0/0 capas");
+        // With no known total, the bar uses the farthest layer seen.
+        let unknown = NetworkModel {
+            name: "Y".into(),
+            nodes: vec![share(&[(0, 4)], &[])],
+            ..NetworkModel::default()
+        };
+        assert_eq!(model_row(&unknown, None).detail[0].segments[0].len, 1.0);
+    }
+
+    #[test]
+    fn peers_are_shortened_and_memory_uses_a_comma() {
+        assert_eq!(short_peer("12D3KooWabcdefgh12345678"), "…12345678");
+        assert_eq!(short_peer("short"), "short");
+        let memory = Memory {
+            bytes: (5.25 * (1u64 << 30) as f64) as u64,
+        };
+        assert_eq!(gib(&memory), "5,3 GiB");
+    }
+
+    #[test]
+    fn unmeasured_traffic_says_so() {
+        let network = network_view(&Status::default());
+        let value = |name: &str| {
+            network
+                .traffic
+                .iter()
+                .find(|(n, _)| n == name)
+                .unwrap()
+                .1
+                .clone()
+        };
+        assert_eq!(value("Turnos atendidos a otros"), "sin medir");
+        assert_eq!(value("Bytes compartidos"), "sin medir");
+        assert_eq!(network.credits, "sin medir");
+    }
+
+    #[test]
+    fn hardware_and_layers_read_as_the_design_says() {
+        let status: Status = serde_json::from_str(
+            r#"{"nodes":{"local":{"peer":"me","device":"vulkan: RTX 3060 Ti",
+                "ram":{"total":{"bytes":17072668262},"free":{"bytes":8589934592}},
+                "layers":[{"model":"M.gguf","tramos":[{"tramo":"0..18","trunk":true}],
+                           "disk":["35..36"],"taking":["18..35 (trunk)"]}]},
+                "peers":[{"peer":"x","ram":{"offered":{"bytes":3968000000}},"layer_micros":3000}]}}"#,
+        )
+        .unwrap();
+        let view = network_view(&status);
+        assert_eq!(
+            view.peers[0].hardware,
+            "vulkan: RTX 3060 Ti · RAM 15,9 GiB (libre 8,0)"
+        );
+        assert_eq!(
+            view.peers[0].serving,
+            "M 0–17 · disco 35–35 · cargando 18–34"
+        );
+        assert_eq!(view.peers[1].hardware, "RAM ofrecida 3,7 GiB · 3,0 ms/capa");
+        let _: Vote = Vote::default();
+    }
+
+    const AGENTS: &str = include_str!("../tests/fixtures/agents.json");
+    const ACTIVITY: &str = include_str!("../tests/fixtures/activity.json");
+    const NOW: u64 = 1_765_000_120;
+
+    fn agents_fixture() -> AgentsReply {
+        serde_json::from_str(AGENTS).unwrap()
+    }
+
+    fn activity_fixture() -> Vec<Entry> {
+        serde_json::from_str::<crate::agents::ActivityReply>(ACTIVITY)
+            .unwrap()
+            .entries
+    }
+
+    #[test]
+    fn agents_are_listed_with_access_first_then_unknown_then_revoked() {
+        let rows = agents_view(&agents_fixture(), NOW);
+        let keys: Vec<_> = rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["opencode", "?opencode", "vscode"]);
+        assert_eq!(
+            rows[0],
+            AgentRowView {
+                key: "opencode".into(),
+                name: "OpenCode".into(),
+                state: "Con acceso".into(),
+                model: "Auto".into(),
+                usage: "3 peticiones · hace 2 min".into(),
+                busy: "Trabajando 5 min".into(),
+                busy_kind: BusyKind::Working,
+                known: true,
+                revoked: false,
+            }
+        );
+        assert_eq!(rows[1].name, "Desconocida (OpenCode)");
+        assert_eq!(rows[1].state, "Sin clave");
+        assert!(!rows[1].known);
+        assert_eq!(rows[2].state, "Sin acceso");
+        assert_eq!(rows[2].model, "qwen3-4b");
+    }
+
+    #[test]
+    fn an_agent_that_never_asked_says_so() {
+        let mut reply = agents_fixture();
+        reply.agents[0].requests = 0;
+        reply.agents[0].last = None;
+        assert_eq!(agents_view(&reply, NOW)[0].usage, "Sin uso");
+    }
+
+    #[test]
+    fn one_request_is_singular() {
+        let mut reply = agents_fixture();
+        reply.agents[0].requests = 1;
+        assert_eq!(agents_view(&reply, NOW)[0].usage, "1 petición · hace 2 min");
+    }
+
+    #[test]
+    fn the_activity_is_of_the_selected_agent_only() {
+        let entries = activity_fixture();
+        let rows = activity_view(&entries, "opencode", NOW);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows[0].note,
+            "pedido qwen3-14b, no disponible: atendido por qwen3-4b"
+        );
+        assert_eq!(rows[0].tokens, "24 + 3");
+        assert_eq!(rows[0].speed, "1,5 tok/s");
+        assert_eq!(rows[0].nodes, "2");
+        assert_eq!(rows[1].note, "");
+        assert_eq!(
+            activity_view(&entries, "?opencode", NOW).len(),
+            1,
+            "those without a key, by kind"
+        );
+        assert!(activity_view(&entries, "nobody", NOW).is_empty());
+    }
+
+    #[test]
+    fn the_activity_says_how_auto_chose() {
+        let rows = activity_view(&activity_fixture(), "opencode", NOW);
+        let notes: Vec<&str> = rows.iter().map(|row| row.note.as_str()).collect();
+        assert!(notes.contains(&"Auto (petición pesada)"), "{notes:?}");
+        let skipped = "Auto (petición ligera): qwen3-4b saturado, atendido por qwen3-14b";
+        assert!(notes.contains(&skipped), "{notes:?}");
+        let unavailable = "pedido qwen3-14b, no disponible: atendido por qwen3-4b";
+        assert!(notes.contains(&unavailable), "{notes:?}");
+        assert!(notes.contains(&""), "an entry without a route has no note");
+    }
+
+    #[test]
+    fn an_unknown_weight_is_still_auto() {
+        let route = Route {
+            weight: "huge".into(),
+            skipped: None,
+        };
+        let entry = Entry {
+            route: Some(route),
+            agent: Some("a".into()),
+            ..Entry::default()
+        };
+        assert_eq!(activity_view(&[entry], "a", NOW)[0].note, "Auto");
+    }
+
+    #[test]
+    fn an_entry_from_the_future_does_not_panic() {
+        let entries = activity_fixture();
+        assert_eq!(activity_view(&entries, "opencode", 0)[0].when, "hace 0 s");
+    }
+
+    #[test]
+    fn the_model_options_start_with_auto_and_keep_a_fixed_model_the_network_lost() {
+        assert_eq!(model_options(None, None), ["Auto"]);
+        assert_eq!(
+            model_options(None, Some("qwen3-14b")),
+            ["Auto", "qwen3-14b"]
+        );
+        let status = fixture();
+        let ids: Vec<String> = status.network.iter().filter_map(|m| m.id.clone()).collect();
+        let options = model_options(Some(&status), Some(&ids[0]));
+        assert_eq!(options.len(), 1 + ids.len(), "no duplicates: {options:?}");
+        assert_eq!(options[1], ids[0]);
+    }
+
+    #[test]
+    fn a_working_agent_says_for_how_long_and_a_waiting_one_is_queued() {
+        let rows = agents_view(&agents_fixture(), 1765000000);
+        let busy = |row: usize| (rows[row].busy.as_str(), rows[row].busy_kind);
+        assert_eq!(busy(0), ("Trabajando 3 min", BusyKind::Working));
+        assert_eq!(busy(1), ("En cola", BusyKind::Queued));
+        assert_eq!(busy(2), ("", BusyKind::Idle));
+    }
+
+    #[test]
+    fn an_agent_that_never_asked_is_without_use() {
+        let mut reply = agents_fixture();
+        reply.agents[0].requests = 0;
+        reply.agents[0].last = None;
+        reply.agents[0].busy = None;
+        let row = &agents_view(&reply, NOW)[0];
+        assert_eq!(
+            (row.usage.as_str(), row.busy_kind),
+            ("Sin uso", BusyKind::Idle)
+        );
+    }
+
+    #[test]
+    fn working_for_less_than_a_minute_says_so() {
+        let mut reply = agents_fixture();
+        reply.agents[0].busy = Some(Busy {
+            since: 1764999980,
+            answering: true,
+        });
+        assert_eq!(agents_view(&reply, 1765000000)[0].busy, "Trabajando <1 min");
+    }
+
+    #[test]
+    fn the_chats_list_says_when_each_was_last_used() {
+        let chats = [Summary {
+            id: 1765000000000,
+            title: "hola".into(),
+            updated: 1765000000 - 120,
+        }];
+        let rows = chats_view(&chats, 1765000000);
+        assert_eq!(
+            rows,
+            [ChatRowView {
+                id: "1765000000000".into(),
+                title: "hola".into(),
+                when: "hace 2 min".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn the_node_summary_counts_peers_credits_and_device() {
+        let mut status = fixture();
+        status.credits.value = Some(12.34);
+        let rows = node_summary(Some(&status));
+        let names: Vec<_> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(names, ["Pares", "Créditos", "GPU"]);
+        assert_eq!(rows[0].1, status.nodes.peers.len().to_string());
+        assert_eq!(rows[1].1, "12,3");
+        assert_eq!(rows[2].1, status.nodes.local.device);
+        let none: Vec<_> = node_summary(None).into_iter().map(|r| r.1).collect();
+        assert_eq!(none, ["—", "—", "—"]);
+    }
+
+    #[test]
+    fn the_model_label_says_who_really_answers() {
+        assert_eq!(model_label(None, ""), "Modelo: Auto");
+        assert_eq!(model_label(None, "qwen3-4b"), "Modelo: Auto · qwen3-4b");
+        assert_eq!(
+            model_label(Some("qwen3-4b"), "qwen3-4b"),
+            "Modelo: qwen3-4b"
+        );
+        assert_eq!(
+            model_label(Some("qwen3-14b"), "qwen3-4b"),
+            "Modelo: qwen3-14b · atendido por qwen3-4b"
+        );
+    }
+
+    #[test]
+    fn the_context_text_counts_prompt_and_answer() {
+        let usage = Usage {
+            prompt_tokens: 1200,
+            completion_tokens: 34,
+            cached_tokens: 800,
+        };
+        assert_eq!(
+            context_text(Some(&usage)),
+            "Contexto: 1234 tokens (800 ya en los nodos)"
+        );
+        assert_eq!(context_text(None), "");
+    }
+
+    #[test]
+    fn kinds_have_names() {
+        assert_eq!(kind_name("vscode"), "VS Code");
+        assert_eq!(kind_name("whatever"), "Otro cliente");
+    }
+}

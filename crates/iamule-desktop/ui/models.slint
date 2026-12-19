@@ -1,0 +1,492 @@
+﻿import { ScrollView, Spinner } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { EmptyState } from "empty.slint";
+
+export struct ModelRow {
+    name: string,
+    id: string,
+    nodes: int,
+    covered: string,
+    fraction: float,
+    state: string,
+    // 0 ready, 1 loading, 2 missing, 3 unknown
+    state-kind: int,
+    speed: string,
+    chosen: bool,
+}
+
+// A model of the catalogue: what the app can download, delete or choose.
+export struct CatalogueRow {
+    id: string,
+    name: string,
+    size: string,
+    memory: string,
+    place: string,
+    state: string,
+    // 0 ready, 1 loading, 2 missing (partial or not downloaded)
+    state-kind: int,
+    chosen: bool,
+    can-choose: bool,
+    can-download: bool,
+    can-delete: bool,
+    note: string,
+}
+
+// What one node holds of the model at `model-index`.
+export struct NodeRow {
+    model-index: int,
+    node-index: int,
+    short: string,
+    local: bool,
+    text: string,
+}
+
+// A stretch of layers of one node, as fractions of the model. kind: 0 serving, 1 disk, 2 loading.
+export struct SegmentRow {
+    model-index: int,
+    node-index: int,
+    start: float,
+    len: float,
+    kind: int,
+}
+
+export struct VoteRow {
+    short: string,
+    local: bool,
+    offer: string,
+    model: string,
+    accepts: string,
+}
+
+component Bar inherits Rectangle {
+    in property <float> fraction;
+    in property <color> fill;
+    height: 8px;
+    border-radius: Theme.radius-s;
+    background: Theme.border;
+    Rectangle {
+        x: 0px;
+        width: parent.width * clamp(root.fraction, 0, 1);
+        height: parent.height;
+        border-radius: Theme.radius-s;
+        background: root.fill;
+    }
+}
+
+// A small button of the catalogue. Its accessible label names the model it acts on.
+component Action inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    callback clicked();
+    height: 28px;
+    min-width: 76px;
+    border-radius: Theme.radius-s;
+    border-width: 1px;
+    border-color: root.primary ? Theme.accent : Theme.border;
+    background: root.primary ? Theme.accent : touch.has-hover && root.enabled ? Theme.hover : transparent;
+    opacity: root.enabled ? 1.0 : Theme.disabled-opacity;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+    HorizontalLayout {
+        padding-left: Theme.space-m;
+        padding-right: Theme.space-m;
+        Text {
+            text: root.text;
+            color: root.primary ? Theme.on-accent : Theme.text;
+            font-size: Theme.font-small;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component ModelsPage inherits Rectangle {
+    in property <string> data-state;
+    in property <[ModelRow]> models;
+    in property <[NodeRow]> nodes;
+    in property <[SegmentRow]> segments;
+    in property <[VoteRow]> votes;
+    in-out property <int> selected-model: -1;
+
+    // The catalogue: every model the app knows, with what the person can do to it.
+    in property <[CatalogueRow]> catalogue;
+    in property <bool> auto-chosen;
+    in property <string> catalogue-notice;
+    // False while the API does not answer: the rows stay, the buttons do nothing.
+    in property <bool> catalogue-fresh;
+    in property <bool> read-only;
+    callback choose(string);
+    callback download(string);
+    callback delete(string);
+    // The row waiting for the person to confirm, and what is to be done to it.
+    property <string> pending-id;
+    property <string> pending-action;
+    property <bool> can-act: root.catalogue-fresh && !root.read-only;
+
+    function state-color(kind: int) -> color {
+        kind == 0 ? Theme.ok : kind == 1 ? Theme.warn : kind == 2 ? Theme.bad : Theme.muted
+    }
+    function segment-color(kind: int) -> color {
+        kind == 0 ? Theme.accent : kind == 1 ? Theme.warn : Theme.muted
+    }
+
+    VerticalLayout {
+        padding: Theme.space-xl;
+        spacing: Theme.space-m;
+        HorizontalLayout {
+            spacing: Theme.space-m;
+            Text {
+                text: "Modelos";
+                color: Theme.text;
+                font-size: Theme.font-hero;
+                font-weight: 700;
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: root.data-state;
+                color: root.data-state == "Arrancando…" ? Theme.muted : Theme.bad;
+                vertical-alignment: center;
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: Theme.space-s;
+                alignment: start;
+                Text {
+                    text: "Catálogo";
+                    color: Theme.text;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                }
+                if root.catalogue-notice != "": Text {
+                    text: root.catalogue-notice;
+                    color: Theme.bad;
+                    wrap: word-wrap;
+                }
+                if !root.catalogue-fresh: Text {
+                    text: "Sin datos del catálogo: el nodo no está en marcha.";
+                    color: Theme.muted;
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-m;
+                    Action {
+                        text: "Auto";
+                        label: "Auto";
+                        primary: root.auto-chosen;
+                        enabled: root.can-act && !root.auto-chosen;
+                        clicked => {
+                            root.pending-id = "";
+                            root.choose("auto");
+                        }
+                    }
+                    Text {
+                        text: root.auto-chosen ? "IAMule elige el modelo según lo que sirva la red." : "Elige un modelo a mano o vuelve a Auto.";
+                        color: Theme.muted;
+                        font-size: Theme.font-small;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                }
+                for row in root.catalogue: Rectangle {
+                    background: Theme.surface;
+                    border-radius: Theme.radius-m;
+                    border-width: row.chosen ? 1px : 0px;
+                    border-color: Theme.accent;
+                    VerticalLayout {
+                        padding: Theme.space-m;
+                        spacing: Theme.space-s;
+                        HorizontalLayout {
+                            spacing: Theme.space-m;
+                            Text {
+                                text: row.name;
+                                color: Theme.text;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            if row.chosen: Text {
+                                text: "en uso";
+                                color: Theme.accent;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: row.state;
+                                color: root.state-color(row.state-kind);
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            if row.can-choose: Action {
+                                text: "Elegir";
+                                label: "Elegir " + row.name;
+                                enabled: root.can-act;
+                                clicked => {
+                                    root.pending-id = "";
+                                    root.choose(row.id);
+                                }
+                            }
+                            if row.can-download: Action {
+                                text: "Descargar";
+                                label: "Descargar " + row.name;
+                                enabled: root.can-act;
+                                clicked => {
+                                    root.pending-id = row.id;
+                                    root.pending-action = "download";
+                                }
+                            }
+                            if row.can-delete: Action {
+                                text: "Borrar";
+                                label: "Borrar " + row.name;
+                                enabled: root.can-act;
+                                clicked => {
+                                    root.pending-id = row.id;
+                                    root.pending-action = "delete";
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.space-m;
+                            Text {
+                                text: "Ocupa " + row.size + " · pide " + row.memory + " de memoria";
+                                color: Theme.muted;
+                                font-size: Theme.font-small;
+                            }
+                            Text {
+                                text: row.place;
+                                color: row.place == "Necesita la red" ? Theme.warn : Theme.muted;
+                                font-size: Theme.font-small;
+                            }
+                            Text {
+                                text: row.note;
+                                color: Theme.muted;
+                                font-size: Theme.font-small;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        if root.pending-id == row.id: HorizontalLayout {
+                            spacing: Theme.space-m;
+                            Text {
+                                text: root.pending-action == "download" ? "¿Descargar " + row.name + "? Ocupa " + row.size + "." : "¿Borrar " + row.name + " de este PC? Libera hasta " + row.size + ".";
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            Action {
+                                text: "Confirmar";
+                                label: "Confirmar";
+                                primary: true;
+                                enabled: root.can-act;
+                                clicked => {
+                                    root.pending-id = "";
+                                    if root.pending-action == "download" {
+                                        root.download(row.id);
+                                    } else {
+                                        root.delete(row.id);
+                                    }
+                                }
+                            }
+                            Action {
+                                text: "Cancelar";
+                                label: "Cancelar";
+                                clicked => {
+                                    root.pending-id = "";
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle {
+                    height: Theme.space-m;
+                }
+                Text {
+                    text: "En la red";
+                    color: Theme.text;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                }
+                if root.models.length == 0: Rectangle {
+                    height: 220px;
+                    if root.data-state == "Arrancando…": VerticalLayout {
+                        alignment: center;
+                        spacing: Theme.space-m;
+                        Rectangle {
+                            opacity: Theme.loading-opacity;
+                            Spinner {
+                                width: 32px;
+                                height: 32px;
+                            }
+                        }
+                        Text {
+                            text: "Cargando modelos…";
+                            color: Theme.muted;
+                            horizontal-alignment: center;
+                        }
+                    }
+                    if root.data-state != "" && root.data-state != "Arrancando…": EmptyState {
+                        art: @image-url("illustrations/error.png");
+                        title: "Aún no tienes modelos";
+                        body: root.data-state;
+                    }
+                    if root.data-state == "": EmptyState {
+                        art: @image-url("illustrations/empty-models.png");
+                        title: "Aún no tienes modelos";
+                        body: "Cuando la red los sirva aparecerán aquí.";
+                    }
+                }
+                for model[i] in root.models: Rectangle {
+                    drop-shadow-blur: Theme.shadow-blur;
+                    drop-shadow-color: Theme.shadow-color;
+                    drop-shadow-offset-y: 2px;
+                    background: Theme.surface;
+                    border-radius: Theme.radius-m;
+                    border-width: root.selected-model == i ? 1px : 0px;
+                    border-color: Theme.accent;
+                    VerticalLayout {
+                        padding: Theme.space-m;
+                        spacing: Theme.space-s;
+                        head := Rectangle {
+                            height: 52px;
+                            accessible-role: button;
+                            accessible-label: model.name;
+                            accessible-action-default => {
+                                root.selected-model = root.selected-model == i ? -1 : i;
+                            }
+                            VerticalLayout {
+                                spacing: Theme.space-s;
+                                HorizontalLayout {
+                                    spacing: Theme.space-m;
+                                    Text {
+                                        text: model.name;
+                                        color: Theme.text;
+                                        font-weight: 700;
+                                    }
+                                    if model.chosen: Text {
+                                        text: "en uso";
+                                        color: Theme.accent;
+                                    }
+                                    Text {
+                                        text: model.nodes == 1 ? "1 nodo" : model.nodes + " nodos";
+                                        color: Theme.muted;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Text {
+                                        text: model.speed;
+                                        color: Theme.muted;
+                                    }
+                                    Text {
+                                        text: model.state;
+                                        color: root.state-color(model.state-kind);
+                                        font-weight: 700;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: Theme.space-m;
+                                    Bar {
+                                        fraction: model.fraction;
+                                        fill: root.state-color(model.state-kind);
+                                        horizontal-stretch: 1;
+                                    }
+                                    Text {
+                                        text: model.covered;
+                                        color: Theme.muted;
+                                        font-size: Theme.font-small;
+                                    }
+                                }
+                            }
+                            TouchArea {
+                                clicked => {
+                                    root.selected-model = root.selected-model == i ? -1 : i;
+                                }
+                            }
+                        }
+                        if root.selected-model == i: VerticalLayout {
+                            spacing: Theme.space-s;
+                            for node in root.nodes: HorizontalLayout {
+                                spacing: Theme.space-m;
+                                if node.model-index == i: Text {
+                                    text: node.local ? "Este PC" : node.short;
+                                    color: Theme.text;
+                                    width: 110px;
+                                    vertical-alignment: center;
+                                }
+                                if node.model-index == i: Rectangle {
+                                    height: 10px;
+                                    horizontal-stretch: 1;
+                                    border-radius: Theme.radius-s;
+                                    background: Theme.border;
+                                    for seg in root.segments: Rectangle {
+                                        if seg.model-index == i && seg.node-index == node.node-index: Rectangle {
+                                            x: parent.width * seg.start;
+                                            width: parent.width * seg.len;
+                                            height: parent.height;
+                                            background: root.segment-color(seg.kind);
+                                            opacity: seg.kind == 2 ? 0.55 : 1.0;
+                                        }
+                                    }
+                                }
+                                if node.model-index == i: Text {
+                                    text: node.text;
+                                    color: Theme.muted;
+                                    font-size: Theme.font-small;
+                                    width: 200px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.votes.length > 0: Rectangle {
+                    height: 8px;
+                }
+                if root.votes.length > 0: Text {
+                    text: "Votos";
+                    color: Theme.text;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                }
+                if root.votes.length > 0: HorizontalLayout {
+                    spacing: Theme.space-m;
+                    padding-left: Theme.space-m;
+                    padding-right: Theme.space-m;
+                    Text { text: "Nodo"; color: Theme.muted; width: 110px; }
+                    Text { text: "Memoria ofrecida"; color: Theme.muted; width: 140px; }
+                    Text { text: "Vota por"; color: Theme.muted; horizontal-stretch: 1; }
+                    Text { text: "Acepta"; color: Theme.muted; horizontal-stretch: 1; }
+                }
+                for vote in root.votes: Rectangle {
+                    height: 30px;
+                    background: Theme.surface;
+                    border-radius: Theme.radius-m;
+                    HorizontalLayout {
+                        spacing: Theme.space-m;
+                        padding-left: Theme.space-m;
+                        padding-right: Theme.space-m;
+                        Text { text: vote.local ? "Este PC" : vote.short; color: Theme.text; width: 110px; vertical-alignment: center; }
+                        Text { text: vote.offer; color: Theme.text; width: 140px; vertical-alignment: center; }
+                        Text { text: vote.model; color: Theme.text; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                        Text { text: vote.accepts; color: Theme.text; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                    }
+                }
+            }
+        }
+    }
+}
+

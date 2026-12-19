@@ -1,0 +1,312 @@
+{
+  "clients": [],
+  "contribution": {
+    "bytes": {
+      "bytes": 0,
+      "gb": 0.0,
+      "gib": 0.0
+    },
+    "bytes_shared": null,
+    "layers": 1,
+    "node_status_at": null,
+    "pieces": 0,
+    "requests_local": 0,
+    "turns_for_peers": null
+  },
+  "credits": {
+    "formula": "",
+    "note": "",
+    "value": null
+  },
+  "downloads": {
+    "done": {
+      "bytes": {
+        "bytes": 0,
+        "gb": 0.0,
+        "gib": 0.0
+      },
+      "count": 0,
+      "percent": 0.0,
+      "total": 0,
+      "total_bytes": {
+        "bytes": 0,
+        "gb": 0.0,
+        "gib": 0.0
+      }
+    },
+    "downloading": {
+      "bytes": {
+        "bytes": 0,
+        "gb": 0.0,
+        "gib": 0.0
+      },
+      "count": 0,
+      "percent": 0.0,
+      "total": 0,
+      "total_bytes": {
+        "bytes": 0,
+        "gb": 0.0,
+        "gib": 0.0
+      }
+    },
+    "failed": {
+      "bytes": {
+        "bytes": 0,
+        "gb": 0.0,
+        "gib": 0.0
+      },
+      "count": 0,
+      "percent": 0.0,
+      "total": 0,
+      "total_bytes": {
+        "bytes": 0,
+        "gb": 0.0,
+        "gib": 0.0
+      }
+    },
+    "note": "",
+    "queued": {
+      "bytes": {
+        "bytes": 0,
+        "gb": 0.0,
+        "gib": 0.0
+      },
+      "count": 0,
+      "percent": 0.0,
+      "total": 0,
+      "total_bytes": {
+        "bytes": 0,
+        "gb": 0.0,
+        "gib": 0.0
+      }
+    }
+  },
+  "model": {
+    "chosen": "qwen3-4b",
+    "ladder": [
+      {
+        "id": "glm-4.7-flash",
+        "need": {
+          "bytes": 17864235520,
+          "gb": 17.864,
+          "gib": 16.637
+        },
+        "need_gib": 16.637,
+        "reserve": {
+          "bytes": 2765474146,
+          "gb": 2.765,
+          "gib": 2.576
+        },
+        "reserve_gib": 2.576
+      },
+      {
+        "id": "qwen3-14b",
+        "need": {
+          "bytes": 7920066560,
+          "gb": 7.92,
+          "gib": 7.376
+        },
+        "need_gib": 7.376,
+        "reserve": {
+          "bytes": 6289999454,
+          "gb": 6.29,
+          "gib": 5.858
+        },
+        "reserve_gib": 5.858
+      },
+      {
+        "id": "qwen3-4b",
+        "need": {
+          "bytes": 2172248064,
+          "gb": 2.172,
+          "gib": 2.023
+        },
+        "need_gib": 2.023,
+        "reserve": {
+          "bytes": 5264912478,
+          "gb": 5.265,
+          "gib": 4.903
+        },
+        "reserve_gib": 4.903
+      }
+    ]
+  },
+  "models": [],
+  "models_dir": {
+    "path": "C:\\Users\\someone\\AppData\\Local\\IAMule\\models",
+    "source": "default"
+  },
+  "network": [
+    {
+      "covered": 36,
+      "id": "qwen3-4b",
+      "layers": 36,
+      "name": "Qwen3-4B-Q4_K_M",
+      "nodes": [
+        {
+          "disk": [],
+          "layer_micros": 1000,
+          "loading": [],
+          "local": true,
+          "peer": "12D3KooWtest",
+          "serving": [
+            [
+              0,
+              18
+            ]
+          ]
+        },
+        {
+          "disk": [],
+          "layer_micros": 3000,
+          "loading": [],
+          "local": false,
+          "peer": "12D3KooWpeer",
+          "serving": [
+            [
+              18,
+              36
+            ]
+          ]
+        }
+      ],
+      "state": "ready",
+      "tokens_per_second": 13.88888888888889
+    }
+  ],
+  "nodes": {
+    "local": {
+      "caches": null,
+      "device": "cpu",
+      "gpu": null,
+      "layer_micros": 1000,
+      "layers": [
+        {
+          "disk": [],
+          "disk_taking": [],
+          "model": "Qwen3-4B-Q4_K_M.gguf",
+          "taking": [],
+          "tramos": [
+            {
+              "experts": "0..8",
+              "on_gpu": true,
+              "tramo": "0..18",
+              "trunk": true
+            },
+            {
+              "experts": "8..16",
+              "on_gpu": false,
+              "tramo": "18..36",
+              "trunk": false
+            }
+          ]
+        }
+      ],
+      "link": null,
+      "peer": "12D3KooWtest",
+      "ram": {
+        "disk_free": {
+          "bytes": 1073741824,
+          "gb": 1.074,
+          "gib": 1.0
+        },
+        "free": {
+          "bytes": 8589934592,
+          "gb": 8.59,
+          "gib": 8.0
+        },
+        "offered": {
+          "bytes": 0,
+          "gb": 0.0,
+          "gib": 0.0
+        },
+        "own": {
+          "bytes": 0,
+          "gb": 0.0,
+          "gib": 0.0
+        },
+        "total": {
+          "bytes": 17179869184,
+          "gb": 17.18,
+          "gib": 16.0
+        }
+      },
+      "rtt_ms": null
+    },
+    "peers": [
+      {
+        "caches": null,
+        "device": "unknown",
+        "gpu": null,
+        "layer_micros": 3000,
+        "layers": [
+          {
+            "disk": [],
+            "disk_taking": [],
+            "model": "Qwen3-4B-Q4_K_M",
+            "taking": [],
+            "tramos": [
+              {
+                "experts": "0..0",
+                "on_gpu": false,
+                "tramo": "18..36",
+                "trunk": true
+              }
+            ]
+          }
+        ],
+        "link": "relay-only",
+        "peer": "12D3KooWpeer",
+        "ram": {
+          "disk_free": {
+            "bytes": 0,
+            "gb": 0.0,
+            "gib": 0.0
+          },
+          "free": {
+            "bytes": 0,
+            "gb": 0.0,
+            "gib": 0.0
+          },
+          "offered": {
+            "bytes": 0,
+            "gb": 0.0,
+            "gib": 0.0
+          },
+          "own": {
+            "bytes": 0,
+            "gb": 0.0,
+            "gib": 0.0
+          },
+          "total": {
+            "bytes": 0,
+            "gb": 0.0,
+            "gib": 0.0
+          }
+        },
+        "rtt_ms": 12.4
+      }
+    ]
+  },
+  "votes": [
+    {
+      "accepts": [
+        "glm-4.7-flash",
+        "qwen3-4b"
+      ],
+      "local": false,
+      "model": "",
+      "offer": {
+        "bytes": 8912896000,
+        "gb": 8.913,
+        "gib": 8.301
+      },
+      "peer": "12D3KooWvoter",
+      "ram": {
+        "bytes": 3879731200,
+        "gb": 3.88,
+        "gib": 3.613
+      }
+    }
+  ]
+}

@@ -1,0 +1,54 @@
+﻿import { Theme } from "theme.slint";
+
+// A list of `name: value` rows, for the screens that only read.
+export struct KeyValue {
+    key: string,
+    value: string,
+}
+
+export component KeyValueList inherits Rectangle {
+    in property <string> title;
+    in property <[KeyValue]> rows;
+    in property <string> empty-text;
+
+    VerticalLayout {
+        padding: Theme.space-xl;
+        spacing: Theme.space-m;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: Theme.font-hero;
+            font-weight: 700;
+        }
+        if root.rows.length == 0: Text {
+            text: root.empty-text;
+            color: Theme.muted;
+        }
+        for row in root.rows: Rectangle {
+            height: 32px;
+            background: Theme.surface;
+            border-radius: Theme.radius-m;
+            HorizontalLayout {
+                padding-left: Theme.space-m;
+                padding-right: Theme.space-m;
+                spacing: Theme.space-m;
+                Text {
+                    text: row.key;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: row.value;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+        }
+    }
+}
+

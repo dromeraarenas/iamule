@@ -1,0 +1,182 @@
+﻿import { Button, ComboBox, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { NameInput, Confirm } from "agents.slint";
+import { EmptyState } from "empty.slint";
+
+// One message of the open chat. `model` is the one that wrote it; empty for the person's.
+export struct ChatMessageRow {
+    mine: bool,
+    text: string,
+    model: string,
+}
+
+// The open chat: its messages, the model it talks to and the box to write in.
+export component ChatPanel inherits Rectangle {
+    in property <[ChatMessageRow]> messages;
+    in property <bool> busy;
+    // Why the answer waits, or why it failed; empty for none.
+    in property <string> notice;
+    in property <[string]> model-options;
+    in-out property <int> model-index;
+    in property <string> model-label;
+    in property <string> context;
+    // A saved chat can be deleted; a new one has nothing to delete.
+    in property <bool> deletable;
+    callback send(string);
+    callback stop();
+    callback model-chosen(string);
+    callback delete();
+
+    // The dialog is a property of the panel, so a poll never closes it.
+    property <bool> confirm-delete;
+    // The list follows a growing answer as long as it was at the end.
+    property <bool> follow: true;
+
+    function submit() {
+        if (message.text != "" && !root.busy) {
+            root.send(message.text);
+            message.text = "";
+        }
+    }
+
+    VerticalLayout {
+        padding: Theme.space-xl;
+        spacing: Theme.space-m;
+        HorizontalLayout {
+            spacing: Theme.space-m;
+            Text {
+                text: "Chat";
+                color: Theme.text;
+                font-size: Theme.font-hero;
+                font-weight: 700;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            ComboBox {
+                model: root.model-options;
+                current-index <=> root.model-index;
+                accessible-label: "Modelo del chat";
+                selected(value) => {
+                    root.model-chosen(value);
+                }
+            }
+            if root.deletable: Button {
+                text: "Borrar chat";
+                clicked => {
+                    root.confirm-delete = true;
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: Theme.space-m;
+            Text {
+                text: root.model-label;
+                color: Theme.muted;
+                font-size: Theme.font-small;
+                accessible-role: text;
+                accessible-label: root.model-label;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: root.context;
+                color: Theme.muted;
+                font-size: Theme.font-small;
+                accessible-role: text;
+                accessible-label: root.context;
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            if root.messages.length == 0: EmptyState {
+                art: @image-url("illustrations/welcome.png");
+                title: "Te damos la bienvenida a IAMule";
+                body: "Escribe para empezar. El chat se queda en este equipo.";
+            }
+            list := ScrollView {
+                changed viewport-y => {
+                    root.follow = list.viewport-y + (list.viewport-height - list.visible-height) >= -4px;
+                }
+                changed viewport-height => {
+                    if (root.follow) {
+                        list.viewport-y = -max(0px, list.viewport-height - list.visible-height);
+                    }
+                }
+                VerticalLayout {
+                    spacing: Theme.space-s;
+                    alignment: start;
+                    for row in root.messages: HorizontalLayout {
+                        alignment: row.mine ? end : start;
+                        Rectangle {
+                            max-width: 560px;
+                            border-radius: Theme.radius-l;
+                            background: row.mine ? Theme.accent.with-alpha(0.25) : Theme.surface;
+                            accessible-role: text;
+                            accessible-label: row.text;
+                            VerticalLayout {
+                                padding: Theme.space-m;
+                                spacing: Theme.space-xs;
+                                if !row.mine && row.model != "": Text {
+                                    text: row.model;
+                                    color: Theme.muted;
+                                    font-size: Theme.font-small;
+                                }
+                                Text {
+                                    text: row.text;
+                                    color: Theme.text;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if root.notice != "": Text {
+            text: root.notice;
+            color: Theme.warn;
+            wrap: word-wrap;
+            accessible-role: text;
+            accessible-label: root.notice;
+        }
+        HorizontalLayout {
+            spacing: Theme.space-s;
+            message := NameInput {
+                label: "Mensaje";
+                horizontal-stretch: 1;
+                accepted => {
+                    root.submit();
+                }
+            }
+            if !root.busy: Button {
+                text: "Enviar";
+                primary: true;
+                enabled: message.text != "";
+                clicked => {
+                    root.submit();
+                }
+            }
+            if root.busy: Button {
+                text: "Detener";
+                clicked => {
+                    root.stop();
+                }
+            }
+        }
+    }
+
+    if root.confirm-delete: Confirm {
+        question: "¿Borrar este chat?";
+        detail: "Se borra de este equipo y no se puede recuperar.";
+        yes: "Borrar";
+        confirmed => {
+            root.confirm-delete = false;
+            root.delete();
+        }
+        cancelled => {
+            root.confirm-delete = false;
+        }
+    }
+}
+

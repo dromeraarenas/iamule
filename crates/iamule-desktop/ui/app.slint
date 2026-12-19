@@ -1,0 +1,414 @@
+﻿import { Button, Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { EmptyState } from "empty.slint";
+import { Sidebar, Page } from "sidebar.slint";
+import { KeyValueList, KeyValue } from "simple.slint";
+import { AboutPage } from "about.slint";
+import { NetworkPage, PeerRow } from "network.slint";
+import { AgentRow, ActivityRow } from "agents.slint";
+import { HomePage, ChatRow } from "home.slint";
+import { ChatMessageRow } from "chat.slint";
+import { ModelsPage, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow } from "models.slint";
+import { SettingsPage } from "settings.slint";
+import { FolderHint } from "folder_hint.slint";
+
+export { Page, Theme, KeyValue, PeerRow, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow }
+
+export component AppWindow inherits Window {
+    title: "IAMule";
+    icon: @image-url("../../../assets/icon/iamule.svg");
+    min-width: 960px;
+    min-height: 600px;
+    preferred-width: 1100px;
+    preferred-height: 700px;
+    background: Theme.background;
+
+    in-out property <Page> page: Page.home;
+    // "dark", "light" or "system"
+    in property <string> theme: "dark";
+    in property <string> version;
+
+    // The node: who can do what, and what to tell the person.
+    in property <bool> running;
+    in property <bool> can-start;
+    in property <bool> can-stop;
+    in property <bool> read-only;
+    in property <string> notice;
+    in-out property <bool> confirm-internet;
+    // false when the dialog was opened by the switch: it then offers only cancel and connect.
+    in property <bool> confirm-offers-local: true;
+    // Internet is the saved mode: what the switch shows.
+    in property <bool> internet;
+    /// The step of the node's connection, as text, and whether it is still going on.
+    in property <string> connection;
+    in property <bool> connecting;
+    callback internet-toggled(bool);
+    callback start-clicked();
+    callback stop-clicked();
+    callback internet-confirmed();
+    callback local-chosen();
+    callback internet-cancelled();
+
+    // What the screens show.
+    in property <string> data-state;
+    in property <string> network-summary;
+    in property <[PeerRow]> peers;
+    in property <[KeyValue]> traffic;
+    in property <string> credits;
+    in property <string> credits-note;
+    in property <[ModelRow]> models;
+    in property <[NodeRow]> model-nodes;
+    in property <[SegmentRow]> model-segments;
+    in property <[VoteRow]> votes;
+    in property <[KeyValue]> downloads;
+    in property <[KeyValue]> credit-rows;
+    in-out property <int> selected-model: -1;
+    // The catalogue of the Models screen.
+    in property <[CatalogueRow]> catalogue;
+    in property <bool> auto-chosen;
+    in property <string> catalogue-notice;
+    in property <bool> catalogue-fresh;
+    callback model-chosen(string);
+    callback model-download(string);
+    callback model-delete(string);
+
+    // The chats of the home screen.
+    in property <[ChatRow]> chats;
+    // Id of the open chat; empty while it is new and unsaved.
+    in-out property <string> selected-chat;
+    in property <[ChatMessageRow]> chat-messages;
+    in property <bool> chat-busy;
+    in property <string> chat-notice;
+    in property <[string]> chat-model-options;
+    in-out property <int> chat-model-index;
+    in property <string> chat-model-label;
+    in property <string> chat-context;
+    in property <[KeyValue]> node-summary;
+    callback chat-new();
+    callback chat-selected(string);
+    callback chat-delete(string);
+    callback chat-send(string);
+    callback chat-stop();
+    callback chat-model-chosen(string);
+
+    // The agents of the home screen.
+    in property <[AgentRow]> agents;
+    in property <[ActivityRow]> agent-activity;
+    in-out property <string> selected-agent;
+    in property <[string]> agent-model-options;
+    in-out property <int> agent-model-index;
+    in property <string> agent-base-url;
+    // Key of the selected agent; empty for those without a key or without access.
+    in property <string> agent-key;
+    // 0 OpenCode, 1 Continue, 2 generic
+    in-out property <int> config-kind;
+    in property <string> config-text;
+    // Where "Configurar OpenCode por mí" would write.
+    in property <string> opencode-path;
+    // The result of the last order, empty for none.
+    in property <string> agents-notice;
+    callback agent-selected(string);
+    callback agent-create(string);
+    callback agent-model-chosen(string, string);
+    callback agent-revoke(string);
+    callback config-kind-chosen(int);
+    callback opencode-configure();
+
+    // Settings
+    in property <bool> share: true;
+    in property <bool> keep-in-tray: true;
+    in property <bool> require-key;
+    in property <bool> require-key-known;
+    in property <string> models-folder;
+    in property <bool> models-folder-locked;
+    in property <string> settings-notice;
+    in-out property <string> folder-text: root.models-folder;
+    in property <bool> folder-hint;
+    property <bool> folder-picker-enabled: !root.read-only && !root.models-folder-locked;
+    callback share-toggled(bool);
+    callback tray-toggled(bool);
+    callback require-key-toggled(bool);
+    callback theme-chosen(string);
+    callback models-folder-chosen(string);
+    callback pick-models-folder();
+
+    function apply-theme() {
+        Theme.mode = root.theme;
+        Palette.color-scheme = root.theme == "dark" ? ColorScheme.dark : root.theme == "light" ? ColorScheme.light : ColorScheme.unknown;
+    }
+    init => {
+        root.apply-theme();
+    }
+    changed theme => {
+        root.apply-theme();
+    }
+    changed models-folder => {
+        root.folder-text = root.models-folder;
+    }
+
+    HorizontalLayout {
+        // Keeps the place of the Sidebar, which is declared after the pages to be drawn above them.
+        Rectangle {
+            width: sidebar.width;
+        }
+        VerticalLayout {
+            if root.notice != "": Rectangle {
+                height: 224px;
+                background: Theme.bad.with-alpha(0.12);
+                border-width: 1px;
+                border-color: Theme.bad.with-alpha(0.35);
+                VerticalLayout {
+                    padding: Theme.space-l;
+                    EmptyState {
+                        art: @image-url("illustrations/error.png");
+                        title: "Error";
+                        body: root.notice;
+                    }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                if root.page == Page.home: HomePage {
+                    data-state: root.data-state;
+                    chats: root.chats;
+                    selected-chat <=> root.selected-chat;
+                    chat-messages: root.chat-messages;
+                    chat-busy: root.chat-busy;
+                    chat-notice: root.chat-notice;
+                    chat-model-options: root.chat-model-options;
+                    chat-model-index <=> root.chat-model-index;
+                    chat-model-label: root.chat-model-label;
+                    chat-context: root.chat-context;
+                    agents: root.agents;
+                    activity: root.agent-activity;
+                    selected-agent <=> root.selected-agent;
+                    model-options: root.agent-model-options;
+                    model-index <=> root.agent-model-index;
+                    base-url: root.agent-base-url;
+                    key: root.agent-key;
+                    config-kind <=> root.config-kind;
+                    config-text: root.config-text;
+                    opencode-path: root.opencode-path;
+                    agents-notice: root.agents-notice;
+                    internet: root.internet;
+                    internet-enabled: !root.read-only;
+                    node-summary: root.node-summary;
+                    connection: root.connection;
+                    folder-hint: root.folder-hint;
+                    folder-picker-enabled: root.folder-picker-enabled;
+                    pick-models-folder => {
+                        root.pick-models-folder();
+                    }
+                    chat-new => {
+                        root.chat-new();
+                    }
+                    chat-selected(id) => {
+                        root.chat-selected(id);
+                    }
+                    chat-delete(id) => {
+                        root.chat-delete(id);
+                    }
+                    chat-send(text) => {
+                        root.chat-send(text);
+                    }
+                    chat-stop => {
+                        root.chat-stop();
+                    }
+                    chat-model-chosen(model) => {
+                        root.chat-model-chosen(model);
+                    }
+                    agent-selected(key) => {
+                        root.agent-selected(key);
+                    }
+                    agent-create(name) => {
+                        root.agent-create(name);
+                    }
+                    agent-model-chosen(id, model) => {
+                        root.agent-model-chosen(id, model);
+                    }
+                    agent-revoke(id) => {
+                        root.agent-revoke(id);
+                    }
+                    config-kind-chosen(kind) => {
+                        root.config-kind-chosen(kind);
+                    }
+                    opencode-configure => {
+                        root.opencode-configure();
+                    }
+                    internet-toggled(on) => {
+                        root.internet-toggled(on);
+                    }
+                }
+                if root.page == Page.network: NetworkPage {
+                    summary: root.network-summary;
+                    data-state: root.data-state;
+                    peers: root.peers;
+                    traffic: root.traffic;
+                    credits: root.credits;
+                    credits-note: root.credits-note;
+                }
+                if root.page == Page.models: ModelsPage {
+                    data-state: root.data-state;
+                    models: root.models;
+                    nodes: root.model-nodes;
+                    segments: root.model-segments;
+                    votes: root.votes;
+                    selected-model <=> root.selected-model;
+                    catalogue: root.catalogue;
+                    auto-chosen: root.auto-chosen;
+                    catalogue-notice: root.catalogue-notice;
+                    catalogue-fresh: root.catalogue-fresh;
+                    read-only: root.read-only;
+                    choose(id) => { root.model-chosen(id); }
+                    download(id) => { root.model-download(id); }
+                    delete(id) => { root.model-delete(id); }
+                }
+                if root.page == Page.downloads: VerticalLayout {
+                    spacing: Theme.space-m;
+                    if root.folder-hint: FolderHint {
+                        picker-enabled: root.folder-picker-enabled;
+                        pick-models-folder => {
+                            root.pick-models-folder();
+                        }
+                    }
+                    KeyValueList {
+                        vertical-stretch: 1;
+                        title: "Descargas";
+                        rows: root.downloads;
+                        empty-text: root.data-state != "" ? root.data-state : "Sin datos.";
+                    }
+                }
+                if root.page == Page.credits: KeyValueList {
+                    title: "Créditos";
+                    rows: root.credit-rows;
+                    empty-text: root.data-state != "" ? root.data-state : "Sin datos.";
+                }
+                if root.page == Page.settings: SettingsPage {
+                    share: root.share;
+                    keep-in-tray: root.keep-in-tray;
+                    require-key: root.require-key;
+                    require-key-known: root.require-key-known;
+                    models-folder: root.models-folder;
+                    models-folder-locked: root.models-folder-locked;
+                    settings-notice: root.settings-notice;
+                    read-only: root.read-only;
+                    internet: root.internet;
+                    theme: root.theme;
+                    folder-text <=> root.folder-text;
+                    share-toggled(v) => { root.share-toggled(v); }
+                    tray-toggled(v) => { root.tray-toggled(v); }
+                    require-key-toggled(v) => { root.require-key-toggled(v); }
+                    theme-chosen(v) => { root.theme-chosen(v); }
+                    models-folder-chosen(v) => { root.models-folder-chosen(v); }
+                    pick-models-folder => { root.pick-models-folder(); }
+                    internet-toggled(v) => { root.internet-toggled(v); }
+                }
+                if root.page == Page.about: AboutPage {
+                    version: root.version;
+                }
+            }
+        }
+    }
+
+    sidebar := Sidebar {
+        x: 0px;
+        y: 0px;
+        height: root.height;
+        page <=> root.page;
+        running: root.running;
+        can-start: root.can-start;
+        can-stop: root.can-stop;
+        connection: root.connection;
+        connecting: root.connecting;
+        start-clicked => {
+            root.start-clicked();
+        }
+        stop-clicked => {
+            root.stop-clicked();
+        }
+    }
+
+    // Asks before connecting to the Internet: the node would be visible outside the local network.
+    if root.confirm-internet: Rectangle {
+        background: Theme.overlay;
+        TouchArea { }
+        Rectangle {
+            width: 420px;
+            height: 190px;
+            border-radius: Theme.radius-l;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            VerticalLayout {
+                padding: Theme.space-xl;
+                spacing: Theme.space-m;
+                Text {
+                    text: "¿Conectar a internet?";
+                    color: Theme.text;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "El nodo será visible fuera de tu red local.";
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-m;
+                    alignment: end;
+                    Button {
+                        text: "Cancelar";
+                        clicked => {
+                            root.confirm-internet = false;
+                            root.internet-cancelled();
+                        }
+                    }
+                    if root.confirm-offers-local: Button {
+                        text: "Solo local";
+                        clicked => {
+                            root.confirm-internet = false;
+                            root.local-chosen();
+                        }
+                    }
+                    Button {
+                        text: "Conectar";
+                        primary: true;
+                        clicked => {
+                            root.confirm-internet = false;
+                            root.internet-confirmed();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+// The icon in the notification area, with its menu. The code decides what the
+// entries do (show the window, quit).
+export component Tray inherits SystemTrayIcon {
+    icon: @image-url("../../../assets/icon/iamule.svg");
+    tooltip: "IAMule";
+    callback open();
+    callback quit();
+    clicked => {
+        root.open();
+    }
+    Menu {
+        MenuItem {
+            title: "Abrir";
+            activated => {
+                root.open();
+            }
+        }
+        MenuItem {
+            title: "Salir";
+            activated => {
+                root.quit();
+            }
+        }
+    }
+}
+

@@ -1,0 +1,470 @@
+﻿import { Button, ComboBox, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// One entry of the agents list. `key` is what a click selects: the agent id, or
+// "?<kind>" for the requests that came without a key.
+export struct AgentRow {
+    key: string,
+    name: string,
+    // "Con acceso", "Sin acceso" or "Sin clave"
+    state: string,
+    model: string,
+    usage: string,
+    // "Trabajando 3 min", "En cola" or empty.
+    busy: string,
+    // 0 idle, 1 queued, 2 working
+    busy-kind: int,
+    known: bool,
+    revoked: bool,
+    // The name offered when a key is added to those without one.
+    preset: string,
+}
+
+export struct ActivityRow {
+    when: string,
+    model: string,
+    tokens: string,
+    speed: string,
+    nodes: string,
+    note: string,
+}
+
+// A one-line text the person types in. The element answers to the accessibility
+// API too, so the window can be driven without a screen.
+export component NameInput inherits Rectangle {
+    in property <string> label;
+    in-out property <string> text;
+    // Intro pressed in the field.
+    callback accepted();
+    height: 32px;
+    border-radius: Theme.radius-m;
+    background: Theme.background;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border;
+    accessible-role: text-input;
+    accessible-label: root.label;
+    accessible-value: root.text;
+    accessible-action-set-value(value) => {
+        root.text = value;
+    }
+    public function focus-input() {
+        input.focus();
+    }
+    input := TextInput {
+        x: Theme.space-s;
+        width: parent.width - Theme.space-l;
+        text <=> root.text;
+        color: Theme.text;
+        vertical-alignment: center;
+        single-line: true;
+        accepted => {
+            root.accepted();
+        }
+    }
+}
+// A value the person can copy: read only, with its own button.
+export component CopyField inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    height: 32px;
+    HorizontalLayout {
+        spacing: Theme.space-s;
+        Text {
+            text: root.label;
+            color: Theme.muted;
+            vertical-alignment: center;
+            min-width: 70px;
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: Theme.radius-m;
+            background: Theme.background;
+            border-width: 1px;
+            border-color: Theme.border;
+            accessible-role: text-input;
+            accessible-label: root.label;
+            accessible-value: root.value;
+            field := TextInput {
+                x: Theme.space-s;
+                width: parent.width - Theme.space-l;
+                text: root.value;
+                read-only: true;
+                color: Theme.text;
+                vertical-alignment: center;
+                single-line: true;
+            }
+        }
+        Button {
+            text: "Copiar";
+            accessible-label: "Copiar " + root.label;
+            clicked => {
+                field.select-all();
+                field.copy();
+            }
+        }
+    }
+}
+
+// A question with two buttons, over the whole panel.
+export component Confirm inherits Rectangle {
+    in property <string> question;
+    in property <string> detail;
+    in property <string> yes;
+    callback confirmed();
+    callback cancelled();
+    background: Theme.overlay;
+    TouchArea { }
+    Rectangle {
+        width: 420px;
+        height: 180px;
+        drop-shadow-blur: Theme.shadow-blur;
+        drop-shadow-color: Theme.shadow-color;
+        drop-shadow-offset-y: 2px;
+        border-radius: Theme.radius-l;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        VerticalLayout {
+            padding: Theme.space-xl;
+            spacing: Theme.space-m;
+            Text {
+                text: root.question;
+                color: Theme.text;
+                font-size: Theme.font-title;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            Text {
+                text: root.detail;
+                color: Theme.muted;
+                wrap: word-wrap;
+                accessible-role: text;
+                accessible-label: root.detail;
+            }
+            Rectangle {
+                vertical-stretch: 1;
+            }
+            HorizontalLayout {
+                spacing: Theme.space-m;
+                alignment: end;
+                Button {
+                    text: "Cancelar";
+                    clicked => {
+                        root.cancelled();
+                    }
+                }
+                Button {
+                    text: root.yes;
+                    primary: true;
+                    clicked => {
+                        root.confirmed();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The selected agent: its activity, its model and how to connect it. Shown in the
+// middle of the home screen while an agent is selected.
+export component AgentDetail inherits Rectangle {
+    in property <[AgentRow]> agents;
+    in property <[ActivityRow]> activity;
+    in property <string> selected-agent;
+    in property <[string]> model-options;
+    in-out property <int> model-index;
+    in property <string> base-url;
+    in property <string> key;
+    in-out property <int> config-kind;
+    in property <string> config-text;
+    in property <string> opencode-path;
+    in property <string> notice;
+    callback model-chosen(string, string);
+    callback revoke(string);
+    callback config-kind-chosen(int);
+    callback opencode-configure();
+
+    // The dialogs: properties of the panel, so a poll never closes them.
+    property <bool> confirm-revoke;
+    property <bool> confirm-opencode;
+
+    function format-label(kind: int) -> string {
+        kind == 0 ? "OpenCode" : kind == 1 ? "Continue" : "Genérico"
+    }
+
+    HorizontalLayout {
+        padding: Theme.space-xl;
+        ScrollView {
+            horizontal-stretch: 1;
+            VerticalLayout {
+                spacing: Theme.space-m;
+                alignment: start;
+                if root.notice != "": Rectangle {
+                    height: 32px;
+                    border-radius: Theme.radius-m;
+                    background: Theme.warn.with-alpha(0.25);
+                    accessible-role: text;
+                    accessible-label: root.notice;
+                    Text {
+                        text: root.notice;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                for row in root.agents: VerticalLayout {
+                    spacing: Theme.space-m;
+                    if row.key == root.selected-agent: Text {
+                        text: row.name + " · " + row.state + (row.busy != "" ? " · " + row.busy : "");
+                        color: Theme.text;
+                        font-size: Theme.font-title;
+                        font-weight: 700;
+                    }
+                }
+                if root.key != "": VerticalLayout {
+                    spacing: Theme.space-m;
+                    HorizontalLayout {
+                        spacing: Theme.space-m;
+                        Text {
+                            text: "Modelo";
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                        }
+                        ComboBox {
+                            model: root.model-options;
+                            current-index <=> root.model-index;
+                            accessible-label: "Modelo del agente";
+                            selected(value) => {
+                                root.model-chosen(root.selected-agent, value);
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                        Button {
+                            text: "Quitar acceso";
+                            clicked => {
+                                root.confirm-revoke = true;
+                            }
+                        }
+                    }
+                    Rectangle {
+                        background: Theme.surface;
+                        border-radius: Theme.radius-m;
+                        VerticalLayout {
+                            padding: Theme.space-m;
+                            spacing: Theme.space-s;
+                            Text {
+                                text: "Conexión";
+                                color: Theme.text;
+                                font-weight: 700;
+                            }
+                            CopyField {
+                                label: "Dirección";
+                                value: root.base-url;
+                            }
+                            CopyField {
+                                label: "Clave";
+                                value: root.key;
+                            }
+                            CopyField {
+                                label: "Modelo";
+                                value: "iamule/auto";
+                            }
+                            HorizontalLayout {
+                                spacing: Theme.space-s;
+                                for kind in [0, 1, 2]: Button {
+                                    text: root.format-label(kind);
+                                    primary: root.config-kind == kind;
+                                    accessible-label: "Formato " + root.format-label(kind);
+                                    clicked => {
+                                        root.config-kind = kind;
+                                        root.config-kind-chosen(kind);
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: Theme.space-s;
+                                Button {
+                                    text: "Copiar configuración";
+                                    clicked => {
+                                        cfg.select-all();
+                                        cfg.copy();
+                                    }
+                                }
+                                Button {
+                                    text: "Configurar OpenCode por mí";
+                                    clicked => {
+                                        root.confirm-opencode = true;
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                border-radius: Theme.radius-m;
+                                background: Theme.background;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                accessible-role: text-input;
+                                accessible-label: "Configuración";
+                                accessible-value: root.config-text;
+                                VerticalLayout {
+                                    padding: Theme.space-s;
+                                    cfg := TextInput {
+                                        text: root.config-text;
+                                        read-only: true;
+                                        wrap: word-wrap;
+                                        color: Theme.text;
+                                        font-family: "monospace";
+                                        font-size: Theme.font-small;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.selected-agent != "": VerticalLayout {
+                    spacing: Theme.space-s;
+                    Text {
+                        text: "Actividad";
+                        color: Theme.text;
+                        font-weight: 700;
+                    }
+                    if root.activity.length == 0: Text {
+                        text: "Sin actividad todavía.";
+                        color: Theme.muted;
+                    }
+                    for entry in root.activity: Rectangle {
+                        background: Theme.surface;
+                        border-radius: Theme.radius-m;
+                        VerticalLayout {
+                            padding: Theme.space-s;
+                                spacing: Theme.space-xs;
+                            HorizontalLayout {
+                                spacing: Theme.space-m;
+                                Text {
+                                    text: entry.when;
+                                    color: Theme.muted;
+                                    min-width: 80px;
+                                }
+                                Text {
+                                    text: entry.model;
+                                    color: Theme.text;
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: entry.tokens + " tokens";
+                                    color: Theme.text;
+                                }
+                                Text {
+                                    text: entry.speed;
+                                    color: Theme.text;
+                                    min-width: 80px;
+                                    horizontal-alignment: right;
+                                }
+                                Text {
+                                    text: entry.nodes + (entry.nodes == "1" ? " nodo" : " nodos");
+                                    color: Theme.muted;
+                                    min-width: 60px;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                            if entry.note != "": Text {
+                                text: entry.note;
+                                color: Theme.muted;
+                                font-size: Theme.font-small;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for row in root.agents: VerticalLayout {
+        if root.confirm-revoke && row.key == root.selected-agent: Confirm {
+            question: "¿Quitar el acceso a " + row.name + "?";
+            detail: "Su clave dejará de funcionar. El agente sigue en la lista como «Sin acceso».";
+            yes: "Confirmar quitar acceso";
+            confirmed => {
+                root.confirm-revoke = false;
+                root.revoke(row.key);
+            }
+            cancelled => {
+                root.confirm-revoke = false;
+            }
+        }
+    }
+    if root.confirm-opencode: Confirm {
+        question: "Configurar OpenCode";
+        detail: "Se escribirá " + root.opencode-path + ". Si ya existe, se guarda una copia.";
+        yes: "Escribir";
+        confirmed => {
+            root.confirm-opencode = false;
+            root.opencode-configure();
+        }
+        cancelled => {
+            root.confirm-opencode = false;
+        }
+    }
+}
+
+// Asks for the name of a new agent (or of the key added to one without it).
+export component NamingDialog inherits Rectangle {
+    in-out property <string> typed-name;
+    callback create(string);
+    callback cancelled();
+    background: Theme.overlay;
+    TouchArea { }
+    Rectangle {
+        width: 420px;
+        height: 180px;
+        drop-shadow-blur: Theme.shadow-blur;
+        drop-shadow-color: Theme.shadow-color;
+        drop-shadow-offset-y: 2px;
+        border-radius: Theme.radius-l;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        VerticalLayout {
+            padding: Theme.space-xl;
+            spacing: Theme.space-m;
+            Text {
+                text: "Nuevo agente";
+                color: Theme.text;
+                font-size: Theme.font-title;
+                font-weight: 700;
+            }
+            NameInput {
+                label: "Nombre del agente";
+                text <=> root.typed-name;
+                init => {
+                    self.focus-input();
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+            }
+            HorizontalLayout {
+                spacing: Theme.space-m;
+                alignment: end;
+                Button {
+                    text: "Cancelar";
+                    clicked => {
+                        root.cancelled();
+                    }
+                }
+                Button {
+                    text: "Crear";
+                    primary: true;
+                    clicked => {
+                        if root.typed-name != "" {
+                            root.create(root.typed-name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

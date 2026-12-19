@@ -1,0 +1,29 @@
+{
+  "require_key": false,
+  "agents": [
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "key": "iam-opencode-0123456789abcdef0123456789abcdef",
+      "model": null,
+      "created": 1764990000,
+      "revoked": false,
+      "requests": 3,
+      "last": 1765000000,
+      "busy": {"since": 1764999820, "answering": true}
+    },
+    {
+      "id": "vscode",
+      "name": "VS Code",
+      "key": "iam-vscode-fedcba9876543210fedcba9876543210",
+      "model": "qwen3-4b",
+      "created": 1764980000,
+      "revoked": true,
+      "requests": 1,
+      "last": 1764995000
+    }
+  ],
+  "unknown": [
+    { "kind": "opencode", "requests": 2, "last": 1764999000, "busy": {"since": 1764999990, "answering": false} }
+  ]
+}

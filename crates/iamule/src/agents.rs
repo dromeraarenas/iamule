@@ -1,0 +1,480 @@
+//! The agents that use this machine's API, each with its own key.
+//!
+//! A small book shared by the API (which identifies who asks) and the app (which
+//! lists the agents, shows their keys and changes them over the local HTTP API).
+//! It lives only on this machine, beside the identity. Keys are kept in clear
+//! because the app has to show and copy them; on Unix the file is private to the user.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+/// Longest agent id (the slug of its name).
+const MAX_ID: usize = 24;
+
+/// Longest agent name, in characters.
+pub const MAX_NAME: usize = 64;
+
+/// Prefix of every key the API hands out.
+const KEY_PREFIX: &str = "iam-";
+
+/// The file with the agents, derived from the identity of this machine.
+pub fn file(identity: &Path) -> PathBuf {
+    identity.with_extension("agents")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agent {
+    /// Slug, unique in the book.
+    pub id: String,
+    /// As typed, trimmed.
+    pub name: String,
+    /// `iam-<id>-<32 hex>`.
+    pub key: String,
+    /// Library id of the fixed model; `None` is Auto.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Unix seconds.
+    #[serde(default)]
+    pub created: u64,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+/// Who a request is from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Caller {
+    Agent { id: String, model: Option<String> },
+    Unknown,
+}
+
+/// Why a request is refused with a 401.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Denied {
+    UnknownKey,
+    Revoked,
+    KeyRequired,
+}
+
+impl Denied {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::UnknownKey => "invalid API key: no agent has this key",
+            Self::Revoked => "invalid API key: this agent's access was removed",
+            Self::KeyRequired => "an agent key is required: create one in the IAMule app",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CreateError {
+    BadName,
+    Duplicate,
+    Io(String),
+}
+
+/// What the file holds. Both fields are optional so an older or newer file still loads.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Book {
+    #[serde(default)]
+    require_key: bool,
+    #[serde(default)]
+    agents: Vec<Agent>,
+}
+
+pub struct Agents {
+    file: PathBuf,
+    book: Mutex<Book>,
+}
+
+impl Agents {
+    /// Loads the book. A missing or unreadable file is an empty book and is not
+    /// written until the first change, so a file from a future version is not lost on start.
+    pub fn load(file: PathBuf) -> Self {
+        let book = fs::read_to_string(&file)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        Self {
+            file,
+            book: Mutex::new(book),
+        }
+    }
+
+    fn book(&self) -> MutexGuard<'_, Book> {
+        self.book
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Writes the book with an atomic rename. On Unix the temporary file is created
+    /// private to the user, so the keys are never readable by others, not even briefly.
+    fn save(&self, book: &Book) -> Result<()> {
+        use std::io::Write;
+        let text = serde_json::to_string(book)?;
+        if let Some(dir) = self.file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            fs::create_dir_all(dir)?;
+        }
+        let tmp = iamule_control::tmp_path(&self.file);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options
+            .open(&tmp)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .and_then(|()| fs::rename(&tmp, &self.file));
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(written?)
+    }
+
+    /// Who asks, given the `Authorization` header (if any).
+    /// Only a `Bearer iam-…` counts as a key: any other value is "no key", so a
+    /// client that sends a made-up key (`sk-local`) keeps working.
+    pub fn identify(&self, authorization: Option<&str>) -> Result<Caller, Denied> {
+        let book = self.book();
+        let Some(key) = authorization.and_then(looks_like_key) else {
+            return if book.require_key {
+                Err(Denied::KeyRequired)
+            } else {
+                Ok(Caller::Unknown)
+            };
+        };
+        match book.agents.iter().find(|agent| agent.key == key) {
+            Some(agent) if agent.revoked => Err(Denied::Revoked),
+            Some(agent) => Ok(Caller::Agent {
+                id: agent.id.clone(),
+                model: agent.model.clone(),
+            }),
+            None => Err(Denied::UnknownKey),
+        }
+    }
+
+    pub fn create(&self, name: &str) -> Result<Agent, CreateError> {
+        let name = name.trim();
+        if name.chars().count() > MAX_NAME {
+            return Err(CreateError::BadName);
+        }
+        let base = slug(name).ok_or(CreateError::BadName)?;
+        let mut book = self.book();
+        if book
+            .agents
+            .iter()
+            .any(|agent| agent.id == base && !agent.revoked)
+        {
+            return Err(CreateError::Duplicate);
+        }
+        let id = (1..)
+            .map(|n| {
+                if n == 1 {
+                    base.clone()
+                } else {
+                    format!("{base}-{n}")
+                }
+            })
+            .find(|id| book.agents.iter().all(|agent| agent.id != *id))
+            .expect("an unused id exists");
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|e| CreateError::Io(e.to_string()))?;
+        let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let agent = Agent {
+            key: format!("{KEY_PREFIX}{id}-{hex}"),
+            id,
+            name: name.to_string(),
+            model: None,
+            created: crate::unix_now(),
+            revoked: false,
+        };
+        book.agents.push(agent.clone());
+        if let Err(e) = self.save(&book) {
+            book.agents.pop();
+            return Err(CreateError::Io(e.to_string()));
+        }
+        Ok(agent)
+    }
+
+    /// Takes the access away. `false`: there is no such agent.
+    pub fn revoke(&self, id: &str) -> Result<bool> {
+        self.change(id, |agent| agent.revoked = true)
+    }
+
+    /// Fixes the model of an agent (`None` = Auto). `false`: there is no such agent.
+    pub fn set_model(&self, id: &str, model: Option<String>) -> Result<bool> {
+        self.change(id, |agent| agent.model = model)
+    }
+
+    fn change(&self, id: &str, edit: impl FnOnce(&mut Agent)) -> Result<bool> {
+        let mut book = self.book();
+        let Some(agent) = book.agents.iter_mut().find(|agent| agent.id == id) else {
+            return Ok(false);
+        };
+        let before = agent.clone();
+        edit(agent);
+        if let Err(e) = self.save(&book) {
+            // Not saved: it must not hold until the next restart.
+            if let Some(agent) = book.agents.iter_mut().find(|agent| agent.id == id) {
+                *agent = before;
+            }
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    pub fn require_key(&self) -> bool {
+        self.book().require_key
+    }
+
+    pub fn set_require_key(&self, on: bool) -> Result<()> {
+        let mut book = self.book();
+        let before = std::mem::replace(&mut book.require_key, on);
+        let saved = self.save(&book);
+        if saved.is_err() {
+            book.require_key = before;
+        }
+        saved
+    }
+
+    /// The agents in creation order.
+    pub fn list(&self) -> Vec<Agent> {
+        self.book().agents.clone()
+    }
+}
+
+/// The slug of a name: lowercase ASCII letters and digits, any other run as one
+/// `-`, none at the ends, at most [`MAX_ID`] characters. `None` if nothing is left.
+pub(crate) fn slug(name: &str) -> Option<String> {
+    let mut slug = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.truncate(MAX_ID);
+    let slug = slug.trim_matches('-');
+    (!slug.is_empty()).then(|| slug.to_string())
+}
+
+/// The token of an `Authorization: Bearer iam-…` header (the scheme is case-insensitive).
+pub(crate) fn looks_like_key(authorization: &str) -> Option<&str> {
+    let (scheme, token) = authorization.trim().split_once(char::is_whitespace)?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && token.starts_with(KEY_PREFIX)).then_some(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn book(dir: &tempfile::TempDir) -> Agents {
+        Agents::load(dir.path().join("identity.agents"))
+    }
+
+    fn bearer(agent: &Agent) -> String {
+        format!("Bearer {}", agent.key)
+    }
+
+    #[test]
+    fn names_become_slugs() {
+        assert_eq!(slug("OpenCode"), Some("opencode".into()));
+        assert_eq!(slug("  Mi Agente/2 "), Some("mi-agente-2".into()));
+        assert_eq!(slug("ñandú 🚀"), Some("and".into()));
+        assert_eq!(slug("   "), None);
+        assert_eq!(slug("🚀"), None);
+        assert_eq!(slug(&"a".repeat(200)).unwrap().len(), 24);
+        assert_eq!(slug(&format!("{}-b", "a".repeat(23))), Some("a".repeat(23)));
+    }
+
+    #[test]
+    fn a_new_agent_gets_a_key_with_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = book(&dir).create("Open Code").unwrap();
+        assert_eq!(agent.id, "open-code");
+        assert_eq!(agent.name, "Open Code");
+        let random = agent.key.strip_prefix("iam-open-code-").unwrap();
+        assert_eq!(random.len(), 32);
+        assert!(
+            random
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert_eq!(agent.model, None);
+        assert!(!agent.revoked);
+    }
+
+    #[test]
+    fn two_keys_are_never_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(&dir);
+        let (a, b) = (book.create("a").unwrap(), book.create("b").unwrap());
+        assert_ne!(a.key.rsplit('-').next(), b.key.rsplit('-').next());
+    }
+
+    #[test]
+    fn a_valid_key_is_its_agent_with_its_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(&dir);
+        let agent = book.create("opencode").unwrap();
+        assert!(book.set_model("opencode", Some("qwen3-4b".into())).unwrap());
+        assert_eq!(
+            book.identify(Some(&bearer(&agent))),
+            Ok(Caller::Agent {
+                id: "opencode".into(),
+                model: Some("qwen3-4b".into())
+            })
+        );
+        assert_eq!(
+            book.identify(Some(&format!("bearer   {} ", agent.key)))
+                .map(|_| ()),
+            Ok(()),
+            "the scheme is case-insensitive and spaces are trimmed"
+        );
+    }
+
+    #[test]
+    fn a_revoked_key_and_an_unknown_key_are_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(&dir);
+        let agent = book.create("opencode").unwrap();
+        assert!(book.revoke("opencode").unwrap());
+        assert_eq!(book.identify(Some(&bearer(&agent))), Err(Denied::Revoked));
+        assert_eq!(
+            book.identify(Some("Bearer iam-opencode-0000")),
+            Err(Denied::UnknownKey)
+        );
+        assert!(!book.revoke("nobody").unwrap());
+        assert!(!book.set_model("nobody", None).unwrap());
+    }
+
+    #[test]
+    fn without_a_key_it_is_unknown_unless_keys_are_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(&dir);
+        for header in [
+            None,
+            Some("Bearer sk-anything"),
+            Some("Basic abc"),
+            Some(""),
+        ] {
+            assert_eq!(book.identify(header), Ok(Caller::Unknown), "{header:?}");
+        }
+        book.set_require_key(true).unwrap();
+        for header in [None, Some("Bearer sk-anything")] {
+            assert_eq!(
+                book.identify(header),
+                Err(Denied::KeyRequired),
+                "{header:?}"
+            );
+        }
+        let agent = book.create("vscode").unwrap();
+        assert!(book.identify(Some(&bearer(&agent))).is_ok());
+    }
+
+    #[test]
+    fn bad_and_duplicate_names_are_refused_and_a_revoked_name_can_be_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(&dir);
+        assert_eq!(book.create("  "), Err(CreateError::BadName));
+        let first = book.create("OpenCode").unwrap();
+        assert_eq!(book.create("opencode"), Err(CreateError::Duplicate));
+        book.revoke(&first.id).unwrap();
+        let second = book.create("OpenCode").unwrap();
+        assert_eq!(second.id, "opencode-2");
+        assert!(second.key.starts_with("iam-opencode-2-"));
+        assert_eq!(book.identify(Some(&bearer(&first))), Err(Denied::Revoked));
+    }
+
+    #[test]
+    fn the_book_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = {
+            let book = book(&dir);
+            book.set_require_key(true).unwrap();
+            book.create("opencode").unwrap()
+        };
+        let again = book(&dir);
+        assert!(again.require_key());
+        assert_eq!(again.list(), vec![agent]);
+    }
+
+    #[test]
+    fn a_broken_file_reads_as_empty_and_is_not_overwritten_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("identity.agents");
+        std::fs::write(&file, "{ not json").unwrap();
+        let book = Agents::load(file.clone());
+        assert!(book.list().is_empty());
+        assert!(!book.require_key());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn a_file_with_unknown_fields_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("identity.agents");
+        std::fs::write(&file, r#"{"require_key":true,"future":1,"agents":[{"id":"a","name":"A","key":"iam-a-00","model":null,"created":1,"later":2}]}"#).unwrap();
+        let book = Agents::load(file);
+        assert!(book.require_key());
+        assert_eq!(book.list()[0].id, "a");
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_saved_is_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut book = book(&dir);
+        let agent = book.create("opencode").unwrap();
+        // The folder of the file is a regular file: nothing can be saved there.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        book.file = blocker.join("identity.agents");
+        assert!(book.revoke("opencode").is_err());
+        assert!(book.identify(Some(&bearer(&agent))).is_ok(), "still valid");
+        assert!(book.set_model("opencode", Some("qwen3-4b".into())).is_err());
+        assert_eq!(book.list(), vec![agent]);
+        assert!(book.set_require_key(true).is_err());
+        assert!(!book.require_key());
+    }
+
+    #[test]
+    fn a_file_missing_model_or_created_still_loads_its_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("identity.agents");
+        std::fs::write(
+            &file,
+            r#"{"agents":[{"id":"a","name":"A","key":"iam-a-00"}]}"#,
+        )
+        .unwrap();
+        let agent = Agents::load(file).list().remove(0);
+        assert_eq!((agent.model, agent.created), (None, 0));
+    }
+
+    #[test]
+    fn a_name_longer_than_the_limit_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(&dir);
+        assert_eq!(
+            book.create(&"a".repeat(MAX_NAME + 1)),
+            Err(CreateError::BadName)
+        );
+        assert!(book.create(&"a".repeat(MAX_NAME)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_with_keys_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        book(&dir).create("a").unwrap();
+        let mode = std::fs::metadata(dir.path().join("identity.agents"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}

@@ -1,0 +1,763 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IAMule · local panel</title>
+<link rel="icon" href="/favicon.ico">
+<style>
+  :root {
+    color-scheme: dark;
+    font-family: system-ui, sans-serif;
+    --bg: #111318;
+    --surface: #1a1d24;
+    --sidebar: #0c0e12;
+    --text: #e6e8ee;
+    --muted: #8b90a0;
+    --accent: #4f8cff;
+    --border: #2a2e38;
+    --hover: #1f232c;
+    --overlay: #000000a0;
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --bad: #fb7185;
+    --on-accent: #0b1220;
+    --accent-text: #cfe0ff;
+    background: var(--bg);
+    color: var(--text);
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      color-scheme: light;
+      --bg: #f5f6f8;
+      --surface: #ffffff;
+      --sidebar: #e9ebf0;
+      --text: #1b1d22;
+      --muted: #5c6170;
+      --accent: #2563eb;
+      --border: #d5d8e0;
+      --hover: #dde0e8;
+      --overlay: #000000a0;
+      --ok: #15803d;
+      --warn: #b45309;
+      --bad: #b91c1c;
+      --on-accent: #ffffff;
+      --accent-text: #1d4ed8;
+    }
+  }
+  body { margin: 0 auto; padding: 1.5rem; max-width: 1100px; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+  h1 { font-size: 1.4rem; margin: 0; }
+  h2 { font-size: 1.05rem; margin: 1.6rem 0 .6rem; }
+  #status { color: var(--muted); }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: .6rem; padding: 1rem; }
+  .network, .models { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: .7rem; }
+  .fact { background: var(--surface); border: 1px solid var(--border); border-radius: .6rem; padding: .8rem; }
+  .fact strong { display: block; color: var(--muted); font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; }
+  .fact span { display: block; margin-top: .25rem; overflow-wrap: anywhere; }
+  .mode { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.5rem; }
+  .mode label { display: flex; align-items: center; gap: .35rem; }
+  button { background: var(--accent); border: 0; border-radius: .4rem; color: var(--on-accent); cursor: pointer; padding: .55rem 1rem; }
+  button:disabled { background: var(--hover); color: var(--muted); cursor: not-allowed; }
+  #chat { display: flex; flex-direction: column; gap: .7rem; }
+  #chatHistory { display: flex; flex-direction: column; gap: .5rem; max-height: 24rem; overflow-y: auto; }
+  .bubble { border: 1px solid var(--border); border-radius: .6rem; padding: .6rem .8rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .bubble.user { align-self: flex-end; background: var(--accent); color: var(--on-accent); }
+  .bubble.assistant { align-self: flex-start; background: var(--surface); }
+  .suffix { color: var(--muted); display: block; font-size: .75rem; margin-top: .35rem; }
+  #waiting, #nodes { color: var(--muted); margin: 0; min-height: 1.1rem; }
+  #chatError { color: var(--warn); margin: 0; }
+  #chatForm { display: flex; gap: .6rem; align-items: flex-end; }
+  #question { background: var(--bg); border: 1px solid var(--border); border-radius: .4rem; color: var(--text); flex: 1; font: inherit; min-height: 3rem; padding: .5rem; resize: vertical; }
+  button.secondary { background: var(--hover); color: var(--text); }
+  #notice { color: var(--warn); margin: .8rem 0 0; }
+  table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+  th, td { border-bottom: 1px solid var(--border); padding: .5rem; text-align: left; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  td.addresses { white-space: pre-line; overflow-wrap: anywhere; }
+  dialog { background: var(--surface); border: 1px solid var(--border); border-radius: .6rem; color: var(--text); max-width: 44rem; padding: 1.2rem; }
+  dialog::backdrop { background: var(--overlay); }
+  #confirmMessage { overflow-wrap: anywhere; white-space: pre-wrap; }
+  .buttons { display: flex; gap: .6rem; justify-content: flex-end; margin-top: 1rem; }
+  small { color: var(--muted); }
+  .note { color: var(--muted); font-size: .85rem; margin: .3rem 0 .7rem; }
+  .model { background: var(--surface); border: 1px solid var(--border); border-radius: .6rem; display: flex; flex-direction: column; gap: .6rem; padding: 1rem; }
+  .model.chosen { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .model-head { align-items: baseline; display: flex; flex-wrap: wrap; gap: .5rem; justify-content: space-between; }
+  .model-head strong { font-size: 1rem; }
+  .tags { display: flex; flex-wrap: wrap; gap: .35rem; }
+  .tag { background: var(--hover); border-radius: 1rem; color: var(--text); font-size: .72rem; padding: .15rem .5rem; }
+  .tag.ready { background: var(--ok); color: var(--on-accent); }
+  .tag.partial { background: var(--warn); color: var(--on-accent); }
+  .tag.missing { background: var(--bad); color: var(--on-accent); }
+  .tag.chosen { background: var(--accent); color: var(--on-accent); }
+  .tag.draft { background: var(--accent-text); color: var(--on-accent); }
+  .progress { background: var(--bg); border-radius: 1rem; height: .4rem; overflow: hidden; }
+  .progress > span { background: var(--accent); display: block; height: 100%; }
+  .figures { display: grid; gap: .3rem; font-size: .82rem; }
+  .figures > div { display: flex; gap: .5rem; justify-content: space-between; }
+  .figures span:first-child { color: var(--muted); }
+  .figures span:last-child { overflow-wrap: anywhere; text-align: right; }
+  .model-note { color: var(--warn); font-size: .8rem; margin: 0; }
+  .files { border-top: 1px solid var(--border); font-size: .78rem; padding-top: .5rem; }
+  .files summary { cursor: pointer; }
+  .files ul { margin: .5rem 0 0; padding-left: 1rem; }
+  .files li { margin-bottom: .4rem; overflow-wrap: anywhere; }
+  .hash { color: var(--muted); }
+  .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>IAMule · local panel</h1>
+  <span id="status">connecting…</span>
+</header>
+
+<section class="card">
+  <div class="mode">
+    <label><input type="radio" name="mode" value="local" checked> Local (LAN only)</label>
+    <label><input type="radio" name="mode" value="internet"> Internet (DHT, UPnP and relays)</label>
+    <button id="start" disabled>Start</button>
+    <button id="stop" class="secondary" disabled>Stop</button>
+  </div>
+  <p id="notice"></p>
+  <p><small id="modelsDir"></small></p>
+  <small>Start opens a node and an API with this identity. Stop closes only those two processes.</small>
+</section>
+
+<h2>Model library</h2>
+<p class="note" id="modelsNote">reading the library…</p>
+<section class="models" id="models"></section>
+
+<h2>Network</h2>
+<section class="network" id="network"></section>
+
+<h2>Who connects</h2>
+<table>
+  <thead><tr><th>Peers</th><th>Address</th><th>Link</th><th>RTT</th><th>Holds</th></tr></thead>
+  <tbody id="peerRows"></tbody>
+</table>
+
+<h2>OpenAI clients</h2>
+<table>
+  <thead><tr><th>Kind</th><th>User-Agent</th><th>IP</th><th>Last seen</th></tr></thead>
+  <tbody id="clientRows"></tbody>
+</table>
+
+<h2>Contribution</h2>
+<section class="network" id="contribution"></section>
+<p id="contributionNote"></p>
+
+<h2>Chat</h2>
+<section class="card" id="chat">
+  <div id="chatHistory"></div>
+  <p id="waiting"></p>
+  <p id="nodes"></p>
+  <p id="chatError"></p>
+  <form id="chatForm">
+    <textarea id="question" placeholder="Ask the network" aria-label="Question"></textarea>
+    <button id="sendChat" type="submit">Send</button>
+    <button id="stopChat" class="secondary" type="button" disabled>Stop</button>
+    <button id="newConversation" class="secondary" type="button">New conversation</button>
+  </form>
+  <small>The history is kept only in this browser. "Stop" keeps what has already been written.</small>
+</section>
+
+<dialog id="confirm">
+  <p id="confirmMessage"></p>
+  <div class="buttons">
+    <button id="cancel" class="secondary">Cancel</button>
+    <button id="accept">Confirm</button>
+  </div>
+</dialog>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  let current = null;
+  let lastJson = null;
+  let answerConfirmation = null;
+  let apiState = null;
+
+  function askConfirmation(message) {
+    return new Promise((resolve) => {
+      answerConfirmation = resolve;
+      $('confirmMessage').textContent = message;
+      $('confirm').showModal();
+    });
+  }
+
+  function answer(value) {
+    if (!answerConfirmation) return;
+    const resolve = answerConfirmation;
+    answerConfirmation = null;
+    if ($('confirm').open) $('confirm').close();
+    resolve(value);
+  }
+
+  $('accept').addEventListener('click', () => answer(true));
+  $('cancel').addEventListener('click', () => answer(false));
+  $('confirm').addEventListener('close', () => answer(false));
+
+  async function post(path, body) {
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!response.ok) throw new Error(errorText(response, await response.text()));
+    return response.json();
+  }
+
+  function bytes(n) {
+    if (n === null || n === undefined) return 'not measured';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+    return `${n.toFixed(n < 10 && i > 0 ? 1 : 0)} ${units[i]}`;
+  }
+
+  function measuredBytes(memory) {
+    return memory && memory.bytes !== null && memory.bytes !== undefined ? bytes(memory.bytes) : '—';
+  }
+
+  function factCard(title, value) {
+    const card = document.createElement('div');
+    card.className = 'fact';
+    const strong = document.createElement('strong');
+    strong.textContent = title;
+    const text = document.createElement('span');
+    text.textContent = String(value);
+    card.append(strong, text);
+    return card;
+  }
+
+  function drawCard(title, rows) {
+    const card = document.createElement('div');
+    card.className = 'card';
+    const strong = document.createElement('strong');
+    strong.textContent = title;
+    card.appendChild(strong);
+    for (const [name, value] of rows) card.appendChild(factCard(name, value));
+    return card;
+  }
+
+  function renderContribution() {
+    const contribution = apiState && apiState.contribution;
+    const credits = apiState && apiState.credits;
+    const node = current && current.node;
+    const when = contribution && contribution.node_status_at;
+    $('contribution').replaceChildren(
+      drawCard('Local (this API)', [
+        ['Chat requests', contribution ? contribution.requests_local : '—'],
+        ['Credits', credits && credits.value !== null && credits.value !== undefined ? credits.value : '—'],
+      ]),
+      drawCard('Network (this node)', [
+        ['Turns served to others', contribution ? (contribution.turns_for_peers ?? '—') : '—'],
+        ['Serving', (node && node.serving) || '—'],
+        ['Bytes shared', contribution ? measuredBytes(contribution.bytes_shared) : '—'],
+        ['Node status', when ? new Date(when * 1000).toLocaleTimeString() : '—'],
+      ]),
+    );
+    let notice;
+    if (!apiState) notice = 'Not measured: the API does not answer.';
+    else if (credits && credits.value != null) notice = `${credits.note} ${credits.formula || ''}`.trim();
+    else if (!when) notice = 'Not measured: the node has not published its status.';
+    else notice = 'Not measured: the node has not published its counters.';
+    $('contributionNote').textContent = notice;
+  }
+
+  function cell(row, text) {
+    const td = document.createElement('td');
+    td.textContent = text ?? '';
+    row.appendChild(td);
+    return td;
+  }
+
+  function measure(memory, decimals = 2) {
+    if (memory === null || memory === undefined) return '—';
+    return `${bytes(memory.bytes)} · ${memory.gib.toFixed(decimals)} GiB · ${memory.gb.toFixed(decimals)} GB`;
+  }
+
+  function tag(text, kind) {
+    const span = document.createElement('span');
+    span.className = `tag ${kind || ''}`.trim();
+    span.textContent = text;
+    return span;
+  }
+
+  function figure(container, title, value) {
+    if (value === null || value === undefined) return;
+    const row = document.createElement('div');
+    const name = document.createElement('span');
+    name.textContent = title;
+    const text = document.createElement('span');
+    text.textContent = value;
+    row.append(name, text);
+    container.appendChild(row);
+  }
+
+  function filesOf(model) {
+    const details = document.createElement('details');
+    details.className = 'files';
+    const summary = document.createElement('summary');
+    summary.textContent = `Files with SHA-256 (${model.files.length})`;
+    details.appendChild(summary);
+    const list = document.createElement('ul');
+    for (const file of model.files) {
+      const item = document.createElement('li');
+      item.textContent = `${file.here ? '✓' : '—'} ${file.name} · ${measure(file.bytes)} · `;
+      const hash = document.createElement('span');
+      hash.className = 'hash';
+      hash.textContent = `SHA-256 ${file.sha256}`;
+      item.appendChild(hash);
+      list.appendChild(item);
+    }
+    details.appendChild(list);
+    return details;
+  }
+
+  // The API names the states in Spanish ("listo", "parcial", "no disponible").
+  const AVAILABILITY = {
+    listo: ['ready', 'ready'],
+    parcial: ['partial', 'partial'],
+    'no disponible': ['not available', 'missing'],
+  };
+
+  function modelCard(model) {
+    const card = document.createElement('article');
+    card.className = `model${model.selected ? ' chosen' : ''}`;
+
+    const head = document.createElement('div');
+    head.className = 'model-head';
+    const title = document.createElement('strong');
+    title.textContent = model.label;
+    const tags = document.createElement('div');
+    tags.className = 'tags';
+    const roles = { ladder: 'ladder', draft: 'draft only', library: 'library' };
+    tags.appendChild(tag(roles[model.role] || model.role, model.role === 'draft' ? 'draft' : ''));
+    const [label, kind] = AVAILABILITY[model.status] || [model.status, 'missing'];
+    tags.appendChild(tag(label, kind));
+    if (model.needs_network) tags.appendChild(tag('needs the network', 'missing'));
+    if (model.selected) tags.appendChild(tag('chosen', 'chosen'));
+    head.append(title, tags);
+    card.appendChild(head);
+
+    if (model.note) {
+      const note = document.createElement('p');
+      note.className = 'model-note';
+      note.textContent = model.note;
+      card.appendChild(note);
+    }
+
+    const progress = document.createElement('div');
+    progress.className = 'progress';
+    const fill = document.createElement('span');
+    fill.style.width = `${Math.max(0, Math.min(100, model.percent))}%`;
+    progress.appendChild(fill);
+    card.appendChild(progress);
+
+    const figures = document.createElement('div');
+    figures.className = 'figures';
+    figure(figures, 'Downloaded', `${measure(model.downloaded)} of ${measure(model.total)} (${model.percent.toFixed(1)} %)`);
+    figure(figures, 'Pieces on disk', `${model.pieces_disk}/${model.pieces_total}`);
+    figure(figures, 'Tramos RAM / GPU', `${model.pieces_ram} / ${model.pieces_gpu}`);
+    figure(figures, 'Free space', measure(model.free));
+    figure(figures, 'Coverage to choose', measure(model.choose, 1));
+    figure(figures, 'Coverage to keep', measure(model.keep, 1));
+    figure(figures, 'Pieces of the model', measure(model.need));
+    figure(figures, 'Coordinator reserve', measure(model.reserve));
+    card.appendChild(figures);
+
+    card.appendChild(filesOf(model));
+
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    const choose = document.createElement('button');
+    choose.textContent = model.role === 'draft' ? 'Use as draft' : model.selected ? 'Chosen' : 'Choose';
+    choose.disabled = model.selected;
+    choose.addEventListener('click', () => chooseModel(model));
+    const download = document.createElement('button');
+    download.className = 'secondary';
+    download.textContent = model.status === 'listo' ? 'Downloaded' : 'Download';
+    download.disabled = model.status === 'listo';
+    download.addEventListener('click', () => downloadModel(model));
+    actions.append(choose, download);
+    card.appendChild(actions);
+    return card;
+  }
+
+  function renderModels(data) {
+    $('modelsNote').textContent = current && current.running
+      ? `Library read from ${data.api} and from this PC's disk.`
+      : `API stopped at ${data.api}: showing the pieces and files on disk.`;
+    $('models').replaceChildren(...(data.models || []).map(modelCard));
+  }
+
+  async function chooseModel(model) {
+    try {
+      await post('/ui/model', { id: model.id });
+      lastJson = null;
+      await refreshModels();
+    } catch (error) {
+      alert(error.message);
+    }
+  }
+
+  async function downloadModel(model) {
+    const list = model.files.map((f) => `${f.here ? '✓' : '—'} ${f.name}: ${measure(f.bytes)}\n  SHA-256 ${f.sha256}`).join('\n');
+    const ok = await askConfirmation(
+      `Download ${model.label} (${measure(model.total)}).\n` +
+      `Free space: ${measure(model.free)}.\n\n${list}\n\nContinue?`
+    );
+    if (!ok) return;
+    try {
+      await post('/ui/download', { id: model.id, confirm: true });
+      await refreshModels();
+    } catch (error) {
+      alert(error.message);
+    }
+  }
+
+  async function refreshModels() {
+    if ($('confirm').open) return;
+    try {
+      const response = await fetch('/ui/models');
+      if (!response.ok) throw new Error(response.statusText);
+      renderModels(await response.json());
+    } catch (error) {
+      $('modelsNote').textContent = 'no connection to the library';
+    }
+  }
+
+  function render(state) {
+    current = state;
+    $('status').textContent = state.running ? 'Node and API running' : 'Stopped';
+    $('notice').textContent = state.confirmation_pending
+      ? 'The saved mode is Internet: Start will ask for confirmation again.'
+      : '';
+    const selected = document.querySelector(`input[name="mode"][value="${state.mode}"]`);
+    if (selected) selected.checked = true;
+    const sources = {
+      env: 'IAMULE_MODELS_DIR variable', config: 'models-dir.txt file',
+      legacy: 'old folder', default: 'default',
+    };
+    const dir = state.models_dir;
+    $('modelsDir').textContent = dir
+      ? `Models folder: ${dir.path} (${sources[dir.source] || dir.source})`
+      : '';
+    $('start').disabled = state.running;
+    $('stop').disabled = !state.running;
+
+    const node = state.node || {};
+    const facts = [
+      ['Reachable', node.reach === null || node.reach === undefined ? 'not measured' : (node.reach ? 'yes' : 'no')],
+      ['Public DHT', node.public_dht ? (node.public_dht.connected ? `connected, ${node.public_dht.found} nodes` : 'not connected') : 'off'],
+      ['Relays', (node.relays || []).join(', ') || 'none'],
+      ['Model', node.model || 'no model'],
+      ['Caches', node.caches ? `${bytes(node.caches.held)} of ${node.caches.memory == null ? 'unlimited' : bytes(node.caches.memory)} (${node.caches.conversations} conversations)` : 'no data'],
+      ['API', state.api],
+    ];
+    $('network').replaceChildren();
+    for (const [title, value] of facts) {
+      const card = document.createElement('div');
+      card.className = 'fact';
+      const strong = document.createElement('strong');
+      strong.textContent = title;
+      const text = document.createElement('span');
+      text.textContent = String(value);
+      card.append(strong, text);
+      $('network').appendChild(card);
+    }
+
+    $('peerRows').replaceChildren();
+    for (const peer of node.peers || []) {
+      const row = document.createElement('tr');
+      cell(row, peer.id);
+      cell(row, (peer.addrs || []).join('\n')).className = 'addresses';
+      cell(row, peer.link);
+      cell(row, peer.rtt === null || peer.rtt === undefined ? '?' : `${peer.rtt.toFixed(1)} ms`);
+      cell(row, peer.holdings);
+      $('peerRows').appendChild(row);
+    }
+
+    const kinds = { iamule: 'IAMule', opencode: 'OpenCode', vscode: 'VSCode', other: 'Other' };
+    $('clientRows').replaceChildren();
+    for (const client of state.clients || []) {
+      const row = document.createElement('tr');
+      cell(row, kinds[client.kind] || client.kind);
+      cell(row, client.ua || '—');
+      cell(row, client.ip);
+      cell(row, new Date(client.last * 1000).toLocaleTimeString());
+      $('clientRows').appendChild(row);
+    }
+    renderContribution();
+  }
+
+  async function act(path, body) {
+    try {
+      render(await post(path, body));
+    } catch (error) {
+      alert(error.message);
+      if (current) render(current);
+    }
+  }
+
+  const HISTORY_KEY = 'iamule-chat';
+  let chatHistory = [];
+  let chatController = null;
+  try {
+    const saved = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+    if (Array.isArray(saved)) {
+      chatHistory = saved.filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string');
+    }
+  } catch (_) { chatHistory = []; }
+
+  function saveHistory() {
+    try { localStorage.setItem(HISTORY_KEY, JSON.stringify(chatHistory)); } catch (_) {}
+  }
+
+  function bubble(message) {
+    const div = document.createElement('div');
+    div.className = `bubble ${message.role === 'user' ? 'user' : 'assistant'}`;
+    div.appendChild(document.createTextNode(message.content));
+    if (message.role === 'assistant' && message.model) suffix(div, message.model);
+    $('chatHistory').appendChild(div);
+    $('chatHistory').scrollTop = $('chatHistory').scrollHeight;
+    return div;
+  }
+
+  function renderHistory() {
+    $('chatHistory').replaceChildren();
+    for (const message of chatHistory) bubble(message);
+  }
+  renderHistory();
+
+  function chosenModel() {
+    if (current && current.node && typeof current.node.model === 'string' && current.node.model.trim()) {
+      return current.node.model.trim();
+    }
+    return undefined;
+  }
+
+  function errorText(response, text) {
+    try {
+      const body = JSON.parse(text);
+      if (body.error && body.error.message) return body.error.message;
+    } catch (_) {}
+    return text || `HTTP ${response.status}`;
+  }
+
+  function suffix(div, model) {
+    let small = div.querySelector('.suffix');
+    if (!small) {
+      small = document.createElement('small');
+      small.className = 'suffix';
+      div.appendChild(small);
+    }
+    small.textContent = model;
+  }
+
+  function waiting(text) {
+    $('waiting').textContent = text;
+  }
+
+  function renderNodes(nodes) {
+    $('nodes').textContent = nodes.length ? `Nodes: ${nodes.join(', ')}` : '';
+  }
+
+  function handleBlock(block, assistantDiv, assistant, nodes) {
+    const lines = block.split('\n');
+    const event = lines.find((line) => line.startsWith('event:'))?.slice(6).trim();
+    const data = lines.find((line) => line.startsWith('data:'))?.slice(5).trimStart();
+    if (!data) return;
+    if (event === 'iamule.notice') {
+      let notice;
+      try { notice = JSON.parse(data); } catch (_) { return; }
+      if (notice.kind === 'waiting') {
+        waiting(notice.text || 'Waiting…');
+      } else if (notice.kind === 'node') {
+        if (notice.peer && !nodes.includes(notice.peer)) nodes.push(notice.peer);
+        if (notice.text) waiting(notice.text);
+        renderNodes(nodes);
+      }
+      return;
+    }
+    if (data === '[DONE]') return;
+    let chunk;
+    try { chunk = JSON.parse(data); } catch (_) { return; }
+    if (chunk.error) {
+      $('chatError').textContent = chunk.error.message || 'Error in the response';
+      return;
+    }
+    const delta = chunk.choices && chunk.choices[0] && chunk.choices[0].delta;
+    if (delta && delta.content) {
+      assistant.content += delta.content;
+      assistantDiv.firstChild.textContent = assistant.content;
+      waiting('');
+      renderNodes(nodes);
+    }
+    if (chunk.model) {
+      assistant.model = chunk.model;
+      suffix(assistantDiv, chunk.model);
+    }
+  }
+
+  $('chatForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (chatController) return;
+    const question = $('question').value.trim();
+    if (!question) return;
+    if (!current || !current.running || !current.api) {
+      $('chatError').textContent = 'Start the node and the API before asking.';
+      return;
+    }
+    const model = chosenModel();
+    const user = { role: 'user', content: question };
+    const messages = chatHistory
+      .filter((message) => message.content)
+      .map((message) => ({ role: message.role, content: message.content }));
+    messages.push(user);
+    chatHistory.push(user);
+    saveHistory();
+    const userDiv = bubble(user);
+    $('question').value = '';
+    $('chatError').textContent = '';
+    waiting('Preparing the answer…');
+    renderNodes([]);
+
+    const assistant = { role: 'assistant', content: '', model: model };
+    const assistantDiv = bubble(assistant);
+    const nodes = [];
+    let buffer = '';
+    let stopped = false;
+    chatController = new AbortController();
+    $('sendChat').disabled = true;
+    $('stopChat').disabled = false;
+    try {
+      const response = await fetch(`${current.api.replace(/\/$/, '')}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: model, messages: messages, stream: true }),
+        signal: chatController.signal,
+      });
+      if (!response.ok) throw new Error(errorText(response, await response.text()));
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let end;
+        while ((end = buffer.indexOf('\n\n')) >= 0) {
+          const block = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          handleBlock(block, assistantDiv, assistant, nodes);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) handleBlock(buffer, assistantDiv, assistant, nodes);
+    } catch (error) {
+      if (error.name === 'AbortError') {
+        if (buffer.trim()) handleBlock(buffer, assistantDiv, assistant, nodes);
+        stopped = true;
+        waiting('Stopped');
+      } else {
+        $('chatError').textContent = error.message || String(error);
+      }
+    } finally {
+      if (!stopped) waiting('');
+      if (assistant.content) {
+        chatHistory.push(assistant);
+      } else {
+        // Without an answer, the question does not stay in the history: the next
+        // send does not send two consecutive «user» messages and the text goes back to the box.
+        assistantDiv.remove();
+        userDiv.remove();
+        chatHistory.splice(chatHistory.lastIndexOf(user), 1);
+        if (!$('question').value) $('question').value = question;
+      }
+      saveHistory();
+      chatController = null;
+      $('sendChat').disabled = false;
+      $('stopChat').disabled = true;
+    }
+  });
+
+  $('stopChat').addEventListener('click', () => {
+    if (chatController) chatController.abort();
+  });
+
+  $('newConversation').addEventListener('click', () => {
+    if (chatController) return;
+    chatHistory = [];
+    saveHistory();
+    renderHistory();
+    waiting('');
+    renderNodes([]);
+    $('chatError').textContent = '';
+  });
+
+  document.querySelectorAll('input[name="mode"]').forEach((radio) => {
+    radio.addEventListener('change', async (event) => {
+      const chosen = event.target.value;
+      if (chosen === 'internet' && current && current.mode !== 'internet') {
+        const ok = await askConfirmation('Internet opens the public network (DHT, UPnP and relays). Continue?');
+        if (!ok) {
+          document.querySelector(`input[name="mode"][value="${current.mode}"]`).checked = true;
+          return;
+        }
+      }
+      await act('/ui/mode', { mode: chosen, confirm: chosen === 'internet' });
+    });
+  });
+
+  $('start').addEventListener('click', async () => {
+    const body = { action: 'start' };
+    if (current && current.mode === 'internet' && current.confirmation_pending) {
+      const ok = await askConfirmation('The saved mode is Internet. Start with access to the public network?');
+      if (!ok) return;
+      body.confirm = true;
+    }
+    await act('/ui/node', body);
+  });
+
+  $('stop').addEventListener('click', () => act('/ui/node', { action: 'stop' }));
+
+  let rounds = 0;
+
+  async function refresh() {
+    if (!$('confirm').open) {
+      try {
+        const response = await fetch('/ui/status');
+        if (!response.ok) throw new Error(response.statusText);
+        const state = await response.json();
+        const serialized = JSON.stringify(state);
+        if (serialized !== lastJson) {
+          lastJson = serialized;
+          render(state);
+        }
+      } catch (error) {
+        lastJson = null;
+        $('status').textContent = 'no connection to the panel';
+      }
+      // The node's JSON changes every 10 s and each poll reads the disk: every 5 s is enough.
+      if (rounds++ % 5 === 0) {
+        refreshModels();
+        try {
+          const response = current && current.api
+            ? await fetch(new URL('/api/status', current.api))
+            : null;
+          apiState = response && response.ok ? await response.json() : null;
+        } catch (error) {
+          apiState = null;
+        }
+        renderContribution();
+      }
+    }
+    setTimeout(refresh, 1000);
+  }
+
+  refresh();
+</script>
+</body>
+</html>

@@ -1,0 +1,34 @@
+import { Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// Shown on Home and Downloads when the default folder is empty and the person may already have models elsewhere.
+export component FolderHint inherits Rectangle {
+    in property <bool> picker-enabled: true;
+    callback pick-models-folder();
+
+    background: Theme.accent.with-alpha(0.12);
+    border-radius: Theme.radius-m;
+    border-width: 1px;
+    border-color: Theme.accent.with-alpha(0.35);
+    VerticalLayout {
+        padding: Theme.space-m;
+        spacing: Theme.space-s;
+        Text {
+            text: "¿Ya tienes modelos descargados? Elige su carpeta";
+            color: Theme.text;
+            font-size: Theme.font-body;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
+        HorizontalLayout {
+            alignment: start;
+            Button {
+                text: "Elegir carpeta…";
+                enabled: root.picker-enabled;
+                clicked => {
+                    root.pick-models-folder();
+                }
+            }
+        }
+    }
+}

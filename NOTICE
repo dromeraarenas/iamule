@@ -1,0 +1,14 @@
+IAMule — Copyright (C) 2026 David Romera Arenas
+
+This software is distributed under the GNU Affero General Public License v3.0
+only (SPDX identifier: AGPL-3.0-only). See the LICENSE file for the full text.
+
+The authorship notice above and the notices in this file must be preserved in
+all copies and derivative works.
+
+Trademark notice: "IAMule" and its logo identify the official project. Forks
+and derivative works must use a different name and must not present themselves
+as, or imply endorsement by, the official IAMule project.
+
+Third-party code: vendor/candle-core is distributed under its own license; see
+the license files inside that directory.

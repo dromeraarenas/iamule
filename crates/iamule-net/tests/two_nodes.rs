@@ -1,0 +1,532 @@
+use std::time::Duration;
+
+mod common;
+
+use common::{dense, listening, local_config, request, serve_doubling_stage, wait_for};
+use iamule_net::{
+    Activations, ChatChunk, ChatErrorKind, ChatMessage, ChatReply, ChatRequest, ExpertRequest,
+    FinishReason, Holdings, MAX_PIECE_CHUNK, NetEvent, NodeConfig, NodeHandle, PIECE_NOT_STORED,
+    PeerId, PieceRequest, Tramo, spawn,
+};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::timeout;
+
+/// Starts node A, then node B dialing A. Returns both, with B already connected.
+async fn connected_pair(
+    listen: &str,
+) -> (
+    (NodeHandle, UnboundedReceiver<NetEvent>),
+    (NodeHandle, UnboundedReceiver<NetEvent>),
+) {
+    let (a, mut a_events) = spawn(local_config(listen, vec![])).unwrap();
+    let a_addr = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(NetEvent::Listening(addr)) = a_events.recv().await {
+                return addr;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let (b, mut b_events) = spawn(local_config(listen, vec![a_addr])).unwrap();
+    wait_for(
+        &mut b_events,
+        |e| matches!(e, NetEvent::PeerConnected(p) if *p == a.peer_id()),
+    )
+    .await;
+    ((a, a_events), (b, b_events))
+}
+
+async fn assert_nodes_measure_rtt(listen: &str) {
+    let ((a, _a_events), (_b, mut b_events)) = connected_pair(listen).await;
+    let a_id = a.peer_id();
+    let NetEvent::Rtt { rtt, .. } = wait_for(
+        &mut b_events,
+        |e| matches!(e, NetEvent::Rtt { peer, .. } if *peer == a_id),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    assert!(
+        rtt < Duration::from_secs(1),
+        "loopback RTT too high: {rtt:?}"
+    );
+}
+
+#[tokio::test]
+async fn two_nodes_connect_over_tcp() {
+    assert_nodes_measure_rtt("/ip4/127.0.0.1/tcp/0").await;
+}
+
+#[tokio::test]
+async fn two_nodes_connect_over_quic() {
+    assert_nodes_measure_rtt("/ip4/127.0.0.1/udp/0/quic-v1").await;
+}
+
+#[tokio::test]
+async fn stage_request_roundtrips_between_peers() {
+    let ((a, a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/udp/0/quic-v1").await;
+    serve_doubling_stage(a_events, b.peer_id());
+
+    let out = b.forward(a.peer_id(), request(9)).await.unwrap();
+    assert_eq!(out.data, vec![9.0, 4.0, 6.0, 8.0]);
+    assert_eq!((out.rows, out.cols), (2, 2));
+}
+
+#[tokio::test]
+async fn unanswered_stage_request_is_an_error() {
+    let ((a, mut a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/tcp/0").await;
+    // A receives the request but drops `reply` without answering.
+    tokio::spawn(async move { while a_events.recv().await.is_some() {} });
+
+    let err = b.forward(a.peer_id(), request(0)).await.unwrap_err();
+    assert!(err.to_string().contains("does not serve a stage"), "{err}");
+}
+
+#[tokio::test]
+async fn an_ipv6_listen_failure_is_not_fatal() {
+    // `listen_on` fails at once for an address no transport handles (no `quic-v1`),
+    // as it does on a PC without IPv6. On an IPv6 address the node must still start.
+    let config = |bad: &str| NodeConfig {
+        listen: vec![
+            "/ip4/127.0.0.1/udp/0/quic-v1".parse().unwrap(),
+            bad.parse().unwrap(),
+        ],
+        mdns: false,
+        ..NodeConfig::default()
+    };
+    let (_node, mut events) = spawn(config("/ip6/::1/udp/0")).expect("the node starts");
+    let event = wait_for(&mut events, |e| matches!(e, NetEvent::Listening(_))).await;
+    let NetEvent::Listening(addr) = event else {
+        unreachable!()
+    };
+    assert!(addr.to_string().starts_with("/ip4/127.0.0.1/"), "{addr}");
+    // The same failure on an IPv4 address is still fatal.
+    assert!(spawn(config("/ip4/127.0.0.1/udp/0")).is_err());
+}
+
+#[tokio::test]
+async fn node_uses_the_identity_it_is_given() {
+    let keypair = iamule_net::Keypair::generate_ed25519();
+    let expected = keypair.public().to_peer_id();
+    let config = NodeConfig {
+        keypair: Some(keypair),
+        ..local_config("/ip4/127.0.0.1/tcp/0", vec![])
+    };
+    let (node, _events) = spawn(config).unwrap();
+    assert_eq!(node.peer_id(), expected);
+}
+
+/// The holdings of the last `PeerInfo` of `peer` that satisfies `pred`.
+async fn peer_holdings(
+    events: &mut UnboundedReceiver<NetEvent>,
+    peer: PeerId,
+    pred: impl Fn(&Option<Holdings>) -> bool,
+) -> Option<Holdings> {
+    match wait_for(
+        events,
+        |e| matches!(e, NetEvent::PeerInfo { peer: p, holdings, .. } if *p == peer && pred(holdings)),
+    )
+    .await
+    {
+        NetEvent::PeerInfo { holdings, .. } => holdings,
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn two_nodes_exchange_holdings_and_updates() {
+    let (a, mut a_events) = spawn(NodeConfig {
+        holdings: Some(dense(0..36)),
+        ..local_config("/ip4/127.0.0.1/tcp/0", vec![])
+    })
+    .unwrap();
+    let a_addr = listening(&mut a_events).await;
+    let (b, mut b_events) = spawn(local_config("/ip4/127.0.0.1/tcp/0", vec![a_addr])).unwrap();
+
+    // B sees what A holds when it connects; A sees that B holds nothing.
+    let seen = peer_holdings(&mut b_events, a.peer_id(), |h| h.is_some()).await;
+    assert_eq!(seen, Some(dense(0..36)));
+    assert_eq!(
+        peer_holdings(&mut a_events, b.peer_id(), |_| true).await,
+        None
+    );
+
+    // After an announcement B sees the new holdings; an empty one clears them.
+    let helper = Holdings {
+        model: "model.gguf".into(),
+        tramos: vec![Tramo {
+            layers: 12..24,
+            trunk: false,
+            experts: 64..128,
+        }],
+        taking: Vec::new(),
+        layer_micros: 0,
+        ..Default::default()
+    };
+    a.announce(Some(helper.clone()));
+    let seen = peer_holdings(&mut b_events, a.peer_id(), |h| h.as_ref() == Some(&helper)).await;
+    assert_eq!(seen, Some(helper));
+    a.announce(None);
+    assert_eq!(
+        peer_holdings(&mut b_events, a.peer_id(), |h| h.is_none()).await,
+        None
+    );
+
+    // B's own announcement reaches A the same way.
+    b.announce(Some(dense(0..4)));
+    peer_holdings(&mut a_events, b.peer_id(), |h| {
+        h.as_ref() == Some(&dense(0..4))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_expert_request_reaches_the_other_node() {
+    let ((a, mut a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/udp/0/quic-v1").await;
+    let b_id = b.peer_id();
+    // A computes each expert's output as its input times its id.
+    tokio::spawn(async move {
+        while let Some(event) = a_events.recv().await {
+            if let NetEvent::ExpertRequest {
+                peer,
+                request,
+                reply,
+            } = event
+            {
+                assert_eq!(peer, b_id);
+                let answer = if request.model == "model.gguf" {
+                    Ok(request
+                        .work
+                        .into_iter()
+                        .map(|(id, rows)| {
+                            let data = rows.data.iter().map(|x| x * id as f32).collect();
+                            (id, Activations { data, ..rows })
+                        })
+                        .collect())
+                } else {
+                    Err("unknown model".to_string())
+                };
+                let _ = reply.send(answer);
+            }
+        }
+    });
+
+    let rows = |v: f32| Activations {
+        rows: 1,
+        cols: 2,
+        data: vec![v, v + 1.0],
+        compute_micros: 0,
+    };
+    let out = b
+        .experts(
+            a.peer_id(),
+            ExpertRequest {
+                model: "model.gguf".into(),
+                layer: 5,
+                work: vec![(3, rows(1.0)), (10, rows(2.0))],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!((out[0].0, out[0].1.data.clone()), (3, vec![3.0, 6.0]));
+    assert_eq!((out[1].0, out[1].1.data.clone()), (10, vec![20.0, 30.0]));
+
+    let err = b
+        .experts(
+            a.peer_id(),
+            ExpertRequest {
+                model: "other".into(),
+                layer: 0,
+                work: vec![],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("unknown model"), "{err}");
+}
+
+#[tokio::test]
+async fn an_unanswered_expert_request_is_an_error() {
+    let ((a, mut a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/tcp/0").await;
+    tokio::spawn(async move { while a_events.recv().await.is_some() {} });
+    let err = b
+        .experts(
+            a.peer_id(),
+            ExpertRequest {
+                model: "m".into(),
+                layer: 0,
+                work: vec![],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("does not serve experts"), "{err}");
+}
+
+/// B and C only know A. C must find B through A, with no mDNS to help.
+#[tokio::test]
+async fn nodes_find_each_other_through_a_common_peer() {
+    let listen = "/ip4/127.0.0.1/tcp/0";
+    let (a, mut a_events) = spawn(local_config(listen, vec![])).unwrap();
+    let a_addr = match wait_for(&mut a_events, |e| matches!(e, NetEvent::Listening(_))).await {
+        NetEvent::Listening(addr) => addr,
+        _ => unreachable!(),
+    };
+
+    let (b, mut b_events) = spawn(local_config(listen, vec![a_addr.clone()])).unwrap();
+    // A has to know where B listens before it can tell anyone.
+    wait_for(
+        &mut a_events,
+        |e| matches!(e, NetEvent::PeerInfo { peer, .. } if *peer == b.peer_id()),
+    )
+    .await;
+
+    let (c, mut c_events) = spawn(local_config(listen, vec![a_addr])).unwrap();
+    wait_for(
+        &mut c_events,
+        |e| matches!(e, NetEvent::PeerConnected(p) if *p == b.peer_id()),
+    )
+    .await;
+    wait_for(
+        &mut b_events,
+        |e| matches!(e, NetEvent::PeerConnected(p) if *p == c.peer_id()),
+    )
+    .await;
+    drop(a);
+}
+
+fn question(model: &str) -> ChatRequest {
+    ChatRequest {
+        model: model.into(),
+        messages: vec![ChatMessage {
+            role: "user".into(),
+            content: "Hola".into(),
+            reasoning_content: None,
+        }],
+        max_tokens: Some(16),
+        stop: vec![],
+        conversation: Some(7),
+    }
+}
+
+/// The next chunk of the answer; `None` after the last one.
+async fn next_chunk(reply: &mut ChatReply) -> Option<ChatChunk> {
+    timeout(Duration::from_secs(10), reply.next())
+        .await
+        .expect("a chunk in time")
+        .map(|chunk| chunk.unwrap())
+}
+
+/// Every chunk of the answer, until the last one.
+async fn read_answer(mut reply: ChatReply) -> Vec<ChatChunk> {
+    let mut chunks = Vec::new();
+    while let Some(chunk) = next_chunk(&mut reply).await {
+        chunks.push(chunk);
+    }
+    chunks
+}
+
+async fn assert_chat_streams_in_order(listen: &str) {
+    let ((a, mut a_events), (b, _b_events)) = connected_pair(listen).await;
+    let b_id = b.peer_id();
+    let done = ChatChunk::Done {
+        prompt_tokens: 9,
+        completion_tokens: 3,
+        cached_tokens: 0,
+        finish: FinishReason::Stop,
+    };
+    let answer = vec![
+        ChatChunk::Text("¡Hola".into()),
+        ChatChunk::Text("! ¿Qué".into()),
+        ChatChunk::Text(" tal?".into()),
+        done,
+    ];
+    let sent = answer.clone();
+    tokio::spawn(async move {
+        while let Some(event) = a_events.recv().await {
+            if let NetEvent::ChatRequest {
+                peer,
+                request,
+                reply,
+            } = event
+            {
+                assert_eq!(peer, b_id);
+                assert_eq!(request, question("model.gguf"));
+                for chunk in sent.clone() {
+                    reply.send(chunk).await.unwrap();
+                }
+            }
+        }
+    });
+    let reply = b.chat(a.peer_id(), question("model.gguf")).await.unwrap();
+    assert_eq!(read_answer(reply).await, answer);
+}
+
+#[tokio::test]
+async fn a_chat_answer_streams_in_order_over_tcp() {
+    assert_chat_streams_in_order("/ip4/127.0.0.1/tcp/0").await;
+}
+
+#[tokio::test]
+async fn a_chat_answer_streams_in_order_over_quic() {
+    assert_chat_streams_in_order("/ip4/127.0.0.1/udp/0/quic-v1").await;
+}
+
+#[tokio::test]
+async fn a_chat_refusal_and_a_dropped_question_reach_the_client() {
+    let ((a, mut a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/tcp/0").await;
+    // A refuses one model, and drops questions for any other unanswered.
+    tokio::spawn(async move {
+        while let Some(event) = a_events.recv().await {
+            if let NetEvent::ChatRequest { request, reply, .. } = event
+                && request.model == "big.gguf"
+            {
+                let _ = reply
+                    .send(ChatChunk::Error {
+                        kind: ChatErrorKind::NoRoom,
+                        message: "busy".into(),
+                    })
+                    .await;
+            }
+        }
+    });
+    let reply = b.chat(a.peer_id(), question("big.gguf")).await.unwrap();
+    assert_eq!(
+        read_answer(reply).await,
+        vec![ChatChunk::Error {
+            kind: ChatErrorKind::NoRoom,
+            message: "busy".into(),
+        }]
+    );
+    let reply = b.chat(a.peer_id(), question("other.gguf")).await.unwrap();
+    assert!(matches!(
+        read_answer(reply).await.as_slice(),
+        [ChatChunk::Error {
+            kind: ChatErrorKind::Internal,
+            ..
+        }]
+    ));
+}
+
+async fn assert_a_client_that_leaves_closes_the_reply(listen: &str) {
+    let ((a, mut a_events), (b, _b_events)) = connected_pair(listen).await;
+    let (open_tx, open) = tokio::sync::oneshot::channel();
+    let (closed_tx, closed) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        while let Some(event) = a_events.recv().await {
+            if let NetEvent::ChatRequest { reply, .. } = event {
+                reply.send(ChatChunk::Text("first".into())).await.unwrap();
+                let _ = open_tx.send(!reply.is_closed());
+                // The coordinator is still writing when the client leaves.
+                reply.closed().await;
+                let refused = reply.send(ChatChunk::Text("more".into())).await;
+                let _ = closed_tx.send(refused.is_err());
+                return;
+            }
+        }
+    });
+    let mut reply = b.chat(a.peer_id(), question("model.gguf")).await.unwrap();
+    assert_eq!(
+        next_chunk(&mut reply).await,
+        Some(ChatChunk::Text("first".into()))
+    );
+    assert!(open.await.unwrap(), "open while the client waits");
+    drop(reply);
+    let refused = timeout(Duration::from_secs(10), closed)
+        .await
+        .expect("the coordinator learns the client left")
+        .unwrap();
+    assert!(refused);
+}
+
+#[tokio::test]
+async fn a_chat_client_that_leaves_closes_the_reply_over_tcp() {
+    assert_a_client_that_leaves_closes_the_reply("/ip4/127.0.0.1/tcp/0").await;
+}
+
+#[tokio::test]
+async fn a_chat_client_that_leaves_closes_the_reply_over_quic() {
+    assert_a_client_that_leaves_closes_the_reply("/ip4/127.0.0.1/udp/0/quic-v1").await;
+}
+
+fn piece_request(len: u32) -> PieceRequest {
+    PieceRequest {
+        model: "model.gguf".into(),
+        key: "t3".into(),
+        offset: 7,
+        len,
+    }
+}
+
+/// A serves the bytes `offset, offset + 1, …` (mod 251) of piece `t3` and refuses any other.
+fn serve_pieces(mut events: UnboundedReceiver<NetEvent>, from: PeerId) {
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let NetEvent::PieceRequest {
+                peer,
+                request,
+                reply,
+            } = event
+            {
+                assert_eq!(peer, from);
+                let answer = if request.key == "t3" {
+                    Ok((0..request.len as u64)
+                        .map(|i| ((request.offset + i) % 251) as u8)
+                        .collect())
+                } else {
+                    Err(PIECE_NOT_STORED.to_string())
+                };
+                let _ = reply.send(answer);
+            }
+        }
+    });
+}
+
+async fn assert_a_piece_request_reaches(listen: &str, len: u32) {
+    let ((a, a_events), (b, _b_events)) = connected_pair(listen).await;
+    serve_pieces(a_events, b.peer_id());
+    let bytes = b.piece(a.peer_id(), piece_request(len)).await.unwrap();
+    assert_eq!(bytes.len(), len as usize);
+    assert!(
+        bytes
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == ((7 + i as u64) % 251) as u8)
+    );
+}
+
+#[tokio::test]
+async fn a_piece_request_reaches_the_other_node() {
+    assert_a_piece_request_reaches("/ip4/127.0.0.1/udp/0/quic-v1", 1000).await;
+}
+
+#[tokio::test]
+async fn a_refused_piece_request_carries_its_reason() {
+    let ((a, a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/tcp/0").await;
+    serve_pieces(a_events, b.peer_id());
+    let request = PieceRequest {
+        key: "t4".into(),
+        ..piece_request(10)
+    };
+    let err = b.piece(a.peer_id(), request).await.unwrap_err();
+    assert!(err.to_string().contains(PIECE_NOT_STORED), "{err}");
+}
+
+#[tokio::test]
+async fn an_unanswered_piece_request_is_an_error() {
+    let ((a, mut a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/tcp/0").await;
+    tokio::spawn(async move { while a_events.recv().await.is_some() {} });
+    let err = b.piece(a.peer_id(), piece_request(10)).await.unwrap_err();
+    assert!(err.to_string().contains("does not serve pieces"), "{err}");
+}
+
+#[tokio::test]
+async fn a_piece_of_the_largest_chunk_crosses() {
+    for listen in ["/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/udp/0/quic-v1"] {
+        assert_a_piece_request_reaches(listen, MAX_PIECE_CHUNK as u32).await;
+    }
+}

@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  RUST_TOOLCHAIN: "1.100.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        name: The tag must be v<NETWORK_VERSION>
+        run: |
+          version=$(sed -n 's/.*pub const NETWORK_VERSION.*"\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/p' crates/iamule-net/src/lib.rs)
+          if [ -z "$version" ]; then
+            echo "NETWORK_VERSION was not found." >&2
+            exit 1
+          fi
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match NETWORK_VERSION $version: expected v$version." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install ${{ env.RUST_TOOLCHAIN }} --profile minimal
+          rustup default ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ runner.os }}
+          workspaces: ". -> target-release"
+      # The CPU steps of release.bat; the GPU build (iamule-cuda12.exe, cuda\, ggml\) needs
+      # a CUDA Toolkit 12.8 the runners do not have.
+      - run: cargo build --release --package iamule --package iamule-desktop --target-dir target-release
+      - name: Package
+        shell: pwsh
+        run: |
+          $zip = "iamule-${{ needs.version.outputs.version }}-windows-x64.zip"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target-release\release\iamule.exe, target-release\release\iamule-app.exe, packaging\windows\install.cmd, packaging\windows\install.ps1, packaging\windows\uninstall.ps1 dist
+          tar.exe -a -c -f "dist\$zip" -C dist iamule.exe iamule-app.exe install.cmd install.ps1 uninstall.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 "dist\$zip").Hash.ToLower(), $zip | Set-Content -Encoding ascii dist\SHA256SUMS-windows
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS-windows
+          if-no-files-found: error
+
+  linux:
+    needs: version
+    runs-on: ubuntu-latest
+    # Same reason as the linux job of ci.yml: the release is published without it if it fails.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Slint's build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev libxcb1-dev libx11-dev libxkbcommon-x11-dev libgl1-mesa-dev
+      - name: Install Rust
+        run: |
+          rustup toolchain install ${{ env.RUST_TOOLCHAIN }} --profile minimal
+          rustup default ${{ env.RUST_TOOLCHAIN }}
+      # Without CUDA_PATH release.sh builds the CPU archive (plus ggml/ Vulkan) only.
+      - run: bash release.sh
+      - run: mv dist/SHA256SUMS dist/SHA256SUMS-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS-linux
+          if-no-files-found: error
+
+  publish:
+    needs: [version, windows, linux]
+    if: ${{ !cancelled() && needs.windows.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          cat SHA256SUMS-* > SHA256SUMS
+          rm SHA256SUMS-*
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes ./*

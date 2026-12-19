@@ -1,0 +1,67 @@
+{
+  "entries": [
+    {
+      "at": 1765000000,
+      "agent": "opencode",
+      "kind": "opencode",
+      "model": "qwen3-4b",
+      "unavailable": "qwen3-14b",
+      "prompt_tokens": 24,
+      "completion_tokens": 3,
+      "tokens_per_sec": 1.5,
+      "nodes": 2
+    },
+    {
+      "at": 1764999500,
+      "agent": "opencode",
+      "kind": "opencode",
+      "model": "qwen3-4b",
+      "prompt_tokens": 40,
+      "completion_tokens": 8,
+      "tokens_per_sec": 2.25,
+      "nodes": 1
+    },
+    {
+      "at": 1764995000,
+      "agent": "vscode",
+      "kind": "vscode",
+      "model": "qwen3-4b",
+      "prompt_tokens": 10,
+      "completion_tokens": 5,
+      "tokens_per_sec": 3.0,
+      "nodes": 1
+    },
+    {
+      "at": 1764999000,
+      "agent": null,
+      "kind": "opencode",
+      "model": "qwen3-4b",
+      "prompt_tokens": 12,
+      "completion_tokens": 4,
+      "tokens_per_sec": 1.0,
+      "nodes": 1
+    },
+    {
+      "at": 1764990000,
+      "agent": "opencode",
+      "kind": "opencode",
+      "model": "qwen3-14b",
+      "prompt_tokens": 900,
+      "completion_tokens": 40,
+      "tokens_per_sec": 1.75,
+      "nodes": 2,
+      "route": { "weight": "heavy" }
+    },
+    {
+      "at": 1764989000,
+      "agent": "opencode",
+      "kind": "opencode",
+      "model": "qwen3-14b",
+      "prompt_tokens": 30,
+      "completion_tokens": 6,
+      "tokens_per_sec": 1.5,
+      "nodes": 2,
+      "route": { "weight": "light", "skipped": "qwen3-4b" }
+    }
+  ]
+}

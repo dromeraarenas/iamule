@@ -1,0 +1,212 @@
+﻿import { Theme } from "theme.slint";
+
+export enum Page { home, network, models, downloads, credits, settings, about }
+
+// The label that appears beside a sidebar element while the pointer is over it; the user
+// places it (x: parent.width + 6px). It is drawn by whoever declares it, so the Sidebar
+// sits after the pages in the window to keep it on top.
+export component Hint inherits Rectangle {
+    in property <string> text;
+
+    width: label.preferred-width + 16px;
+    height: 28px;
+    border-radius: Theme.radius-m;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+    label := Text {
+        text: root.text;
+        color: Theme.text;
+        font-size: Theme.font-small;
+    }
+}
+
+// One icon of the sidebar. It is a button for screen readers and for the tests.
+component NavButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+
+    width: 44px;
+    height: 44px;
+    border-radius: Theme.radius-m;
+    background: area.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    if root.active: Rectangle {
+        x: 0px;
+        width: 3px;
+        height: 22px;
+        y: (parent.height - self.height) / 2;
+        background: Theme.accent;
+    }
+    Image {
+        source: root.icon;
+        colorize: root.active ? Theme.accent : Theme.muted;
+        width: 22px;
+        height: 22px;
+    }
+    if area.has-hover: Hint {
+        x: root.width + 6px;
+        y: (root.height - self.height) / 2;
+        text: root.label;
+    }
+    area := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+
+// The state dot and the start/stop button of the node.
+component NodeButton inherits Rectangle {
+    in property <bool> running;
+    in property <bool> can-start;
+    in property <bool> can-stop;
+    /// The step of the connection, as text (empty: none to tell).
+    in property <string> connection;
+    in property <bool> connecting;
+    callback start-clicked();
+    callback stop-clicked();
+
+    height: 44px;
+    border-radius: Theme.radius-m;
+    border-width: 1px;
+    border-color: (can-start || can-stop) ? Theme.accent : Theme.border;
+    accessible-role: button;
+    accessible-label: root.can-stop ? "Parar nodo" : "Iniciar nodo";
+    accessible-enabled: root.can-start || root.can-stop;
+    accessible-description: root.connection;
+    accessible-action-default => {
+        root.act();
+    }
+
+    function act() {
+        if (root.can-stop) {
+            root.stop-clicked();
+        } else if (root.can-start) {
+            root.start-clicked();
+        }
+    }
+
+    Rectangle {
+        width: 10px;
+        height: 10px;
+        border-radius: Theme.radius-s;
+        background: !root.running ? Theme.muted : root.connecting ? Theme.warn : Theme.ok;
+    }
+    if area.has-hover && root.connection != "": Hint {
+        x: root.width + 6px;
+        y: (root.height - self.height) / 2;
+        text: root.connection;
+    }
+    area := TouchArea {
+        // Always enabled so the hint shows on hover; act() filters what is allowed.
+        clicked => {
+            root.act();
+        }
+    }
+}
+
+export component Sidebar inherits Rectangle {
+    in-out property <Page> page;
+    in property <bool> running;
+    in property <bool> can-start;
+    in property <bool> can-stop;
+    in property <string> connection;
+    in property <bool> connecting;
+    callback start-clicked();
+    callback stop-clicked();
+
+    width: 56px;
+    background: Theme.sidebar;
+
+    VerticalLayout {
+        padding: Theme.space-s;
+        spacing: Theme.space-xs;
+        alignment: start;
+        NavButton {
+            icon: @image-url("icons/home.svg");
+            label: "Inicio";
+            active: root.page == Page.home;
+            clicked => {
+                root.page = Page.home;
+            }
+        }
+        NavButton {
+            icon: @image-url("icons/network.svg");
+            label: "Red";
+            active: root.page == Page.network;
+            clicked => {
+                root.page = Page.network;
+            }
+        }
+        NavButton {
+            icon: @image-url("icons/models.svg");
+            label: "Modelos en la red";
+            active: root.page == Page.models;
+            clicked => {
+                root.page = Page.models;
+            }
+        }
+        NavButton {
+            icon: @image-url("icons/downloads.svg");
+            label: "Descargas";
+            active: root.page == Page.downloads;
+            clicked => {
+                root.page = Page.downloads;
+            }
+        }
+        NavButton {
+            icon: @image-url("icons/credits.svg");
+            label: "Créditos";
+            active: root.page == Page.credits;
+            clicked => {
+                root.page = Page.credits;
+            }
+        }
+    }
+
+    VerticalLayout {
+        padding: Theme.space-s;
+        spacing: Theme.space-xs;
+        alignment: end;
+        NodeButton {
+            running: root.running;
+            can-start: root.can-start;
+            can-stop: root.can-stop;
+            connection: root.connection;
+            connecting: root.connecting;
+            start-clicked => {
+                root.start-clicked();
+            }
+            stop-clicked => {
+                root.stop-clicked();
+            }
+        }
+        NavButton {
+            icon: @image-url("icons/settings.svg");
+            label: "Ajustes";
+            active: root.page == Page.settings;
+            clicked => {
+                root.page = Page.settings;
+            }
+        }
+        NavButton {
+            icon: @image-url("icons/about.svg");
+            label: "Acerca de";
+            active: root.page == Page.about;
+            clicked => {
+                root.page = Page.about;
+            }
+        }
+    }
+}
+
+

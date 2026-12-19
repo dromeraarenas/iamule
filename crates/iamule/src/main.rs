@@ -1,0 +1,1319 @@
+// In tests, disk tramos are lists of layer ranges, often of one.
+#![cfg_attr(test, allow(clippy::single_range_in_vec_init))]
+
+mod activity;
+mod admission;
+mod agents;
+mod api;
+mod ask;
+mod asker;
+mod audit;
+mod auto;
+mod backends;
+mod bench;
+mod bundle;
+mod busy;
+mod catalogue;
+mod chain;
+mod choose;
+mod client;
+mod clients;
+mod conversation;
+mod coordinate;
+mod cuda_libs;
+mod draft_vocab;
+mod engine;
+mod follow;
+mod ladder;
+mod launch;
+mod library;
+mod llama;
+mod local_gguf;
+mod manifest;
+mod memory;
+mod models;
+mod models_dir;
+mod node;
+mod peers;
+mod pieces;
+mod plan;
+mod power;
+mod remembered;
+mod remote;
+mod router;
+mod selftest;
+mod store;
+#[cfg(test)]
+mod testserver;
+mod ui;
+mod ui_network;
+mod ui_status;
+#[cfg(all(
+    any(windows, target_os = "linux"),
+    target_arch = "x86_64",
+    not(feature = "cuda")
+))]
+mod variant;
+mod whole;
+
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use clap::{Args, Parser, Subcommand};
+use iamule_model::{ExpertBank, GgufFile, ModelConfig, Stage, StageSpec};
+use iamule_net::{Gateway, Holdings, Keypair, Multiaddr, NetEvent, NodeConfig, Tramo};
+use tracing::{info, warn};
+
+use crate::ladder::Ladder;
+use crate::manifest::Manifest;
+use crate::models::ModelId;
+use crate::node::Held;
+use crate::peers::PeerTable;
+use crate::remembered::Remembered;
+use crate::store::PieceStore;
+use tracing_subscriber::EnvFilter;
+
+/// IAMule: join the peer-to-peer network that runs large open-weight LLMs.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    /// The model to serve, ask or measure. [default: the one the network serves;
+    /// glm-4.7-flash for bench, manifest and seed]
+    #[arg(long, value_enum, global = true)]
+    model_id: Option<ModelId>,
+    #[command(flatten)]
+    net: NetArgs,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve a model to the network. Unless told which part to serve, the node
+    /// chooses its pieces itself and follows the memory the PC can spare. Running
+    /// `iamule` with no command does this with the default model.
+    Serve(ServeArgs),
+    /// Ask the model a question; other nodes run its layers.
+    Ask(ask::AskArgs),
+    /// Serve an OpenAI-compatible API on this machine, answered by the network.
+    Api(api::ApiArgs),
+    /// Serves a local panel to start and watch the node and the API of this machine.
+    Ui(ui::UiArgs),
+    /// Measure this machine against the network and write a report to send back.
+    Test(selftest::TestArgs),
+    /// Show the peers of the node running on this machine and what they serve.
+    Status,
+    /// List the models and the folder they are kept in.
+    Models(library::ModelsArgs),
+    /// Download what this PC needs to serve and ask a model (the global --model-id).
+    Download,
+    /// Join the network without serving a model.
+    Join,
+    /// Measure tokens/s through a pipeline of stages, with and without speculative decoding.
+    Bench(bench::BenchArgs),
+    /// Predict the fastest chain for a described network (nothing is run).
+    Plan(plan::PlanArgs),
+    /// Pin every piece of a model file by SHA-256 and print the manifest as JSON.
+    #[command(hide = true)]
+    Manifest(manifest::ManifestArgs),
+    /// Fill a model's piece store from a complete local copy of it (development).
+    #[command(hide = true)]
+    Seed(store::SeedArgs),
+    /// Calibrate a draft vocabulary on the answers of a model the network serves (development).
+    #[command(hide = true)]
+    DraftVocab(draft_vocab::DraftVocabArgs),
+    /// Lay out the GPU libraries of a release archive (release scripts).
+    #[command(hide = true)]
+    Bundle(bundle::BundleArgs),
+    /// Start the Vulkan driver and print the GPU it finds (run apart by `iamule` itself).
+    #[command(hide = true)]
+    VulkanProbe,
+}
+
+/// Port a node listens on unless told otherwise, so its address is stable.
+const DEFAULT_PORT: u16 = 4664;
+
+#[derive(Args, Clone)]
+struct NetArgs {
+    /// Address to listen on (repeatable). Defaults to QUIC and TCP on every interface.
+    #[arg(long = "listen", value_name = "MULTIADDR", global = true)]
+    listen: Vec<Multiaddr>,
+
+    /// Peer to dial at startup (repeatable), e.g. /ip4/1.2.3.4/udp/4664/quic-v1.
+    /// Peers listed in a `peers.txt` next to the executable are dialed too.
+    #[arg(long = "peer", value_name = "MULTIADDR", global = true)]
+    peers: Vec<Multiaddr>,
+
+    /// Listen on this port (QUIC and TCP, every interface).
+    /// [default: 4664, or a random one if it is taken]
+    #[arg(long, global = true, conflicts_with = "listen")]
+    port: Option<u16>,
+
+    /// Download missing model files (and CUDA libraries) without asking.
+    #[arg(short = 'y', long, global = true)]
+    yes: bool,
+
+    /// Don't discover peers on the local network.
+    #[arg(long, global = true)]
+    no_mdns: bool,
+
+    /// Don't use the internet to find or reach peers: no public DHT, no UPnP, no relays.
+    #[arg(long, global = true)]
+    no_internet: bool,
+
+    /// File holding this node's private key; created on first use. The peer id
+    /// derives from it, so two nodes on one machine need different files.
+    /// [default: identity.key in the user's IAMule config directory]
+    #[arg(long, value_name = "FILE", global = true)]
+    identity: Option<PathBuf>,
+
+    /// Set from `IAMULE_ISOLATED=1`: no mDNS, no public DHT, no `peers.txt`.
+    #[arg(skip)]
+    isolated: bool,
+
+    /// Set from `IAMULE_P2P_PORT` when the default listen port is fixed for tests.
+    #[arg(skip = DEFAULT_PORT)]
+    p2p_port: u16,
+}
+
+impl NetArgs {
+    /// Applies `IAMULE_ISOLATED` and `IAMULE_P2P_PORT`; values are passed in so tests need not touch the process env.
+    fn apply_env(&mut self, isolated: Option<&str>, p2p_port: Option<&str>) -> Result<()> {
+        if isolated == Some("1") {
+            self.isolated = true;
+            self.no_mdns = true;
+            self.no_internet = true;
+        }
+        if let Some(raw) = p2p_port {
+            self.p2p_port = raw
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p != 0)
+                .ok_or_else(|| anyhow!("IAMULE_P2P_PORT must be a port number"))?;
+        }
+        Ok(())
+    }
+
+    fn apply_env_from_process(&mut self) -> Result<()> {
+        self.apply_env(
+            std::env::var("IAMULE_ISOLATED").ok().as_deref(),
+            std::env::var("IAMULE_P2P_PORT").ok().as_deref(),
+        )
+    }
+
+    fn identity_file(&self) -> Result<PathBuf> {
+        match &self.identity {
+            Some(path) => Ok(path.clone()),
+            None => default_identity_path(),
+        }
+    }
+
+    /// Where a running node mirrors its peer table, for `iamule status`.
+    fn status_file(&self) -> Result<PathBuf> {
+        Ok(self.identity_file()?.with_extension("status"))
+    }
+
+    /// Peers to dial: `--peer` plus the given `peers.txt` paths.
+    fn bootstrap_from(&self, files: Vec<PathBuf>) -> Result<Vec<Multiaddr>> {
+        let mut bootstrap = self.peers.clone();
+        if !self.isolated {
+            for file in files {
+                let found = read_peers_file(&file)?;
+                info!(file = %file.display(), peers = found.len(), "peers file loaded");
+                bootstrap.extend(found);
+            }
+        }
+        Ok(bootstrap)
+    }
+
+    /// Peers to dial: `--peer` plus every `peers.txt`.
+    fn bootstrap(&self) -> Result<Vec<Multiaddr>> {
+        self.bootstrap_from(peers_files())
+    }
+
+    /// A short-lived node for one command: a fresh identity and random ports,
+    /// so it can run next to (and reach) the node already on this machine.
+    fn client_config(&self) -> Result<NodeConfig> {
+        let mut bootstrap = self.bootstrap()?;
+        bootstrap.push(format!("/ip4/127.0.0.1/udp/{}/quic-v1", self.p2p_port).parse()?);
+        // Whoever this machine's node is connected to is worth reaching too.
+        bootstrap.extend(peers::known_peers(&self.status_file()?));
+        Ok(NodeConfig {
+            bootstrap,
+            mdns: !self.no_mdns,
+            // Gone in a minute: not worth telling other nodes about.
+            dht_server: false,
+            // The internet is reached through the node on this PC.
+            gateway: Gateway::Use,
+            ..NodeConfig::default()
+        })
+    }
+
+    fn config(self) -> Result<NodeConfig> {
+        let identity = self.identity_file()?;
+        let keypair = iamule_net::load_or_create_identity(&identity)?;
+        info!(file = %identity.display(), "identity loaded");
+        let remembered = Remembered::load(&identity.with_extension("nodes"), SystemTime::now());
+        self.node_config(Some(keypair), remembered.addrs())
+    }
+
+    /// The node's configuration, without touching the disk or the network.
+    fn node_config(
+        &self,
+        keypair: Option<Keypair>,
+        remembered: Vec<Multiaddr>,
+    ) -> Result<NodeConfig> {
+        let mut config = NodeConfig {
+            bootstrap: self.bootstrap()?,
+            mdns: !self.no_mdns,
+            keypair,
+            remembered,
+            gateway: Gateway::Serve,
+            ..NodeConfig::default()
+        };
+        if !self.no_internet {
+            config.amino = iamule_net::amino::bootstrap();
+            config.upnp = true;
+            config.nat = true;
+        }
+        if let Some(port) = self.port {
+            config.listen = listen_on_port(port);
+        } else if !self.listen.is_empty() {
+            config.listen = self.listen.clone();
+        } else if self.p2p_port != DEFAULT_PORT || port_is_free(self.p2p_port) {
+            config.listen = listen_on_port(self.p2p_port);
+        } else {
+            info!(
+                "port {} is taken; listening on a random port",
+                self.p2p_port
+            );
+        }
+        Ok(config)
+    }
+}
+
+fn port_is_free(port: u16) -> bool {
+    std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok()
+        && std::net::TcpListener::bind(("0.0.0.0", port)).is_ok()
+}
+
+/// `peers.txt` next to the executable and in the working directory.
+fn peers_files() -> Vec<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from));
+    let mut files: Vec<PathBuf> = exe_dir
+        .into_iter()
+        .chain(std::env::current_dir().ok())
+        .map(|dir| dir.join("peers.txt"))
+        .filter(|file| file.is_file())
+        .collect();
+    // Started from its own folder, both are the same file.
+    if let [a, b] = files.as_slice()
+        && a.canonicalize().ok() == b.canonicalize().ok()
+    {
+        files.pop();
+    }
+    files
+}
+
+/// One multiaddr per line; blank lines and lines starting with `#` are skipped.
+fn read_peers_file(path: &std::path::Path) -> Result<Vec<Multiaddr>> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    parse_peers(&text).with_context(|| format!("in {}", path.display()))
+}
+
+fn parse_peers(text: &str) -> Result<Vec<Multiaddr>> {
+    text.lines()
+        .enumerate()
+        .map(|(i, line)| (i + 1, line.trim().trim_start_matches('\u{feff}')))
+        .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'))
+        .map(|(n, line)| {
+            line.parse()
+                .map_err(|e| anyhow!("line {n}: {line:?} is not a valid address ({e})"))
+        })
+        .collect()
+}
+
+fn listen_on_port(port: u16) -> Vec<Multiaddr> {
+    [
+        format!("/ip4/0.0.0.0/udp/{port}/quic-v1"),
+        format!("/ip4/0.0.0.0/tcp/{port}"),
+        format!("/ip6/::/udp/{port}/quic-v1"),
+        format!("/ip6/::/tcp/{port}"),
+    ]
+    .iter()
+    .map(|addr| addr.parse().expect("valid multiaddr"))
+    .collect()
+}
+
+/// `%APPDATA%\iamule\identity.key` on Windows, `$XDG_CONFIG_HOME/iamule/identity.key`
+/// (or `~/.config/iamule/identity.key`) elsewhere.
+fn default_identity_path() -> Result<PathBuf> {
+    iamule_control::default_identity()
+}
+
+pub(crate) use iamule_control::write_atomic;
+
+/// Unix seconds now, or 0 if the clock is before 1970: the time is only
+/// shown in the panel, it is not worth failing over.
+pub(crate) fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |age| age.as_secs())
+}
+
+#[derive(Args, Default)]
+struct ServeArgs {
+    /// The global --model-id. With none of --model, --layers, --experts and --helper
+    /// the node chooses its pieces of it itself, downloads them and adjusts them to the
+    /// memory the PC can spare (default glm-4.7-flash); with those flags it serves a
+    /// fixed part of the whole file (default qwen3-4b).
+    #[arg(skip)]
+    model_id: Option<ModelId>,
+    /// Where the node keeps the pieces it chooses. [default: models/<model>/pieces]
+    #[arg(long, value_name = "DIR", hide = true)]
+    pieces: Option<PathBuf>,
+    /// Model file (GGUF) to serve a fixed part of, given by --layers, --experts and
+    /// --helper. [default: the --model-id file, downloaded on first use]
+    #[arg(long)]
+    model: Option<PathBuf>,
+    /// Layers to serve, e.g. 0..18. [default: all of them]
+    #[arg(long, value_parser = parse_range::<usize>)]
+    layers: Option<Range<usize>>,
+    /// Experts of those layers to hold, e.g. 0..64. [default: all of them]
+    #[arg(long, value_parser = parse_range::<u32>)]
+    experts: Option<Range<u32>>,
+    /// Hold only experts (no layers of the trunk) and compute them for other
+    /// nodes. Needs a model with experts.
+    #[arg(long)]
+    helper: bool,
+    /// Delay added before every reply, in ms, to emulate a distant peer.
+    #[arg(long, default_value_t = 0)]
+    inject_rtt_ms: u64,
+}
+
+/// What a node holds, as the `serve` flags ask for it.
+#[derive(Debug, PartialEq)]
+struct Share {
+    layers: Range<usize>,
+    experts: Range<u32>,
+    helper: bool,
+}
+
+impl Share {
+    /// Fills in what the flags leave out and refuses what the model cannot do.
+    fn plan(
+        num_layers: usize,
+        expert_count: usize,
+        layers: Option<Range<usize>>,
+        experts: Option<Range<u32>>,
+        helper: bool,
+    ) -> Result<Self> {
+        let all_experts = expert_count as u32;
+        let layers = layers.unwrap_or(0..num_layers);
+        anyhow::ensure!(
+            layers.end <= num_layers,
+            "--layers {}..{} goes past the model's {} layers",
+            layers.start,
+            layers.end,
+            num_layers
+        );
+        anyhow::ensure!(
+            !helper || all_experts > 0,
+            "--helper needs a model with experts; this one is dense"
+        );
+        let experts = match experts {
+            None => 0..all_experts,
+            Some(_) if all_experts == 0 => {
+                bail!("--experts given, but this model is dense and has no experts")
+            }
+            Some(experts) => {
+                anyhow::ensure!(
+                    experts.end <= all_experts,
+                    "--experts {}..{} goes past the model's {all_experts} experts",
+                    experts.start,
+                    experts.end
+                );
+                experts
+            }
+        };
+        Ok(Self {
+            layers,
+            experts,
+            helper,
+        })
+    }
+}
+
+fn parse_range<T>(s: &str) -> Result<Range<T>>
+where
+    T: std::str::FromStr + PartialOrd,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    let (start, end) = s
+        .split_once("..")
+        .ok_or_else(|| anyhow!("expected START..END, e.g. 0..18"))?;
+    let range = start.trim().parse()?..end.trim().parse()?;
+    anyhow::ensure!(range.start < range.end, "empty range {s}");
+    Ok(range)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    // Double-clicked in Explorer: the app opens and there is no node to start here.
+    if launch::open_app_instead() {
+        return Ok(());
+    }
+    let mut cli = Cli::parse();
+    cli.net.apply_env_from_process()?;
+    // Commands that print an answer keep the log out of the way.
+    let default_filter = match cli.command {
+        Some(
+            Command::Ask(_)
+            | Command::Api(_)
+            | Command::Ui(_)
+            | Command::Test(_)
+            | Command::Status
+            | Command::Models(_)
+            | Command::Download
+            | Command::Plan(_),
+        ) => "warn,quinn_udp=error,libp2p_kad=error",
+        _ => "info,libp2p_mdns=warn,libp2p_swarm=warn,quinn_udp=error,libp2p_kad=error",
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| default_filter.into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    power::run_at_full_speed();
+    cuda_libs::use_libs_dir();
+    // Commands that compute get the GPU ready before anything picks the device.
+    // `ask` and `api` compute only with `--local`: else a node generates.
+    let computes = match &cli.command {
+        None | Some(Command::Serve(_) | Command::Test(_) | Command::Bench(_)) => true,
+        Some(Command::Ask(args)) => args.local,
+        Some(Command::Api(args)) => args.local,
+        _ => false,
+    };
+    if computes {
+        let yes = cli.net.yes;
+        // The CPU build hands over to the CUDA 12 one when this PC has a GPU for it.
+        #[cfg(all(
+            any(windows, target_os = "linux"),
+            target_arch = "x86_64",
+            not(feature = "cuda")
+        ))]
+        tokio::task::spawn_blocking(move || variant::relay_if_any(yes)).await?;
+        tokio::task::spawn_blocking(move || cuda_libs::prepare(yes)).await?;
+        let _vulkan_ready = tokio::task::spawn_blocking(move || backends::prepare(yes)).await??;
+        // `bench` and a node run llama.dll; elsewhere the package is for `IAMULE_ENGINE=ggml`
+        // and the old `IAMULE_LLAMA` switch is ignored.
+        let (asked, runs) = match &cli.command {
+            Some(Command::Bench(args)) => (
+                engine::asked()?,
+                engine::Runs::Bench {
+                    fits: bench::fits_llama(args, cli.model_id),
+                },
+            ),
+            None | Some(Command::Serve(_)) => (engine::asked()?, engine::Runs::Node),
+            _ => (
+                engine::parse(std::env::var("IAMULE_ENGINE").ok().as_deref(), None)?,
+                engine::Runs::Other,
+            ),
+        };
+        if engine::wants_package(runs, asked)? {
+            tokio::task::spawn_blocking(move || backends::prepare_cuda(yes, asked)).await??;
+        }
+        if runs == engine::Runs::Node && asked == engine::Asked::Llama {
+            anyhow::ensure!(llama::available(), engine::NO_LLAMA_DLL);
+            tokio::task::spawn_blocking(llama::check)
+                .await?
+                .context("IAMULE_ENGINE is llama, but llama.dll does not load")?;
+        }
+    }
+
+    match cli.command {
+        None => {
+            let args = ServeArgs {
+                model_id: cli.model_id,
+                ..ServeArgs::default()
+            };
+            let result = serve(args, cli.net).await;
+            if let Err(e) = &result {
+                // Started with a double click, the window would close at once.
+                eprintln!("\nError: {e:#}\n\nPress Enter to exit.");
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
+            result
+        }
+        Some(Command::Serve(mut args)) => {
+            args.model_id = cli.model_id;
+            serve(args, cli.net).await
+        }
+        Some(Command::Join) => join(cli.net).await,
+        Some(Command::Ask(args)) => {
+            let config = cli.net.client_config()?;
+            ask::run(args, config, cli.model_id, cli.net.yes).await
+        }
+        Some(Command::Api(args)) => {
+            let config = cli.net.client_config()?;
+            let clients = clients::file(&cli.net.identity_file()?);
+            let status = cli.net.status_file()?;
+            api::run(args, config, cli.model_id, cli.net.yes, clients, status).await
+        }
+        Some(Command::Ui(args)) => ui::run(args, cli.net.identity_file()?).await,
+        Some(Command::Test(args)) => {
+            let config = cli.net.client_config()?;
+            // The node this machine runs, if any, is left out of the comparison.
+            let identity = cli.net.identity_file()?;
+            let own_node = identity
+                .is_file()
+                .then(|| iamule_net::load_or_create_identity(&identity))
+                .transpose()?
+                .map(|key| key.public().to_peer_id());
+            let model = match cli.model_id {
+                Some(model) => model,
+                None => {
+                    let model = client::network_model(cli.net.client_config()?).await?;
+                    eprintln!("Model: {model}, the one the network serves.");
+                    model
+                }
+            };
+            selftest::run(
+                args,
+                config,
+                model,
+                own_node,
+                cli.net.yes,
+                &cli.net.status_file()?,
+            )
+            .await
+        }
+        Some(Command::Status) => {
+            print!("{}", library::current_folder_line());
+            print!("{}", peers::read_status(&cli.net.status_file()?)?);
+            Ok(())
+        }
+        Some(Command::Models(args)) => library::run(args, cli.net.yes),
+        Some(Command::Download) => library::download(cli.model_id, cli.net.yes),
+        Some(Command::Bench(args)) => bench::run(args, cli.model_id, cli.net.yes).await,
+        Some(Command::Plan(args)) => plan::run(args),
+        Some(Command::Manifest(args)) => manifest::run(args, cli.model_id.unwrap_or_default()),
+        Some(Command::Seed(args)) => store::seed(args, cli.model_id.unwrap_or_default()),
+        Some(Command::Bundle(args)) => bundle::run(args),
+        Some(Command::VulkanProbe) => backends::print_probe(),
+        Some(Command::DraftVocab(args)) => {
+            let config = cli.net.client_config()?;
+            let model = (cli.model_id)
+                .context("draft-vocab needs --model-id: the model whose answers calibrate it")?;
+            draft_vocab::run(args, config, model, cli.net.yes).await
+        }
+    }
+}
+
+async fn join(net: NetArgs) -> Result<()> {
+    let status_file = net.status_file()?;
+    let (node, mut events) = iamule_net::spawn(net.config()?)?;
+    info!(peer_id = %node.peer_id(), "IAMule node started");
+    let mut table = PeerTable::published(status_file, node.peer_id(), None);
+    let mut heartbeat = tokio::time::interval(peers::HEARTBEAT);
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                let event = event.context("node stopped")?;
+                table.apply(&event);
+                // A dropped `StageRequest` tells the peer this node serves no stage.
+                if let NetEvent::Listening(addr) = event {
+                    info!("listening on {}", with_own_id(addr, node.peer_id()));
+                }
+            },
+            _ = heartbeat.tick() => table.heartbeat(),
+            _ = tokio::signal::ctrl_c() => {
+                info!("shutting down");
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Logs this node's addresses (one per interface and transport, all reported right
+/// after start) before the event stream is handed to the node's loop.
+async fn show_addresses(
+    node: &iamule_net::NodeHandle,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<NetEvent>,
+    table: &mut PeerTable,
+    what: &str,
+) -> Result<()> {
+    let announce = tokio::time::sleep(std::time::Duration::from_millis(500));
+    tokio::pin!(announce);
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                let event = event.context("node stopped")?;
+                table.apply(&event);
+                if let NetEvent::Listening(addr) = event {
+                    info!("{what} on {}", with_own_id(addr, node.peer_id()));
+                }
+            },
+            _ = &mut announce => return Ok(()),
+        }
+    }
+}
+
+/// `addr` ending in `/p2p/<me>`, as others dial it. An address through a relay
+/// already ends that way.
+fn with_own_id(addr: Multiaddr, me: iamule_net::PeerId) -> Multiaddr {
+    addr.with_p2p(me).unwrap_or_else(|addr| addr)
+}
+
+/// Bytes an automatic node may still download: what it may store of the model (the disk
+/// budget, never more than the model) beyond what the store already holds.
+fn bytes_to_download(model_size: u64, stored: u64, disk_budget: u64) -> u64 {
+    disk_budget.min(model_size).saturating_sub(stored)
+}
+
+/// Whether an automatic node may download `bytes`: yes when there is nothing to
+/// download or `--yes` was given, and otherwise whatever `ask` answers.
+fn may_download(
+    bytes: u64,
+    assume_yes: bool,
+    ask: impl FnOnce(u64) -> Result<bool>,
+) -> Result<bool> {
+    if bytes == 0 || assume_yes {
+        return Ok(true);
+    }
+    ask(bytes)
+}
+
+/// A node that chooses what to hold and follows its memory: of `args.model_id`, or
+/// without it of the model the person chose by hand (the API saves it beside the
+/// identity) or, with none, of the model of the ladder the network can afford. The
+/// node follows that choice while it runs: when it changes, it starts over with it.
+async fn serve_auto(args: ServeArgs, net: NetArgs) -> Result<()> {
+    let choice_file = match args.model_id {
+        Some(_) => None,
+        None => Some(iamule_control::beside(
+            &net.identity_file()?,
+            iamule_control::MODEL_FILE,
+        )),
+    };
+    let mut by_hand = choice_file.as_deref().and_then(ui_status::chosen_model);
+    loop {
+        let round = Round {
+            model: args.model_id.or(by_hand),
+            by_hand,
+            pieces: args.pieces.clone(),
+            inject_rtt_ms: args.inject_rtt_ms,
+            choice_file: choice_file.clone(),
+            net: net.clone(),
+        };
+        // Each round runs in a runtime of its own: dropping it ends every task and
+        // socket of the node, so the next round can listen on the same ports.
+        let ended = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Runtime::new()?;
+            let ended = runtime.block_on(round.serve());
+            runtime.shutdown_timeout(Duration::from_secs(10));
+            ended
+        })
+        .await??;
+        match ended {
+            Ended::Stopped => return Ok(()),
+            Ended::Chosen(new) => {
+                info!(model = ?new, "the chosen model changed: the node starts over with it");
+                by_hand = new;
+            }
+        }
+    }
+}
+
+/// How a round of an automatic node ended.
+enum Ended {
+    Stopped,
+    /// The person chose another model (`None` is Auto).
+    Chosen(Option<ModelId>),
+}
+
+/// One run of an automatic node with one model, until it is stopped or the choice changes.
+struct Round {
+    /// The model to serve: `--model-id`, else the choice by hand; `None` follows the ladder.
+    model: Option<ModelId>,
+    by_hand: Option<ModelId>,
+    pieces: Option<PathBuf>,
+    inject_rtt_ms: u64,
+    choice_file: Option<PathBuf>,
+    net: NetArgs,
+}
+
+impl Round {
+    async fn serve(self) -> Result<Ended> {
+        let Self {
+            model,
+            by_hand,
+            pieces,
+            inject_rtt_ms,
+            choice_file,
+            net,
+        } = self;
+        // What the person chose and already has on disk is consent enough to serve it.
+        let yes = net.yes || by_hand.is_some_and(models::on_disk);
+        let auto = match model {
+            Some(model) => fixed_auto(model, pieces, yes, by_hand.is_some()).await?,
+            None => ladder_auto(pieces, net.yes).await?,
+        };
+        let changed = changed_choice(choice_file, by_hand);
+        let Some(auto) = auto else {
+            info!("no download: joining the network without serving");
+            return tokio::select! {
+                result = join(net) => result.map(|()| Ended::Stopped),
+                new = changed => Ok(Ended::Chosen(new)),
+            };
+        };
+        let status_file = net.status_file()?;
+        let (node, mut events) = iamule_net::spawn(net.config()?)?;
+        let mut table = PeerTable::published(status_file, node.peer_id(), None);
+        show_addresses(&node, &mut events, &mut table, "listening").await?;
+        info!("ready; press Ctrl+C to stop");
+        let rtt = Arc::new(AtomicU64::new(inject_rtt_ms));
+        let peers = Arc::new(Mutex::new(table));
+        tokio::select! {
+            _ = auto::serve_auto(auto, node.clone(), events, rtt, peers) => Ok(Ended::Stopped),
+            _ = tokio::signal::ctrl_c() => {
+                info!("shutting down");
+                Ok(Ended::Stopped)
+            }
+            new = changed => Ok(Ended::Chosen(new)),
+        }
+    }
+}
+
+/// Waits until the model chosen in `file` is no longer `current`, and gives the new
+/// one. Never ends without a file (a node of `--model-id`).
+async fn changed_choice(file: Option<PathBuf>, current: Option<ModelId>) -> Option<ModelId> {
+    let Some(file) = file else {
+        return std::future::pending().await;
+    };
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let now = ui_status::chosen_model(&file);
+        if now != current {
+            return now;
+        }
+    }
+}
+
+/// An automatic node of `model` alone, its pieces in `pieces` (or its default
+/// store); `None` if the owner does not let it download.
+async fn fixed_auto(
+    model: ModelId,
+    pieces: Option<PathBuf>,
+    assume_yes: bool,
+    with_ends: bool,
+) -> Result<Option<auto::Auto>> {
+    let manifest = Manifest::builtin(model);
+    let dir = pieces.unwrap_or_else(|| store::pieces_dir(model));
+    let meter: Arc<dyn memory::Meter> = Arc::new(memory::System);
+    auto::check_meter(&*meter).context(AUTO_NEEDS_METER)?;
+    let gpu = auto_gpu()?;
+    let on_gpu = gpu.is_some();
+    let store = Arc::new(PieceStore::open(dir.clone(), manifest)?);
+    if with_ends {
+        // A node chosen by hand holds the whole model, first and last step included:
+        // the piece comes from the GGUF the person already has, as for a client.
+        let store = store.clone();
+        tokio::task::spawn_blocking(move || {
+            let ends = [iamule_model::layout::PieceId::Ends];
+            if !store.has(&ends[0]) {
+                let _ = store.import_local(Some(&ends));
+            }
+        })
+        .await?;
+    }
+    // Never download unasked (as for whole model files).
+    let stored = store.disk_bytes();
+    let budget = memory::disk_budget(memory::free_disk(&dir)?, stored);
+    let size: u64 = manifest.gguf_files().map(|f| f.size).sum();
+    let wanted = bytes_to_download(size, stored, budget);
+    let (name, shown) = (manifest.model.clone(), dir.display().to_string());
+    let ok = tokio::task::spawn_blocking(move || {
+        may_download(wanted, assume_yes, |bytes| {
+            eprintln!(
+                "IAMule will download up to {} of {name} into {shown}, \
+                 as the pieces this node chooses to serve.",
+                models::human(bytes)
+            );
+            models::confirm("Download now? [Y/n] ")
+        })
+    })
+    .await??;
+    if !ok {
+        return Ok(None);
+    }
+    info!(
+        model = %manifest.model,
+        pieces = %dir.display(),
+        on_gpu,
+        "this node chooses what to hold by itself and follows the memory the PC can spare"
+    );
+    Ok(Some(auto::Auto {
+        served: auto::Served::from_store(manifest, store, true),
+        meter,
+        gpu,
+        timing: auto::Timing::default(),
+        watch: None,
+        ladder: None,
+    }))
+}
+
+/// An automatic node of the ladder (red estable 5.2): it asks once whether it may
+/// download the three models. If not, it serves only those whose pieces are all on
+/// disk already, and its memory counts only for those; `None` if there are none.
+async fn ladder_auto(pieces: Option<PathBuf>, assume_yes: bool) -> Result<Option<auto::Auto>> {
+    ensure!(
+        pieces.is_none(),
+        "--pieces needs --model-id: each model of the ladder keeps its own store"
+    );
+    let meter: Arc<dyn memory::Meter> = Arc::new(memory::System);
+    auto::check_meter(&*meter).context(AUTO_NEEDS_METER)?;
+    let gpu = auto_gpu()?;
+    let ladder = Ladder::builtin();
+    let served = (ladder.rungs.iter())
+        .map(|rung| {
+            let manifest = Manifest::builtin(rung.id);
+            let store = PieceStore::open(store::pieces_dir(rung.id), manifest)?;
+            Ok(auto::Served::from_store(manifest, Arc::new(store), false))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Never download unasked (as for whole model files). Asked whenever a model lacks
+    // pieces, whatever the disk holds now: what the node may download later, as the
+    // network changes models, is up to the whole three.
+    let missing = served.iter().any(|m| !m.store.has_node_pieces());
+    let stored: u64 = served.iter().map(|m| m.store.disk_bytes()).sum();
+    let size: u64 = (served.iter())
+        .flat_map(|m| m.manifest.gguf_files())
+        .map(|f| f.size)
+        .sum();
+    let shown = models::default_dir().display().to_string();
+    let ok = !missing
+        || assume_yes
+        || tokio::task::spawn_blocking(move || {
+            eprintln!(
+                "IAMule may download up to {} of {} into {shown}, as the pieces this node \
+                 chooses to serve of the model the network can afford.",
+                models::human(size.saturating_sub(stored)),
+                ladder.names()
+            );
+            models::confirm("Download now? [Y/n] ")
+        })
+        .await??;
+    // Declined, the node serves only what it has, and lets none of it go.
+    let served: Vec<auto::Served> = (served.into_iter())
+        .map(|m| auto::Served { download: ok, ..m })
+        .collect();
+    let accepts = (0..served.len())
+        .filter(|&i| ok || served[i].store.has_node_pieces())
+        .fold(0u8, |mask, i| mask | 1 << i);
+    if accepts == 0 {
+        return Ok(None);
+    }
+    let names: Vec<&str> = (ladder.rungs.iter().enumerate())
+        .filter(|&(i, _)| crate::ladder::in_mask(accepts, i))
+        .map(|(_, rung)| rung.name.as_str())
+        .collect();
+    if !ok {
+        info!(
+            ?names,
+            "no download: serving only the models whose pieces are all on disk"
+        );
+    }
+    info!(
+        ?names,
+        "this node serves the model the network can afford, chooses what to hold of it \
+         by itself and follows the memory the PC can spare"
+    );
+    // Whichever it starts with, it holds nothing until it has chosen.
+    let first = served[accepts.trailing_zeros() as usize].clone();
+    Ok(Some(auto::Auto {
+        served: first,
+        meter,
+        gpu,
+        timing: auto::Timing::default(),
+        watch: None,
+        ladder: Some(auto::AutoLadder {
+            ladder: ladder.clone(),
+            models: served,
+            accepts,
+        }),
+    }))
+}
+
+/// The GPU an automatic node may put its first layers on (design 5.3): the process's
+/// device, if it is a GPU whose memory can be read. The node follows that memory
+/// besides the PC's.
+fn auto_gpu() -> Result<Option<auto::GpuSide>> {
+    let device = iamule_model::stage_device()?;
+    let meter = match memory::Gpu::new(&device) {
+        Ok(Some(gpu)) => gpu,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            warn!("cannot read the GPU's memory, so every layer stays in RAM: {e:#}");
+            return Ok(None);
+        }
+    };
+    Ok(Some(auto::GpuSide {
+        device,
+        meter: Arc::new(meter),
+    }))
+}
+
+/// Why an automatic node cannot start without reading the memory.
+const AUTO_NEEDS_METER: &str = "automatic mode follows this machine's memory; choose a fixed \
+                                part with --layers, --experts or --helper instead";
+
+/// The device a node of fixed layers runs them on: the process's. A trunk with only
+/// part of the experts asks other nodes for the rest off the GPU's turn (`off_gpu`),
+/// so it no longer has to run on the CPU (design 5.4, changed on 2026-11-21).
+fn fixed_device() -> Result<candle_core::Device> {
+    iamule_model::stage_device()
+}
+
+async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
+    let manual =
+        args.model.is_some() || args.layers.is_some() || args.experts.is_some() || args.helper;
+    if !manual {
+        return serve_auto(args, net).await;
+    }
+    let path = match args.model {
+        Some(path) => path,
+        None => {
+            // A fixed part of a model downloaded whole: the 4B unless told otherwise.
+            let file = args.model_id.map_or(models::TARGET, ModelId::file);
+            let dir = models::default_dir();
+            let assume_yes = net.yes;
+            let fetch_dir = dir.clone();
+            let ready = tokio::task::spawn_blocking(move || {
+                models::ensure(&fetch_dir, &[file], assume_yes)
+            })
+            .await??;
+            if !ready {
+                info!("no model: joining the network without serving");
+                return join(net).await;
+            }
+            dir.join(file.name)
+        }
+    };
+    let config = ModelConfig::read(&path)?;
+    let share = Share::plan(
+        config.trunk_len(),
+        config.expert_count,
+        args.layers,
+        args.experts,
+        args.helper,
+    )?;
+    let Share {
+        layers,
+        experts,
+        helper,
+    } = share;
+    info!(model = %path.display(), ?layers, ?experts, helper, "loading");
+    let mut file = GgufFile::open(&path)?;
+    // The caches follow the memory where they live: the GPU's for layers loaded
+    // there, the PC's otherwise.
+    let (held, meter, on_gpu): (_, Arc<dyn memory::Meter>, Option<Range<usize>>) = if helper {
+        let pieces = config.expert_pieces(layers.clone(), experts.clone());
+        let bank = ExpertBank::load(&mut file, pieces, &candle_core::Device::Cpu)?;
+        (
+            Held::helper(bank, config.hidden_size),
+            Arc::new(memory::System),
+            None,
+        )
+    } else {
+        let spec = StageSpec {
+            layers: layers.clone(),
+            embed: false,
+            head: false,
+            experts: experts.clone(),
+        };
+        let device = fixed_device()?;
+        if !device.is_cpu() {
+            info!("loading the layers on the GPU");
+        }
+        let on_gpu = (!device.is_cpu()).then(|| layers.clone());
+        let meter = memory::fixed_meter(memory::Gpu::new(&device));
+        let stage = Stage::load(&mut file, spec, &device)?;
+        (Held::trunk(stage), meter, on_gpu)
+    };
+    drop(file);
+    info!("warming up");
+    held.warm_up(None)?;
+    // One tramo: the layers loaded, with the trunk unless this is a helper.
+    let holdings = Holdings {
+        model: path
+            .file_name()
+            .context("the model path has no file name")?
+            .to_string_lossy()
+            .into_owned(),
+        tramos: vec![Tramo {
+            layers: layers.start as u32..layers.end as u32,
+            trunk: !helper,
+            experts: experts.clone(),
+        }],
+        taking: Vec::new(),
+        layer_micros: held.layer_micros()?,
+        ..Default::default()
+    };
+    let status_file = net.status_file()?;
+    let mut config = net.config()?;
+    config.holdings = Some(holdings.clone());
+    let (node, mut events) = iamule_net::spawn(config)?;
+    let model = holdings.model.clone();
+    let mut table = PeerTable::published(status_file, node.peer_id(), Some(holdings));
+    let on_gpu = on_gpu.map(|r| r.start as u32..r.end as u32);
+    table.set_own_gpu(on_gpu.into_iter().collect(), Vec::new());
+    let what = format!("serving layers {layers:?}, experts {experts:?}");
+    show_addresses(&node, &mut events, &mut table, &what).await?;
+    info!("ready; press Ctrl+C to stop");
+    let rtt = Arc::new(AtomicU64::new(args.inject_rtt_ms));
+    tokio::select! {
+        _ = node::serve(held, node.clone(), model, events, rtt, Arc::new(Mutex::new(table)), meter) => Ok(()),
+        _ = tokio::signal::ctrl_c() => {
+            info!("shutting down");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fixed node always runs on the process's device, however few of the model's
+    /// experts it holds: the rest are asked for off the GPU's turn.
+    #[test]
+    fn a_share_of_some_experts_runs_on_the_process_device() {
+        let own = iamule_model::stage_device().unwrap();
+        for experts in [0..64, 64..128, 0..128, 0..0] {
+            assert!(fixed_device().unwrap().same_device(&own), "{experts:?}");
+        }
+    }
+
+    #[test]
+    fn a_shown_address_ends_in_this_node_once() {
+        let me = iamule_net::PeerId::random();
+        let relay = iamule_net::PeerId::random();
+        let direct: Multiaddr = "/ip4/192.168.1.53/udp/4664/quic-v1".parse().unwrap();
+        assert_eq!(
+            with_own_id(direct.clone(), me).to_string(),
+            format!("{direct}/p2p/{me}")
+        );
+        // An address through a relay already ends in this node's id.
+        let circuit: Multiaddr =
+            format!("/ip4/159.100.14.178/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{me}")
+                .parse()
+                .unwrap();
+        assert_eq!(with_own_id(circuit.clone(), me), circuit);
+    }
+
+    #[test]
+    fn auto_mode_asks_before_downloading() {
+        const GB: u64 = 1 << 30;
+        // What the disk allows, capped at the model, minus what is stored.
+        assert_eq!(bytes_to_download(18 * GB, 0, 7 * GB), 7 * GB);
+        assert_eq!(bytes_to_download(2 * GB, 0, 70 * GB), 2 * GB);
+        assert_eq!(bytes_to_download(2 * GB, GB, 70 * GB), GB);
+        assert_eq!(bytes_to_download(2 * GB, 2 * GB, 70 * GB), 0);
+        assert_eq!(bytes_to_download(18 * GB, 9 * GB, 7 * GB), 0);
+
+        let asked = std::cell::Cell::new(0);
+        let answer = |yes: bool| {
+            let asked = &asked;
+            move |bytes: u64| {
+                assert_eq!(bytes, GB);
+                asked.set(asked.get() + 1);
+                Ok(yes)
+            }
+        };
+        assert!(may_download(GB, false, answer(true)).unwrap());
+        assert!(!may_download(GB, false, answer(false)).unwrap());
+        assert_eq!(asked.get(), 2);
+        // `--yes`, or nothing to download: no question.
+        assert!(may_download(GB, true, answer(false)).unwrap());
+        assert!(may_download(0, false, answer(false)).unwrap());
+        assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn port_option_listens_on_quic_and_tcp() {
+        let addrs: Vec<String> = listen_on_port(4001).iter().map(|a| a.to_string()).collect();
+        assert_eq!(
+            addrs,
+            [
+                "/ip4/0.0.0.0/udp/4001/quic-v1",
+                "/ip4/0.0.0.0/tcp/4001",
+                "/ip6/::/udp/4001/quic-v1",
+                "/ip6/::/tcp/4001"
+            ]
+        );
+    }
+
+    fn net(args: &[&str]) -> NetArgs {
+        Cli::parse_from(args).net
+    }
+
+    #[test]
+    fn a_node_joins_the_internet_unless_told_not_to() {
+        let c = net(&["iamule"]).node_config(None, vec![]).unwrap();
+        assert!(!c.amino.is_empty() && c.upnp && c.nat && c.gateway == Gateway::Serve);
+        let c = net(&["iamule", "--no-internet"])
+            .node_config(None, vec![])
+            .unwrap();
+        assert!(c.amino.is_empty() && !c.upnp && !c.nat && c.gateway == Gateway::Serve);
+    }
+
+    #[test]
+    fn a_client_uses_the_node_on_its_pc_and_nothing_else() {
+        let c = net(&["iamule", "ask", "hola"]).client_config().unwrap();
+        assert!(c.amino.is_empty() && !c.upnp && !c.nat && c.gateway == Gateway::Use);
+    }
+
+    #[test]
+    fn listens_on_ipv6_too() {
+        let l = listen_on_port(4664);
+        assert!(
+            l.iter()
+                .any(|a| a.to_string() == "/ip6/::/udp/4664/quic-v1")
+        );
+        assert!(l.iter().any(|a| a.to_string() == "/ip6/::/tcp/4664"));
+    }
+
+    #[test]
+    fn parses_peers_files() {
+        // Notepad may save the file with a byte-order mark and CRLF line ends.
+        let text = "\u{feff}# my peers\r\n\r\n/ip4/10.0.0.1/udp/4664/quic-v1\r\n  /ip4/10.0.0.2/tcp/4664  \r\n";
+        let peers: Vec<String> = parse_peers(text)
+            .unwrap()
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        assert_eq!(
+            peers,
+            ["/ip4/10.0.0.1/udp/4664/quic-v1", "/ip4/10.0.0.2/tcp/4664"]
+        );
+        let err = parse_peers("/ip4/10.0.0.1/tcp/1\nnot an address\n").unwrap_err();
+        assert!(err.to_string().contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn isolated_env_turns_off_mdns_dht_and_peers_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let peers_file = dir.path().join("peers.txt");
+        std::fs::write(&peers_file, "/ip4/10.0.0.1/udp/4664/quic-v1\n").unwrap();
+        let mut n = net(&["iamule"]);
+        n.apply_env(Some("1"), None).unwrap();
+        let config = n.node_config(None, vec![]).unwrap();
+        assert!(!config.mdns);
+        assert!(config.amino.is_empty());
+        assert!(!config.upnp);
+        let boot = n.bootstrap_from(vec![peers_file]).unwrap();
+        assert!(!boot.iter().any(|a| a.to_string().contains("10.0.0.1")));
+    }
+
+    #[test]
+    fn p2p_port_moves_listen_and_client_dial() {
+        let port = std::net::TcpListener::bind("0.0.0.0:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("identity.key");
+        let mut n = net(&["iamule", "--identity", identity.to_str().unwrap()]);
+        n.apply_env(None, Some(&port.to_string())).unwrap();
+        let config = n.node_config(None, vec![]).unwrap();
+        let needle = format!("/udp/{port}/");
+        assert!(
+            config
+                .listen
+                .iter()
+                .any(|a| a.to_string().contains(&needle))
+        );
+        let client = n.client_config().unwrap();
+        let boot: Vec<String> = client.bootstrap.iter().map(|a| a.to_string()).collect();
+        assert!(!boot.iter().any(|a| a.contains("/udp/4664/")), "{boot:?}");
+        let dial = format!("/ip4/127.0.0.1/udp/{port}/quic-v1");
+        assert!(
+            boot.iter().any(|a| a == &dial),
+            "client bootstrap should dial the configured P2P port: {boot:?}"
+        );
+    }
+
+    #[test]
+    fn p2p_port_rejects_garbage() {
+        let mut n = net(&["iamule"]);
+        let msg = "IAMULE_P2P_PORT must be a port number";
+        let err = n.apply_env(None, Some("abc")).unwrap_err();
+        assert!(err.to_string().contains(msg), "{err}");
+        let err = n.apply_env(None, Some("0")).unwrap_err();
+        assert!(err.to_string().contains(msg), "{err}");
+    }
+
+    #[test]
+    fn detects_a_taken_port() {
+        let held = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        assert!(!port_is_free(held.local_addr().unwrap().port()));
+    }
+
+    #[test]
+    fn fixed_p2p_port_stays_when_taken() {
+        let held = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        let mut n = net(&["iamule"]);
+        n.apply_env(None, Some(&port.to_string())).unwrap();
+        let config = n.node_config(None, vec![]).unwrap();
+        let needle = format!("/udp/{port}/");
+        assert!(
+            config
+                .listen
+                .iter()
+                .any(|a| a.to_string().contains(&needle)),
+            "fixed IAMULE_P2P_PORT must not fall back to a random listen: {:?}",
+            config.listen
+        );
+    }
+
+    #[test]
+    fn parses_layer_ranges() {
+        assert_eq!(parse_range::<usize>("0..18").unwrap(), 0..18);
+        assert_eq!(parse_range::<usize>(" 18 .. 36 ").unwrap(), 18..36);
+        assert!(parse_range::<usize>("18").is_err());
+        assert!(parse_range::<usize>("5..5").is_err());
+        assert_eq!(parse_range::<u32>("0..64").unwrap(), 0..64);
+    }
+
+    #[test]
+    fn serve_flags_default_to_everything_the_model_has() {
+        let dense = Share::plan(28, 0, None, None, false).unwrap();
+        assert_eq!((dense.layers, dense.experts), (0..28, 0..0));
+        let moe = Share::plan(48, 128, Some(0..24), None, false).unwrap();
+        assert_eq!((moe.layers, moe.experts), (0..24, 0..128));
+        let part = Share::plan(48, 128, None, Some(0..64), false).unwrap();
+        assert_eq!((part.layers, part.experts), (0..48, 0..64));
+        let helper = Share::plan(48, 128, None, Some(64..128), true).unwrap();
+        assert!(helper.helper);
+    }
+
+    #[test]
+    fn inconsistent_serve_flags_are_refused_with_a_reason() {
+        let refused = |n, x, l, e, h| Share::plan(n, x, l, e, h).unwrap_err().to_string();
+        assert!(refused(28, 0, None, None, true).contains("dense"));
+        assert!(refused(28, 0, None, Some(0..4), false).contains("dense"));
+        assert!(refused(48, 128, None, Some(100..129), false).contains("128 experts"));
+        assert!(refused(48, 128, Some(40..49), None, false).contains("48 layers"));
+    }
+}
