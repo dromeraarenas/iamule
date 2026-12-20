@@ -1,14 +1,19 @@
-//! What the Settings page saves and decides: theme, tray, models folder. Tested
-//! without a window.
+//! What the Settings page saves and decides: theme, tray, models folder, memory
+//! shares. Tested without a window.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Result, bail};
-use iamule_control::{ControlError, MODELS_DIR_VAR, MODELS_POINTER_FILE, Supervisor, write_atomic};
+use iamule_control::{
+    ControlError, GPU_LIMITS, GPU_SHARE_VAR, MEMORY_SHARE_FILE, MODELS_DIR_VAR,
+    MODELS_POINTER_FILE, MemoryShares, RAM_LIMITS, RAM_SHARE_VAR, ShareFile, ShareLimits,
+    Supervisor, write_atomic,
+};
 
 use crate::control::Switch;
+use crate::i18n::{self, fill, tr};
 
 /// The themes the window knows, in the order of the selector.
 pub const THEMES: [&str; 3] = ["dark", "light", "system"];
@@ -19,6 +24,58 @@ pub fn write_theme(file: &Path, theme: &str) -> Result<()> {
         bail!("unknown theme: {theme}");
     }
     write_atomic(file, theme)
+}
+
+/// Where the app language comes from: the system, or a catalogue code.
+pub const SYSTEM_LANGUAGE: &str = "system";
+
+/// The saved language: `system` unless the file names a language we have.
+pub fn read_language(file: &Path) -> String {
+    let saved = std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if i18n::has_language(&saved) {
+        saved
+    } else {
+        SYSTEM_LANGUAGE.into()
+    }
+}
+
+/// What the language selector offers, as `(code, name)`: the system choice, then each
+/// language by its own name.
+pub fn language_options() -> Vec<(String, String)> {
+    std::iter::once((SYSTEM_LANGUAGE.to_string(), tr("System")))
+        .chain(
+            i18n::languages()
+                .into_iter()
+                .map(|(code, name)| (code.to_string(), name)),
+        )
+        .collect()
+}
+
+/// Saves the language; anything but `system` or a catalogue code is an error.
+pub fn write_language(file: &Path, language: &str) -> Result<()> {
+    if language != SYSTEM_LANGUAGE && !i18n::has_language(language) {
+        bail!("unknown language: {language}");
+    }
+    write_atomic(file, language)
+}
+
+/// What the person typed as their SearXNG instance: `None` for blank; an address
+/// starting with http:// or https://, without trailing slashes; else an error.
+pub fn clean_searxng(text: &str) -> Result<Option<String>, &'static str> {
+    let url = text.trim().trim_end_matches('/');
+    if url.is_empty() {
+        return Ok(None);
+    }
+    let host = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    match host {
+        Some(host) if !host.is_empty() => Ok(Some(url.to_string())),
+        _ => Err("the address must start with http:// or https://"),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -106,15 +163,66 @@ pub fn models_folder(node_exe: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The notice for a folder that could not be changed, in Spanish.
+/// The notice for a folder that could not be changed.
 pub fn folder_notice(error: &FolderError) -> String {
     match error {
         FolderError::NotAbsolute => {
-            "Escribe la ruta completa de la carpeta (por ejemplo D:\\modelos).".into()
+            tr("Type the full path of the folder (for example D:\\models).")
         }
-        FolderError::NotAFolder => "Esa ruta es un fichero, no una carpeta.".into(),
-        FolderError::Locked => format!("La carpeta la fija la variable {MODELS_DIR_VAR}."),
-        FolderError::Write(e) => format!("No se pudo guardar la carpeta: {e}"),
+        FolderError::NotAFolder => tr("That path is a file, not a folder."),
+        FolderError::Locked => fill(
+            &tr("The folder is fixed by the {} variable."),
+            &[&MODELS_DIR_VAR],
+        ),
+        FolderError::Write(e) => fill(&tr("The folder could not be saved: {}"), &[e]),
+    }
+}
+
+/// The memory shares saved in `config_dir`: the defaults for what the file lacks or
+/// cannot say, and when there is no file.
+pub fn read_memory_shares(config_dir: &Path) -> MemoryShares {
+    std::fs::read_to_string(config_dir.join(MEMORY_SHARE_FILE))
+        .map(|text| ShareFile::parse(&text).shares())
+        .unwrap_or_default()
+}
+
+/// Saves the shares the sliders give, brought into their ranges, and returns them.
+pub fn save_memory_shares(config_dir: &Path, ram: i32, gpu: i32) -> Result<MemoryShares> {
+    let shares = MemoryShares {
+        ram: RAM_LIMITS.clamp(ram.into()),
+        gpu: GPU_LIMITS.clamp(gpu.into()),
+    };
+    write_atomic(&config_dir.join(MEMORY_SHARE_FILE), &shares.render())?;
+    Ok(shares)
+}
+
+/// The notices for the RAM and GPU shares that a variable of the app's environment (read
+/// by `var`) fixes: the node inherits it and, like the node (`memory::choose_shares`), uses
+/// it over the saved setting when it is a percent in range. Empty for a share it does not fix.
+pub fn shares_fixed(var: &dyn Fn(&str) -> Option<String>) -> [String; 2] {
+    let notice = |name: &str, limits: &ShareLimits| {
+        let fixed = var(name).is_some_and(|value| limits.parse(&value).is_ok());
+        if fixed {
+            fill(
+                &tr("The {} variable fixes this share: the setting is saved but not used."),
+                &[&name],
+            )
+        } else {
+            String::new()
+        }
+    };
+    [
+        notice(RAM_SHARE_VAR, &RAM_LIMITS),
+        notice(GPU_SHARE_VAR, &GPU_LIMITS),
+    ]
+}
+
+/// What to tell the person after saving the shares: they apply now if the node
+/// restarted, else when it starts again.
+pub fn memory_notice(restarted: std::result::Result<bool, ControlError>) -> String {
+    match restarted {
+        Ok(false) => tr("Applies when the node restarts."),
+        other => restart_notice(&other.map(|r| Switch::Changed { restarted: r })),
     }
 }
 
@@ -139,9 +247,9 @@ pub fn switch_share(
 pub fn restart_notice(result: &std::result::Result<Switch, ControlError>) -> String {
     match result {
         Ok(_) => String::new(),
-        Err(ControlError::NeedsConfirmation) => {
-            "Guardado. Se aplicará cuando reinicies el nodo: conectar a internet necesita tu confirmación en esta sesión.".into()
-        }
+        Err(ControlError::NeedsConfirmation) => tr(
+            "Saved. It will apply when you restart the node: connecting to the internet needs your confirmation in this session.",
+        ),
         Err(error) => crate::control::explain(error),
     }
 }
@@ -151,6 +259,22 @@ mod tests {
     use super::*;
     use crate::control::read_theme;
     use std::fs;
+
+    #[test]
+    fn a_searxng_address_is_cleaned_or_refused() {
+        assert_eq!(clean_searxng("  "), Ok(None));
+        assert_eq!(
+            clean_searxng(" https://searx.example.org// "),
+            Ok(Some("https://searx.example.org".into()))
+        );
+        assert_eq!(
+            clean_searxng("http://192.168.1.5:8080/"),
+            Ok(Some("http://192.168.1.5:8080".into()))
+        );
+        for bad in ["searx.example.org", "ftp://x", "https://"] {
+            assert!(clean_searxng(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn the_theme_is_saved_and_read_back() {
@@ -168,6 +292,29 @@ mod tests {
         let file = dir.path().join("theme.txt");
         assert!(write_theme(&file, "pink").is_err());
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn the_language_is_saved_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("language.txt");
+        assert_eq!(read_language(&file), SYSTEM_LANGUAGE);
+        for language in [SYSTEM_LANGUAGE, "en", "es"] {
+            write_language(&file, language).unwrap();
+            assert_eq!(read_language(&file), language);
+        }
+    }
+
+    #[test]
+    fn an_unknown_or_corrupt_language_is_not_saved_nor_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("language.txt");
+        assert!(write_language(&file, "klingon").is_err());
+        assert!(!file.exists());
+        fs::write(&file, b"\xff\xfe\x00junk").unwrap();
+        assert_eq!(read_language(&file), SYSTEM_LANGUAGE);
+        fs::write(&file, "  ES \n").unwrap();
+        assert_eq!(read_language(&file), "es");
     }
 
     #[test]
@@ -228,6 +375,59 @@ mod tests {
         assert_eq!(pointer.trim(), new.display().to_string());
         let left: Vec<_> = fs::read_dir(&cfg).unwrap().flatten().collect();
         assert_eq!(left.len(), 1, "no temporary file left: {left:?}");
+    }
+
+    #[test]
+    fn a_share_variable_the_node_would_use_is_noticed() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                (pairs.iter())
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert_eq!(shares_fixed(&env(&[])), ["", ""]);
+        let [ram, gpu] = shares_fixed(&env(&[("IAMULE_GPU_SHARE", " 80 % ")]));
+        assert_eq!(ram, "");
+        assert!(gpu.contains("IAMULE_GPU_SHARE"), "{gpu}");
+        // A blank or out-of-range value is skipped by the node, so the setting counts.
+        let skipped = env(&[("IAMULE_RAM_SHARE", "95"), ("IAMULE_GPU_SHARE", " ")]);
+        assert_eq!(shares_fixed(&skipped), ["", ""]);
+        let [ram, _] = shares_fixed(&env(&[("IAMULE_RAM_SHARE", "50")]));
+        assert!(ram.contains("IAMULE_RAM_SHARE"), "{ram}");
+    }
+
+    #[test]
+    fn the_memory_shares_are_saved_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        assert_eq!(read_memory_shares(&cfg), MemoryShares::default());
+        let saved = save_memory_shares(&cfg, 55, 80).unwrap();
+        assert_eq!(saved, MemoryShares { ram: 55, gpu: 80 });
+        assert_eq!(read_memory_shares(&cfg), saved);
+        assert_eq!(
+            fs::read_to_string(cfg.join(MEMORY_SHARE_FILE)).unwrap(),
+            "ram=55\ngpu=80\n"
+        );
+        let left: Vec<_> = fs::read_dir(&cfg).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "no temporary file left: {left:?}");
+    }
+
+    #[test]
+    fn memory_shares_out_of_range_are_brought_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = save_memory_shares(dir.path(), 5, 100).unwrap();
+        assert_eq!(saved, MemoryShares { ram: 30, gpu: 95 });
+        fs::write(dir.path().join(MEMORY_SHARE_FILE), "ram=junk\ngpu=99\n").unwrap();
+        assert_eq!(read_memory_shares(dir.path()), MemoryShares::default());
+    }
+
+    #[test]
+    fn the_memory_notice_says_when_the_shares_apply() {
+        assert_eq!(memory_notice(Ok(true)), "");
+        assert_eq!(memory_notice(Ok(false)), "Se aplica al reiniciar el nodo.");
+        let err = memory_notice(Err(ControlError::Save("x".into())));
+        assert!(err.contains("No se pudo guardar el ajuste"), "{err}");
     }
 
     #[test]

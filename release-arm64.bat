@@ -1,6 +1,6 @@
 @echo off
 rem Builds the Windows ARM release: dist\iamule-<version>-windows-arm64.zip with iamule.exe
-rem (CPU, NEON; there is no GPU build for ARM) and its line in dist\SHA256SUMS. Needs the
+rem (CPU, NEON; there is no GPU build for ARM) and dist\SHA256SUMS. Needs the
 rem aarch64-pc-windows-msvc Rust target, the MSVC ARM64 build tools component
 rem (Microsoft.VisualStudio.Component.VC.Tools.ARM64) and clang (ring and aws-lc-sys need
 rem it), and `crt-static` for the target in .cargo\config.toml.
@@ -13,13 +13,16 @@ if defined RUSTFLAGS (
   echo RUSTFLAGS is set: the release must be built for baseline aarch64.
   exit /b 1
 )
+rem The update test's local server and throwaway key must never reach a release.
+if defined IAMULE_UPDATE_TEST_ORIGIN goto :update_test
+if defined IAMULE_UPDATE_TEST_KEY goto :update_test
 
 call cargo build --release --package iamule --package iamule-desktop --target aarch64-pc-windows-msvc --target-dir target-arm64
 if errorlevel 1 exit /b 1
 
-for /f %%v in ('powershell -NoProfile -Command "(Select-String -Path crates\iamule-net\src\lib.rs -Pattern 'pub const NETWORK_VERSION.*?([0-9]+[.][0-9]+[.][0-9]+)').Matches[0].Groups[1].Value"') do set "VERSION=%%v"
+for /f %%v in ('powershell -NoProfile -Command "(Select-String -Path Cargo.toml -Pattern '^version = ')[0].Line -replace '[^0-9.]',''"') do set "VERSION=%%v"
 if not defined VERSION (
-  echo NETWORK_VERSION was not found.
+  echo The workspace version was not found in Cargo.toml.
   exit /b 1
 )
 if not exist dist mkdir dist
@@ -33,6 +36,12 @@ copy /y packaging\windows\uninstall.ps1 dist\uninstall.ps1 >nul
 rem No GPU folders: there is no GPU package pinned for ARM.
 tar.exe -a -c -f "%ZIP%" -C dist iamule.exe iamule-app.exe install.cmd install.ps1 uninstall.ps1
 if errorlevel 1 exit /b 1
-powershell -NoProfile -Command "'{0}  {1}' -f (Get-FileHash -Algorithm SHA256 '%ZIP%').Hash.ToLower(), (Split-Path '%ZIP%' -Leaf) | Add-Content -Encoding ascii dist\SHA256SUMS"
+rem SHA256SUMS: one line per zip in dist (this one and the x64 one, if built), as sha256sum prints it, in LF.
+powershell -NoProfile -Command "$lines = Get-ChildItem dist\*.zip | ForEach-Object { '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name }; [IO.File]::WriteAllText('dist\SHA256SUMS', (($lines -join [char]10) + [char]10), [Text.UTF8Encoding]::new($false))"
 if errorlevel 1 exit /b 1
 echo Ready: %ZIP%
+exit /b 0
+
+:update_test
+echo IAMULE_UPDATE_TEST_ORIGIN or IAMULE_UPDATE_TEST_KEY is set: a release must check updates against GitHub and the release key.
+exit /b 1

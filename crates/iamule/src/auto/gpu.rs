@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use candle_core::Device;
-use iamule_model::Layout;
+use iamule_model::{Layout, ModelConfig};
 use iamule_net::{Holdings, Tramo};
 
 use super::{Change, Situation, apart, with_disk};
@@ -16,8 +16,13 @@ use crate::memory::{self, Adjust, Footprint, Hysteresis, Meter, Unreadable};
 /// and its memory (`memory::Gpu`; a test's numbers in tests, where `device` is the CPU).
 #[derive(Clone)]
 pub struct GpuSide {
+    /// candle's device for those layers: the GPU's with CUDA, the CPU for ggml's device,
+    /// where the stage runs a dense trunk whatever its candle device is.
     pub device: Device,
     pub meter: Arc<dyn Meter>,
+    /// Only a dense trunk runs on it (ggml's device): a model of another kind keeps
+    /// every layer in RAM.
+    pub dense_only: bool,
 }
 
 /// Where the layers of a node's trunk run (design 5.3): the first ones on its GPU,
@@ -207,6 +212,7 @@ pub fn decide_gpu_shrink(target: u64, s: &Situation) -> (Change, bool) {
 pub(super) struct GpuMemory {
     pub device: Device,
     meter: Arc<dyn Meter>,
+    dense_only: bool,
     pub hysteresis: Hysteresis,
     /// Its factor turns real bytes of the GPU into piece bytes (`Footprint::room`).
     pub footprint: Footprint,
@@ -223,12 +229,21 @@ impl GpuMemory {
         Self {
             device: side.device,
             meter: side.meter,
+            dense_only: side.dense_only,
             hysteresis: hysteresis.for_gpu(),
             footprint: Footprint::on_gpu(0),
             unreadable: Unreadable::default(),
             room: 0,
             caches: 0,
         }
+    }
+
+    /// The room the layers of `layout`'s model have on the GPU: none if they cannot
+    /// run there.
+    pub fn room_for(&self, layout: &Layout) -> u64 {
+        let runs_there = !self.dense_only
+            || ModelConfig::from_metadata(&layout.metadata).is_ok_and(|c| c.fits_ggml_trunk());
+        if runs_there { self.room } else { 0 }
     }
 
     /// Free memory of the GPU and what the node takes there, `held` piece bytes on it;

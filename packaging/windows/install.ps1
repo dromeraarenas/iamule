@@ -6,6 +6,14 @@
 #
 # The root parameters only change where it writes; the tests use them so the real PATH,
 # Start menu and registry stay untouched. -NoLaunch keeps it from opening the app at the end.
+#
+# -Update is what the app (and `iamule update`) run once a release is downloaded and its
+# signature checked: it writes `running` to -ResultFile at once (the app waits for that
+# word before it quits, so an installer that a policy keeps from running leaves the app
+# open), waits for -WaitPid to end, stops IAMule, replaces only the program in -InstallDir
+# (never the models, the configuration, the PATH or the shortcuts), keeps the current
+# version if anything fails, writes `ok <version>` or `failed: <why>` to -ResultFile and
+# opens the app again. -Pause waits for Enter at the end (its own window).
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\IAMule'),
     [string]$ModelsDir = '',
@@ -13,22 +21,47 @@ param(
     [string]$UninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\IAMule',
     [string]$StartMenuDir = [Environment]::GetFolderPath('Programs'),
     [string]$ConfigDir = (Join-Path $env:APPDATA 'iamule'),
-    [switch]$NoLaunch
+    [switch]$NoLaunch,
+    [switch]$Update,
+    [int]$WaitPid = 0,
+    [string]$ResultFile = '',
+    [switch]$Pause
 )
 $ErrorActionPreference = 'Stop'
+
+function Write-Result([string]$text) {
+    if (-not $ResultFile) { return }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ResultFile) | Out-Null
+    [IO.File]::WriteAllText($ResultFile, $text, (New-Object Text.UTF8Encoding($false)))
+}
+if ($Update) {
+    # The program that started the update waits for `running` before it ends, so it is
+    # still alive here: a handle taken now is to it, never to a later process that gets
+    # the same id.
+    $waited = $null
+    if ($WaitPid -gt 0) {
+        $waited = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
+        if ($waited) { $null = $waited.Handle }
+    }
+    Write-Result 'running'
+}
+
 $here = $PSScriptRoot
 $source = Join-Path $here 'iamule.exe'
+$installedApp = Join-Path $InstallDir 'iamule-app.exe'
 
 # 1. The binary next to this script must exist and run on this PC.
-if (-not (Test-Path -LiteralPath $source)) {
-    throw "iamule.exe next to this installer does not run on this PC (it is missing)"
+function Get-NewVersion {
+    if (-not (Test-Path -LiteralPath $source)) {
+        throw "iamule.exe next to this installer does not run on this PC (it is missing)"
+    }
+    $text = ''
+    try { $text = (& $source --version) -join ' ' } catch { }
+    if ($LASTEXITCODE -ne 0 -or -not $text) {
+        throw "iamule.exe next to this installer does not run on this PC"
+    }
+    ($text -replace '^\s*iamule\s*', '' -replace '\s*\(.*\)\s*$', '').Trim()
 }
-$version = ''
-try { $version = (& $source --version) -join ' ' } catch { }
-if ($LASTEXITCODE -ne 0 -or -not $version) {
-    throw "iamule.exe next to this installer does not run on this PC"
-}
-$version = ($version -replace '^\s*iamule\s*', '').Trim()
 
 # 2. A running IAMule keeps its .exe and its loaded DLLs open: stop before touching anything.
 function Test-Locked([string]$dir) {
@@ -45,36 +78,113 @@ function Test-Locked([string]$dir) {
     return $false
 }
 # The app closes itself (and stops its node by PID) when asked with --quit; nothing is
-# ever stopped by name. If it does not answer in 10 s, only the process asked is stopped.
-$installedApp = Join-Path $InstallDir 'iamule-app.exe'
-if (Test-Path -LiteralPath $installedApp) {
-    $quit = Start-Process -FilePath $installedApp -ArgumentList '--quit' -WindowStyle Hidden -PassThru
-    if (-not $quit.WaitForExit(10000)) { Stop-Process -Id $quit.Id -ErrorAction SilentlyContinue }
-    $end = (Get-Date).AddSeconds(10)
-    while ((Test-Locked $InstallDir) -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 300 }
-}
-if ((Test-Path -LiteralPath $InstallDir) -and (Test-Locked $InstallDir)) {
-    throw "IAMule is running from $InstallDir. Stop it (Exit in the tray menu, or Ctrl+C in its window) and run the installer again."
-}
-
-# 3. Copy the program.
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-foreach ($name in 'iamule.exe', 'iamule-app.exe', 'iamule-cuda12.exe', 'uninstall.ps1') {
-    $from = Join-Path $here $name
-    if (Test-Path -LiteralPath $from) {
-        Copy-Item -LiteralPath $from -Destination (Join-Path $InstallDir $name) -Force
+# ever stopped by name. If it does not answer in time, only the process asked is stopped.
+function Stop-IAMule([int]$seconds) {
+    if (Test-Path -LiteralPath $installedApp) {
+        $quit = Start-Process -FilePath $installedApp -ArgumentList '--quit' -WindowStyle Hidden -PassThru
+        if (-not $quit.WaitForExit($seconds * 1000)) { Stop-Process -Id $quit.Id -ErrorAction SilentlyContinue }
+        $end = (Get-Date).AddSeconds($seconds)
+        while ((Test-Locked $InstallDir) -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 300 }
+    }
+    if ((Test-Path -LiteralPath $InstallDir) -and (Test-Locked $InstallDir)) {
+        throw "IAMule is running from $InstallDir. Stop it (Exit in the tray menu, or Ctrl+C in its window) and run the installer again."
     }
 }
 
-# The GPU libraries: the installed folders are replaced, so no library of an older version stays.
-foreach ($name in 'cuda', 'ggml') {
-    $from = Join-Path $here $name
-    $to = Join-Path $InstallDir $name
-    Remove-Item -LiteralPath $to -Recurse -Force -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $from -PathType Container) {
-        Copy-Item -LiteralPath $from -Destination $to -Recurse -Force
+# 3. Copy the program. What it replaces is moved aside first and put back if anything
+# fails, so the installed version stays whole. The GPU libraries are replaced as whole
+# folders, so no library of an older version stays.
+function Copy-Program {
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    $folders = @('cuda', 'ggml')
+    $moved = @()
+    $added = @()
+    try {
+        foreach ($name in @('iamule.exe', 'iamule-app.exe', 'iamule-cuda12.exe', 'uninstall.ps1') + $folders) {
+            $from = Join-Path $here $name
+            $to = Join-Path $InstallDir $name
+            $has = Test-Path -LiteralPath $from
+            if (-not $has -and $folders -notcontains $name) { continue }
+            if (Test-Path -LiteralPath $to) {
+                $old = "$to.old"
+                Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction SilentlyContinue
+                # A folder moved onto one that is still there would land inside it.
+                if (Test-Path -LiteralPath $old) { throw "$old could not be removed" }
+                Move-Item -LiteralPath $to -Destination $old
+                $moved += $name
+            }
+            if ($has) {
+                $added += $name
+                Copy-Item -LiteralPath $from -Destination $to -Recurse -Force
+            }
+        }
+    } catch {
+        # Put back all that can be, each on its own: one that fails does not keep the
+        # others from their place, and is named.
+        $why = $_.Exception.Message
+        foreach ($name in $added) {
+            try { Remove-Item -LiteralPath (Join-Path $InstallDir $name) -Recurse -Force } catch { }
+        }
+        $unrestored = @()
+        foreach ($name in $moved) {
+            $to = Join-Path $InstallDir $name
+            try {
+                # Never moved onto what is left of the new one (it would land inside it).
+                if (Test-Path -LiteralPath $to) { Remove-Item -LiteralPath $to -Recurse -Force }
+                Move-Item -LiteralPath "$to.old" -Destination $to
+            } catch {
+                $unrestored += $name
+            }
+        }
+        if ($unrestored.Count -gt 0) {
+            throw "$why; these could not be put back and are beside it as .old: $($unrestored -join ', ')"
+        }
+        throw $why
+    }
+    foreach ($name in $moved) {
+        Remove-Item -LiteralPath (Join-Path $InstallDir "$name.old") -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
+
+# The size in KB of the program, as "Installed apps" shows it.
+function Get-Kilobytes {
+    [int][Math]::Ceiling((Get-ChildItem -LiteralPath $InstallDir -Recurse -File | Measure-Object Length -Sum).Sum / 1KB)
+}
+
+if ($Update) {
+    $failure = $null
+    try {
+        if ($waited -and -not $waited.WaitForExit(120000)) {
+            throw "the program that started the update (PID $WaitPid) did not end"
+        }
+        $version = Get-NewVersion
+        Stop-IAMule 60
+        Copy-Program
+        # The "Installed apps" entry, only if it is this installation's.
+        if ((Test-Path -LiteralPath $UninstallKey) -and
+            ((Get-ItemProperty -LiteralPath $UninstallKey).InstallLocation -ieq $InstallDir)) {
+            Set-ItemProperty -LiteralPath $UninstallKey -Name 'DisplayVersion' -Value $version
+            Set-ItemProperty -LiteralPath $UninstallKey -Name 'EstimatedSize' -Value (Get-Kilobytes) -Type DWord
+        }
+        $outcome = "ok $version"
+        Write-Host "IAMule $version installed in $InstallDir"
+    } catch {
+        $failure = $_.Exception.Message
+        $outcome = "failed: $failure"
+        Write-Host "The update failed, the installed version is kept: $failure"
+    }
+    Write-Result $outcome
+    if (-not $NoLaunch -and (Test-Path -LiteralPath $installedApp)) {
+        Start-Process -FilePath $installedApp
+    }
+    if ($Pause) { Read-Host 'Press Enter to close' | Out-Null }
+    if ($failure) { exit 1 }
+    exit 0
+}
+
+$version = Get-NewVersion
+Stop-IAMule 10
+Copy-Program
 
 # 4. PATH: read it without expanding %VARIABLES%, add the folder once, keep the type.
 if (-not (Test-Path -LiteralPath $EnvKey)) { New-Item -Path $EnvKey -Force | Out-Null }
@@ -135,9 +245,7 @@ $entry = @{
 foreach ($name in $entry.Keys) {
     Set-ItemProperty -LiteralPath $UninstallKey -Name $name -Value $entry[$name]
 }
-# Size in KB, as "Installed apps" shows it.
-$kilobytes = [int][Math]::Ceiling((Get-ChildItem -LiteralPath $InstallDir -Recurse -File | Measure-Object Length -Sum).Sum / 1KB)
-Set-ItemProperty -LiteralPath $UninstallKey -Name 'EstimatedSize' -Value $kilobytes -Type DWord
+Set-ItemProperty -LiteralPath $UninstallKey -Name 'EstimatedSize' -Value (Get-Kilobytes) -Type DWord
 Set-ItemProperty -LiteralPath $UninstallKey -Name 'NoModify' -Value 1 -Type DWord
 Set-ItemProperty -LiteralPath $UninstallKey -Name 'NoRepair' -Value 1 -Type DWord
 

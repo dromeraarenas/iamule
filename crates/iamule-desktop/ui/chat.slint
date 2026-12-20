@@ -1,18 +1,82 @@
-﻿import { Button, ComboBox, ScrollView } from "std-widgets.slint";
+import { Button, ComboBox, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { NameInput, Confirm } from "agents.slint";
 import { EmptyState } from "empty.slint";
+
+export enum BlockKind { text, heading, code }
+
+// A small copy icon: it copies when pressed and shows a tick, and says "Copied",
+// for a moment.
+component CopyIcon inherits Rectangle {
+    // What it copies, for screen readers ("Copy message", "Copy code").
+    in property <string> label;
+    callback copy();
+    property <bool> copied;
+    width: 24px;
+    height: 24px;
+    border-radius: Theme.radius-m;
+    background: touch.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.copied ? @tr("Copied") : root.label;
+    accessible-action-default => {
+        root.press();
+    }
+    function press() {
+        root.copy();
+        root.copied = true;
+    }
+    Image {
+        source: root.copied ? @image-url("icons/check.svg") : @image-url("icons/copy.svg");
+        colorize: root.copied ? Theme.ok : touch.has-hover ? Theme.text : Theme.muted;
+        width: 16px;
+        height: 16px;
+        accessible-role: none;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.press();
+        }
+    }
+    Timer {
+        interval: 1500ms;
+        running: root.copied;
+        triggered => {
+            root.copied = false;
+        }
+    }
+}
+
+// A piece of an answer of the model: Markdown text, a heading or a block of code.
+export struct ChatBlock {
+    kind: BlockKind,
+    styled: styled-text,
+    text: string,
+    level: int,
+    lang: string,
+}
 
 // One message of the open chat. `model` is the one that wrote it; empty for the person's.
 export struct ChatMessageRow {
     mine: bool,
     text: string,
     model: string,
+    // Why the answer to this message of the person failed; empty for none.
+    failed: string,
+    // The failed message that "Reintentar" asks again (only the last one).
+    retry: bool,
+    // What the model wrote, cut in blocks; empty for the person's messages.
+    blocks: [ChatBlock],
+    // For a web search the model made: its query (empty for any other message). Then
+    // `text` and `blocks` are the sources as Markdown links.
+    search: string,
 }
 
 // The open chat: its messages, the model it talks to and the box to write in.
 export component ChatPanel inherits Rectangle {
     in property <[ChatMessageRow]> messages;
+    // The whole chat as text, for "Copiar chat".
+    in property <string> transcript;
     in property <bool> busy;
     // Why the answer waits, or why it failed; empty for none.
     in property <string> notice;
@@ -24,6 +88,7 @@ export component ChatPanel inherits Rectangle {
     in property <bool> deletable;
     callback send(string);
     callback stop();
+    callback retry();
     callback model-chosen(string);
     callback delete();
 
@@ -31,6 +96,17 @@ export component ChatPanel inherits Rectangle {
     property <bool> confirm-delete;
     // The list follows a growing answer as long as it was at the end.
     property <bool> follow: true;
+
+    // A hidden read-only field is the way to the clipboard (as `CopyField` does).
+    copier := TextInput {
+        visible: false;
+        read-only: true;
+    }
+    function copy(text: string) {
+        copier.text = text;
+        copier.select-all();
+        copier.copy();
+    }
 
     function submit() {
         if (message.text != "" && !root.busy) {
@@ -55,13 +131,19 @@ export component ChatPanel inherits Rectangle {
             ComboBox {
                 model: root.model-options;
                 current-index <=> root.model-index;
-                accessible-label: "Modelo del chat";
+                accessible-label: @tr("Chat model");
                 selected(value) => {
                     root.model-chosen(value);
                 }
             }
+            if root.messages.length > 0: Button {
+                text: @tr("Copy chat");
+                clicked => {
+                    root.copy(root.transcript);
+                }
+            }
             if root.deletable: Button {
-                text: "Borrar chat";
+                text: @tr("Delete chat");
                 clicked => {
                     root.confirm-delete = true;
                 }
@@ -90,8 +172,8 @@ export component ChatPanel inherits Rectangle {
         Rectangle {
             vertical-stretch: 1;
             if root.messages.length == 0: EmptyState {
-                title: "Te damos la bienvenida a IAMule";
-                body: "Escribe para empezar. El chat se queda en este equipo.";
+                title: @tr("Welcome to IAMule");
+                body: @tr("Type to start. The chat stays on this computer.");
             }
             list := ScrollView {
                 changed viewport-y => {
@@ -103,28 +185,147 @@ export component ChatPanel inherits Rectangle {
                     }
                 }
                 VerticalLayout {
-                    spacing: Theme.space-s;
+                    // Room for the scrollbar, so it never covers the content.
+                    padding-right: Theme.scrollbar;
+                    spacing: Theme.space-m;
                     alignment: start;
-                    for row in root.messages: HorizontalLayout {
-                        alignment: row.mine ? end : start;
-                        Rectangle {
-                            max-width: 560px;
-                            border-radius: Theme.radius-l;
-                            background: row.mine ? Theme.accent.with-alpha(0.25) : Theme.surface;
-                            accessible-role: text;
-                            accessible-label: row.text;
-                            VerticalLayout {
-                                padding: Theme.space-m;
-                                spacing: Theme.space-xs;
-                                if !row.mine && row.model != "": Text {
-                                    text: row.model;
-                                    color: Theme.muted;
-                                    font-size: Theme.font-small;
+                    for row in root.messages: VerticalLayout {
+                        spacing: Theme.space-xs;
+                        // A web search: a foldable row with the sources.
+                        if row.search != "": found := VerticalLayout {
+                            property <bool> unfolded: false;
+                            spacing: Theme.space-xs;
+                            HorizontalLayout {
+                                alignment: start;
+                                Button {
+                                    text: (found.unfolded ? "- " : "+ ") + @tr("Searched: {}", row.search);
+                                    accessible-label: @tr("Searched: {}", row.search);
+                                    clicked => {
+                                        found.unfolded = !found.unfolded;
+                                    }
                                 }
-                                Text {
-                                    text: row.text;
-                                    color: Theme.text;
-                                    wrap: word-wrap;
+                            }
+                            if found.unfolded: Rectangle {
+                                max-width: Theme.bubble-width;
+                                border-radius: Theme.radius-l;
+                                background: Theme.surface;
+                                accessible-role: text;
+                                accessible-label: row.text;
+                                VerticalLayout {
+                                    padding: Theme.space-m;
+                                    for block in row.blocks: StyledText {
+                                        text: block.styled;
+                                        default-color: Theme.text;
+                                        default-font-size: Theme.font-body;
+                                        link-color: Theme.accent-text;
+                                    }
+                                }
+                            }
+                        }
+                        if row.search == "": HorizontalLayout {
+                            alignment: row.mine ? end : start;
+                            Rectangle {
+                                max-width: Theme.bubble-width;
+                                border-radius: Theme.radius-l;
+                                background: row.mine ? Theme.accent.with-alpha(0.25) : Theme.surface;
+                                // The Markdown as written: what "Copiar mensaje" copies.
+                                accessible-role: text;
+                                accessible-label: row.text;
+                                CopyIcon {
+                                    x: parent.width - self.width - Theme.space-xs;
+                                    y: Theme.space-xs;
+                                    label: @tr("Copy message");
+                                    copy => {
+                                        root.copy(row.text);
+                                    }
+                                }
+                                VerticalLayout {
+                                    padding: Theme.space-m;
+                                    // Room for the copy icon in the top right corner.
+                                    padding-right: Theme.space-m + 24px;
+                                    spacing: Theme.space-s;
+                                    if !row.mine && row.model != "": Text {
+                                        text: row.model;
+                                        color: Theme.muted;
+                                        font-size: Theme.font-small;
+                                    }
+                                    // The person's own text, as typed and selectable.
+                                    if row.mine: TextInput {
+                                        text: row.text;
+                                        read-only: true;
+                                        single-line: false;
+                                        wrap: char-wrap;
+                                        color: Theme.text;
+                                    }
+                                    for block in row.blocks: VerticalLayout {
+                                        if block.kind == BlockKind.text: StyledText {
+                                            text: block.styled;
+                                            default-color: Theme.text;
+                                            default-font-size: Theme.font-body;
+                                            link-color: Theme.accent-text;
+                                        }
+                                        if block.kind == BlockKind.heading: Text {
+                                            text: block.text;
+                                            color: Theme.text;
+                                            font-weight: 700;
+                                            font-size: block.level <= 2 ? Theme.font-title : Theme.font-body;
+                                            wrap: word-wrap;
+                                        }
+                                        if block.kind == BlockKind.code: Rectangle {
+                                            background: Theme.background;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            border-radius: Theme.radius-m;
+                                            VerticalLayout {
+                                                padding: Theme.space-s;
+                                                spacing: Theme.space-xs;
+                                                HorizontalLayout {
+                                                    spacing: Theme.space-s;
+                                                    Text {
+                                                        text: block.lang;
+                                                        color: Theme.muted;
+                                                        font-size: Theme.font-small;
+                                                        vertical-alignment: center;
+                                                        horizontal-stretch: 1;
+                                                    }
+                                                    CopyIcon {
+                                                        label: @tr("Copy code");
+                                                        copy => {
+                                                            root.copy(block.text);
+                                                        }
+                                                    }
+                                                }
+                                                TextInput {
+                                                    text: block.text;
+                                                    read-only: true;
+                                                    single-line: false;
+                                                    wrap: char-wrap;
+                                                    color: Theme.text;
+                                                    accessible-label: @tr("Code");
+                                                    font-family: Theme.font-mono;
+                                                    font-size: Theme.font-small;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if row.failed != "": HorizontalLayout {
+                            alignment: end;
+                            spacing: Theme.space-s;
+                            Text {
+                                text: @tr("Could not answer: {}", row.failed);
+                                color: Theme.bad;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                                accessible-role: text;
+                                accessible-label: @tr("Could not answer: {}", row.failed);
+                            }
+                            if row.retry: Button {
+                                text: @tr("Retry");
+                                clicked => {
+                                    root.retry();
                                 }
                             }
                         }
@@ -142,14 +343,14 @@ export component ChatPanel inherits Rectangle {
         HorizontalLayout {
             spacing: Theme.space-s;
             message := NameInput {
-                label: "Mensaje";
+                label: @tr("Message");
                 horizontal-stretch: 1;
                 accepted => {
                     root.submit();
                 }
             }
             if !root.busy: Button {
-                text: "Enviar";
+                text: @tr("Send");
                 primary: true;
                 enabled: message.text != "";
                 clicked => {
@@ -157,7 +358,7 @@ export component ChatPanel inherits Rectangle {
                 }
             }
             if root.busy: Button {
-                text: "Detener";
+                text: @tr("Stop");
                 clicked => {
                     root.stop();
                 }
@@ -166,9 +367,9 @@ export component ChatPanel inherits Rectangle {
     }
 
     if root.confirm-delete: Confirm {
-        question: "¿Borrar este chat?";
-        detail: "Se borra de este equipo y no se puede recuperar.";
-        yes: "Borrar";
+        question: @tr("Delete this chat?");
+        detail: @tr("It is deleted from this computer and cannot be recovered.");
+        yes: @tr("Delete");
         confirmed => {
             root.confirm-delete = false;
             root.delete();

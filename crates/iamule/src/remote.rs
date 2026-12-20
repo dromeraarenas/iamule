@@ -25,7 +25,7 @@ use crate::audit::Audit;
 use crate::chain::{COVERAGE_WAIT, Chain, ChainFinder, LeftOut, NoChain, Uncovered, first_only};
 use crate::client::new_session;
 use crate::llama::LlamaSession;
-use crate::node::{Job, lock, to_activations, to_tensor};
+use crate::node::{Job, check_activations, lock, to_activations, to_tensor};
 use crate::whole::WholeLocal;
 
 /// A call is given up after the chain has been rebuilt this many times for it.
@@ -605,8 +605,15 @@ impl RemoteTarget {
             self.timing.round_trips += sent.elapsed();
             let mut computing = 0;
             for ((h, c), answer) in answers {
-                let left_out = self.chain[h].left_out();
-                let answer = answer.map_err(|e| self.turn.failed(left_out, e))?;
+                let hop = &self.chain[h];
+                let left_out = hop.left_out();
+                // What the next hop takes in; the last hop's width is the ends' to judge
+                // (`predict` refuses a wrong one), so only its rows are checked here.
+                let width =
+                    (h < last).then(|| self.ends.config().width_entering(hop.layers.end as usize));
+                let answer = answer
+                    .and_then(|a| answered_states(hop.peer, a, chunks[c].len(), width))
+                    .map_err(|e| self.turn.failed(left_out, e))?;
                 self.turn.answered(h, self.chain.len());
                 computing = computing.max(answer.compute_micros);
                 if h < last {
@@ -640,6 +647,31 @@ impl RemoteTarget {
         }
         self.timing.calls += 1;
         Ok(predicted)
+    }
+}
+
+/// The hidden states `peer` answered for a call of `rows` positions, if they
+/// are that: `rows × cols`, every value finite. Anything else, from a broken or
+/// hostile node, fails the call like any other error of that node.
+fn answered_states(
+    peer: PeerId,
+    answer: Activations,
+    rows: usize,
+    cols: Option<usize>,
+) -> Result<Activations> {
+    let shape = (answer.rows as usize, answer.cols as usize);
+    let expected = (rows, cols.unwrap_or(shape.1));
+    let checked = if shape != expected {
+        Err(format!(
+            "answered {}x{} hidden states, sent {}x{}",
+            shape.0, shape.1, expected.0, expected.1
+        ))
+    } else {
+        check_activations(&answer).map_err(|e| e.to_string())
+    };
+    match checked {
+        Ok(()) => Ok(answer),
+        Err(said) => Err(StageFailed { peer, said }.into()),
     }
 }
 
@@ -792,6 +824,33 @@ mod tests {
         assert!(!covers_whole(&[hop(0..20, false)], 36));
         assert!(!covers_whole(&[hop(0..20, false), hop(20..36, true)], 36)); // through disk
         assert!(!covers_whole(&[], 36));
+    }
+
+    /// What a hop answers reaches the head only as the hidden states sent for:
+    /// as many rows, as wide, all finite. Anything else fails the hop.
+    #[test]
+    fn an_answer_that_is_not_the_states_sent_for_fails_the_hop() {
+        let peer = PeerId::random();
+        let states = |rows: u32, cols: u32, value: f32| Activations {
+            rows,
+            cols,
+            data: vec![value; (rows * cols) as usize],
+            compute_micros: 0,
+        };
+        assert!(answered_states(peer, states(3, 4, 0.5), 3, Some(4)).is_ok());
+        // The last hop: any width, the rows and values still checked.
+        assert!(answered_states(peer, states(3, 7, 0.5), 3, None).is_ok());
+        assert!(answered_states(peer, states(0, 7, 0.5), 3, None).is_err());
+        for bad in [
+            states(0, 4, 0.5),
+            states(2, 4, 0.5),
+            states(3, 5, 0.5),
+            states(3, 4, f32::NAN),
+            states(3, 4, f32::INFINITY),
+        ] {
+            let err = answered_states(peer, bad, 3, Some(4)).unwrap_err();
+            assert!(node_said(&err).is_some(), "{err}");
+        }
     }
 
     use std::collections::HashMap;

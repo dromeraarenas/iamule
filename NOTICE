@@ -10,5 +10,7 @@ Trademark notice: "IAMule" and its logo identify the official project. Forks
 and derivative works must use a different name and must not present themselves
 as, or imply endorsement by, the official IAMule project.
 
-Third-party code: vendor/candle-core is distributed under its own license; see
-the license files inside that directory.
+Third-party code: vendor/candle-core and vendor/i-slint-backend-winit (Slint's
+winit back end with a dead-key fix backported from Slint 1.19.1, used under
+GPL-3.0-only) are distributed under their own licenses; see the license files
+inside those directories.

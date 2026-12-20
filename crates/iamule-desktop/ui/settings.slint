@@ -1,4 +1,4 @@
-﻿import { Button, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Button, ComboBox, LineEdit, ScrollView, Slider } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Toggle } from "home.slint";
 
@@ -50,7 +50,7 @@ component SettingsSection inherits Rectangle {
     border-width: 1px;
     border-color: Theme.border;
     accessible-role: groupbox;
-    accessible-label: "Sección " + root.title;
+    accessible-label: @tr("Section {}", root.title);
 
     VerticalLayout {
         padding: Theme.space-l;
@@ -68,9 +68,39 @@ component SettingsSection inherits Rectangle {
     }
 }
 
+// A percent chosen with a slider, its value written beside it ("70 %").
+component PercentSlider inherits HorizontalLayout {
+    in property <string> label;
+    in property <int> minimum;
+    in property <int> maximum;
+    in property <bool> enabled: true;
+    in-out property <float> value;
+
+    spacing: Theme.space-m;
+    Slider {
+        width: 160px;
+        minimum: root.minimum;
+        maximum: root.maximum;
+        step: 5;
+        enabled: root.enabled;
+        accessible-label: root.label;
+        value <=> root.value;
+    }
+    Text {
+        width: 48px;
+        text: round(root.value) + " %";
+        font-size: Theme.font-body;
+        color: Theme.text;
+        vertical-alignment: center;
+    }
+}
+
 export component SettingsPage inherits Rectangle {
     in property <bool> share: true;
     in property <bool> keep-in-tray: true;
+    in property <bool> tell-hardware: false;
+    in property <bool> web-search: false;
+    in property <string> searxng-url;
     in property <bool> require-key;
     in property <bool> require-key-known;
     in property <string> models-folder;
@@ -79,24 +109,56 @@ export component SettingsPage inherits Rectangle {
     in property <bool> read-only;
     in property <bool> internet;
     in property <string> theme: "dark";
+    // The choices of the language selector: the system one first, then each
+    // language by its own name, and the code each one saves.
+    in property <[string]> language-names;
+    in property <[string]> language-codes;
+    in property <int> language-index;
+    // The memory shares saved, in percent, and the ones the sliders show.
+    in property <int> ram-share: 70;
+    in property <int> gpu-share: 90;
+    // Why a share is not used, when a variable of the app's environment fixes it; empty if not.
+    in property <string> ram-share-fixed;
+    in property <string> gpu-share-fixed;
+    in-out property <float> ram-draft: root.ram-share;
+    changed ram-share => { root.ram-draft = root.ram-share; }
+    in-out property <float> gpu-draft: root.gpu-share;
+    changed gpu-share => { root.gpu-draft = root.gpu-share; }
+    // Updates: the switch, the release offered ("" for none), the line that says how it
+    // stands, and whether one is being prepared.
+    in property <bool> check-updates: true;
+    in property <string> update-version;
+    in property <string> update-status;
+    in property <bool> update-busy;
 
     callback share-toggled(bool);
     callback tray-toggled(bool);
+    callback hardware-toggled(bool);
+    callback search-toggled(bool);
+    callback searxng-chosen(string);
     callback require-key-toggled(bool);
     callback theme-chosen(string);
+    callback language-chosen(string);
+    // A language set by its name (accessibility); Rust finds its code.
+    callback language-named(string);
     callback models-folder-chosen(string);
     callback pick-models-folder();
     callback internet-toggled(bool);
+    callback memory-shares-chosen(int, int);
+    callback updates-toggled(bool);
+    callback update-clicked();
 
     in-out property <string> folder-text: root.models-folder;
     changed models-folder => { root.folder-text = root.models-folder; }
+    in-out property <string> searxng-text: root.searxng-url;
+    changed searxng-url => { root.searxng-text = root.searxng-url; }
 
     VerticalLayout {
         padding: Theme.space-xl;
         spacing: Theme.space-l;
 
         Text {
-            text: "Ajustes";
+            text: @tr("Settings");
             color: Theme.text;
             font-size: Theme.font-hero;
             font-weight: 700;
@@ -119,29 +181,31 @@ export component SettingsPage inherits Rectangle {
         ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
+                // Room for the scrollbar, so it never covers the content.
+                padding-right: Theme.scrollbar;
                 spacing: Theme.space-m;
 
                 SettingsSection {
-                    title: "Apariencia";
+                    title: @tr("Appearance");
 
                     // Appearance: theme
                     SettingRow {
-                        title: "Tema";
+                        title: @tr("Theme");
                         ComboBox {
                             width: 160px;
-                            accessible-label: "Tema";
-                            model: ["Oscuro", "Claro", "Del sistema"];
+                            accessible-label: @tr("Theme");
+                            model: [@tr("Dark"), @tr("Light"), @tr("System")];
                             current-index: root.theme == "light" ? 1 : root.theme == "system" ? 2 : 0;
                             accessible-action-set-value(value) => {
-                                if (value == "Claro" || value == "1") {
+                                if (value == @tr("Light") || value == "1") {
                                     self.current-index = 1;
-                                    self.selected("Claro");
-                                } else if (value == "Del sistema" || value == "2") {
+                                    self.selected(@tr("Light"));
+                                } else if (value == @tr("System") || value == "2") {
                                     self.current-index = 2;
-                                    self.selected("Del sistema");
+                                    self.selected(@tr("System"));
                                 } else {
                                     self.current-index = 0;
-                                    self.selected("Oscuro");
+                                    self.selected(@tr("Dark"));
                                 }
                             }
                             selected(value) => {
@@ -149,17 +213,35 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
                     }
+
+                    // Appearance: language
+                    SettingRow {
+                        title: @tr("Language");
+                        ComboBox {
+                            width: 160px;
+                            accessible-label: @tr("Language");
+                            model: root.language-names;
+                            current-index: root.language-index;
+                            accessible-action-set-value(value) => {
+                                // The window answers by setting `language-index`.
+                                root.language-named(value);
+                            }
+                            selected(value) => {
+                                root.language-chosen(root.language-codes[self.current-index]);
+                            }
+                        }
+                    }
                 }
 
                 SettingsSection {
-                    title: "Red";
+                    title: @tr("Network");
 
                     // Network: internet
                     SettingRow {
-                        title: "Conectar a internet";
-                        hint: "Apagado: solo nodos de tu red local.";
+                        title: @tr("Connect to the internet");
+                        hint: @tr("Off: only nodes on your local network.");
                         Toggle {
-                            label: "Conectar a internet";
+                            label: @tr("Connect to the internet");
                             show-label: false;
                             on: root.internet;
                             enabled: !root.read-only;
@@ -173,10 +255,10 @@ export component SettingsPage inherits Rectangle {
 
                     // Network: key-only agents
                     SettingRow {
-                        title: "Solo agentes con clave";
-                        hint: root.require-key-known ? "Lo que llegue sin clave se rechaza." : "Arranca el nodo para cambiarlo.";
+                        title: @tr("Only agents with a key");
+                        hint: root.require-key-known ? @tr("Anything that arrives without a key is rejected.") : @tr("Start the node to change it.");
                         Toggle {
-                            label: "Solo agentes con clave";
+                            label: @tr("Only agents with a key");
                             show-label: false;
                             on: root.require-key;
                             enabled: root.require-key-known && !root.read-only;
@@ -188,20 +270,20 @@ export component SettingsPage inherits Rectangle {
                 }
 
                 SettingsSection {
-                    title: "Modelos y carpetas";
+                    title: @tr("Models and folders");
 
                     // Models and folders: models folder
                     VerticalLayout {
                         spacing: Theme.space-s;
                         Text {
-                            text: "Carpeta de modelos";
+                            text: @tr("Models folder");
                             font-size: Theme.font-body;
                             font-weight: 600;
                             color: Theme.text;
                             accessible-role: none;
                         }
                         Text {
-                            text: root.models-folder-locked ? "La fija la variable IAMULE_MODELS_DIR." : "Cambiarla reinicia el nodo. Los modelos ya descargados no se mueven.";
+                            text: root.models-folder-locked ? @tr("Fixed by the IAMULE_MODELS_DIR variable.") : @tr("Changing it restarts the node. Models already downloaded are not moved.");
                             font-size: Theme.font-body;
                             color: Theme.muted;
                             wrap: word-wrap;
@@ -209,7 +291,7 @@ export component SettingsPage inherits Rectangle {
                         HorizontalLayout {
                             spacing: Theme.space-m;
                             Button {
-                                text: "Elegir carpeta…";
+                                text: @tr("Choose folder…");
                                 enabled: !root.read-only && !root.models-folder-locked;
                                 clicked => {
                                     root.pick-models-folder();
@@ -217,12 +299,12 @@ export component SettingsPage inherits Rectangle {
                             }
                             LineEdit {
                                 horizontal-stretch: 1;
-                                accessible-label: "Carpeta de modelos";
+                                accessible-label: @tr("Models folder");
                                 text <=> root.folder-text;
                                 enabled: !root.read-only && !root.models-folder-locked;
                             }
                             Button {
-                                text: "Cambiar carpeta";
+                                text: @tr("Change folder");
                                 enabled: !root.read-only && !root.models-folder-locked && root.folder-text != "" && root.folder-text != root.models-folder;
                                 clicked => {
                                     root.models-folder-chosen(root.folder-text);
@@ -233,14 +315,14 @@ export component SettingsPage inherits Rectangle {
                 }
 
                 SettingsSection {
-                    title: "Rendimiento y GPU";
+                    title: @tr("Performance and GPU");
 
                     // Performance and GPU: sharing
                     SettingRow {
-                        title: "Compartir mi GPU y memoria";
-                        hint: "Apagado: este equipo usa la red sin servir modelos.";
+                        title: @tr("Share my GPU and memory");
+                        hint: @tr("Off: this computer uses the network without serving models.");
                         Toggle {
-                            label: "Compartir mi GPU y memoria";
+                            label: @tr("Share my GPU and memory");
                             show-label: false;
                             on: root.share;
                             enabled: !root.read-only;
@@ -252,19 +334,157 @@ export component SettingsPage inherits Rectangle {
                 }
 
                 SettingsSection {
-                    title: "Avanzado";
+                    title: @tr("Memory");
+
+                    // Memory: RAM share
+                    SettingRow {
+                        title: @tr("RAM for IAMule");
+                        hint: root.ram-share-fixed != "" ? root.ram-share-fixed : @tr("Share of the free memory (plus what IAMule already uses) the node may take.");
+                        PercentSlider {
+                            label: @tr("RAM for IAMule");
+                            minimum: 30;
+                            maximum: 90;
+                            enabled: !root.read-only;
+                            value <=> root.ram-draft;
+                        }
+                    }
+
+                    // Memory: GPU share
+                    SettingRow {
+                        title: @tr("GPU memory for IAMule");
+                        hint: root.gpu-share-fixed != "" ? root.gpu-share-fixed : @tr("Share of the free memory (plus what IAMule already uses) the node may take.");
+                        PercentSlider {
+                            label: @tr("GPU memory for IAMule");
+                            minimum: 50;
+                            maximum: 95;
+                            enabled: !root.read-only;
+                            value <=> root.gpu-draft;
+                        }
+                    }
+
+                    // Memory: one save for both, since it restarts the node
+                    HorizontalLayout {
+                        spacing: Theme.space-m;
+                        alignment: end;
+                        Text {
+                            text: @tr("Saving restarts the node.");
+                            font-size: Theme.font-body;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                        }
+                        Button {
+                            text: @tr("Save");
+                            accessible-label: @tr("Save memory shares");
+                            enabled: !root.read-only && (round(root.ram-draft) != root.ram-share || round(root.gpu-draft) != root.gpu-share);
+                            clicked => {
+                                root.memory-shares-chosen(round(root.ram-draft), round(root.gpu-draft));
+                            }
+                        }
+                    }
+                }
+
+                SettingsSection {
+                    title: @tr("Updates");
+
+                    // Updates: whether the app asks GitHub
+                    SettingRow {
+                        title: @tr("Check for updates");
+                        hint: @tr("Once a day the app asks GitHub for the latest release, so GitHub sees this computer's IP address. Off: no request is made.");
+                        Toggle {
+                            label: @tr("Check for updates");
+                            show-label: false;
+                            on: root.check-updates;
+                            toggled(on) => {
+                                root.updates-toggled(on);
+                            }
+                        }
+                    }
+
+                    // Updates: how it stands, and the button when a release is offered
+                    if root.update-status != "" || root.update-version != "": HorizontalLayout {
+                        spacing: Theme.space-m;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.update-status;
+                            font-size: Theme.font-body;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                        if root.update-version != "": Button {
+                            text: @tr("Update to {}", root.update-version);
+                            primary: true;
+                            enabled: !root.update-busy;
+                            clicked => {
+                                root.update-clicked();
+                            }
+                        }
+                    }
+                }
+
+                SettingsSection {
+                    title: @tr("Advanced");
 
                     // Advanced: tray
                     SettingRow {
-                        title: "Seguir en la bandeja al cerrar";
-                        hint: "Apagado: cerrar la ventana sale de IAMule y para el nodo.";
+                        title: @tr("Keep running in the tray when closed");
+                        hint: @tr("Off: closing the window quits IAMule and stops the node.");
                         Toggle {
-                            label: "Seguir en la bandeja al cerrar";
+                            label: @tr("Keep running in the tray when closed");
                             show-label: false;
                             on: root.keep-in-tray;
                             enabled: true;
                             toggled(on) => {
                                 root.tray-toggled(on);
+                            }
+                        }
+                    }
+
+                    // Advanced: what the chat tells the model
+                    SettingRow {
+                        title: @tr("Tell the model this computer's hardware");
+                        hint: @tr("The chat tells the model the system, CPU, RAM and GPU. Off by default.");
+                        Toggle {
+                            label: @tr("Tell the model this computer's hardware");
+                            show-label: false;
+                            on: root.tell-hardware;
+                            toggled(on) => {
+                                root.hardware-toggled(on);
+                            }
+                        }
+                    }
+
+                    // Advanced: web search from the chat
+                    SettingRow {
+                        title: @tr("Search the internet from the chat");
+                        hint: @tr("Searches go from this computer to the chosen search engine (DuckDuckGo, or your SearXNG instance). Off by default; applies to new chats.");
+                        Toggle {
+                            label: @tr("Search the internet from the chat");
+                            show-label: false;
+                            on: root.web-search;
+                            toggled(on) => {
+                                root.search-toggled(on);
+                            }
+                        }
+                    }
+
+                    SettingRow {
+                        title: @tr("Your own SearXNG instance (optional)");
+                        hint: @tr("Its address, for example https://searx.example.org. Empty: DuckDuckGo.");
+                        HorizontalLayout {
+                            spacing: Theme.space-m;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                accessible-label: @tr("SearXNG instance");
+                                text <=> root.searxng-text;
+                            }
+                            Button {
+                                text: @tr("Save");
+                                accessible-label: @tr("Save SearXNG instance");
+                                enabled: root.searxng-text != root.searxng-url;
+                                clicked => {
+                                    root.searxng-chosen(root.searxng-text);
+                                }
                             }
                         }
                     }

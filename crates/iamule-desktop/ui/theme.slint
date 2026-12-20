@@ -1,4 +1,4 @@
-﻿import { Palette } from "std-widgets.slint";
+import { Palette } from "std-widgets.slint";
 
 // Colors of the app. `mode` is "dark", "light" or "system"; the window sets it.
 export global Theme {
@@ -31,6 +31,11 @@ export global Theme {
     out property <length> font-title: 18px;
     out property <length> font-hero: 24px;
     out property <string> font-family: "system-ui, sans-serif";
+    out property <string> font-mono: "Consolas, Menlo, monospace";
+    // The fluent scrollbar is 8px wide, 4px from the edge, and it floats over the content.
+    out property <length> scrollbar: 12px;
+    // The widest a chat bubble goes.
+    out property <length> bubble-width: 560px;
     out property <length> shadow-blur: 18px;
     out property <color> shadow-color: #00000066;
     out property <float> loading-opacity: 0.72;

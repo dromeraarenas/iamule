@@ -5,11 +5,17 @@
 use std::net::SocketAddr;
 
 pub mod files;
+pub mod local_token;
+pub mod memory_share;
 pub mod mode;
 pub mod registry;
 pub mod supervisor;
 
 pub use files::*;
+pub use local_token::{LOCAL_TOKEN_FILE, LOCAL_TOKEN_HEADER, local_token, local_token_in};
+pub use memory_share::{
+    GPU_LIMITS, GPU_SHARE_VAR, MemoryShares, RAM_LIMITS, RAM_SHARE_VAR, ShareFile, ShareLimits,
+};
 pub use mode::*;
 pub use registry::{CHILDREN_FILE, Owner, Pair, ProcRef, Registry};
 pub use supervisor::{ControlError, Governance, NOT_FOUND, Spec, Supervisor, child_args};

@@ -10,8 +10,8 @@
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::ops::Range;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -148,7 +148,9 @@ impl Phases {
     }
 }
 
-/// A block of weights in its own device buffer: uploaded only once.
+/// A block of weights in its own device buffer: uploaded only once, and shared (`Arc`) by
+/// every trunk that holds the layer, so a trunk rebuilt over overlapping layers does not
+/// upload them again.
 pub(super) struct LayerWeights {
     _ctx: GgmlContext,
     _buffer: Buffer,
@@ -171,6 +173,11 @@ pub(super) struct LayerWeights {
     pub rope: bool,
     gpu: &'static Gpu,
 }
+
+// SAFETY: the weights are written once at load and then only read by graphs, always under
+// the `Gpu` lock (as the trunks that hold them).
+unsafe impl Send for LayerWeights {}
+unsafe impl Sync for LayerWeights {}
 
 impl Drop for LayerWeights {
     fn drop(&mut self) {
@@ -378,7 +385,7 @@ pub struct Trunk {
     gpu: &'static Gpu,
     geom: Geometry,
     range: Range<usize>,
-    weights: Vec<LayerWeights>,
+    weights: Vec<Arc<LayerWeights>>,
     /// The attention window of each layer in `range` (`None` for full attention), so the
     /// compiled graph masks keys outside the window for a SWA layer (Spark, Flint).
     windows: Vec<Option<usize>>,
@@ -406,15 +413,44 @@ impl Trunk {
         range: Range<usize>,
         gpu: &'static Gpu,
     ) -> Result<Self> {
+        Self::load_reusing(source, cfg, range, gpu, None)
+    }
+
+    /// Like `load`, but the layers `reuse` already holds share its device buffers (nothing
+    /// read nor uploaded): only the others are. So rebuilding a stage over the same or
+    /// overlapping layers, while the old one still serves its turns, does not need a second
+    /// copy of them in VRAM. `reuse` must be a trunk of the same model on the same device.
+    pub fn load_reusing(
+        source: &mut dyn TensorSource,
+        cfg: &ModelConfig,
+        range: Range<usize>,
+        gpu: &'static Gpu,
+        reuse: Option<&Trunk>,
+    ) -> Result<Self> {
         ensure!(range.end <= cfg.num_layers, "layers {range:?} out of range");
         ensure!(
             cfg.mla.is_none() && (0..cfg.num_layers).all(|i| !cfg.is_moe_layer(i)),
             "the ggml trunk only runs dense Qwen3 layers (no MoE, no MLA)"
         );
         let geom = Geometry::of(cfg, range.len());
+        if let Some(old) = reuse {
+            ensure!(
+                std::ptr::eq(old.gpu, gpu),
+                "a ggml trunk on another device cannot be reused"
+            );
+            ensure!(
+                old.geom.hidden == geom.hidden,
+                "a ggml trunk of another model cannot be reused"
+            );
+        }
         let mut weights = Vec::with_capacity(range.len());
         for layer in range.clone() {
-            weights.push(Self::load_layer(source, gpu, layer, cfg)?);
+            let shared = reuse
+                .and_then(|old| index_in(&old.range, layer).map(|i| Arc::clone(&old.weights[i])));
+            weights.push(match shared {
+                Some(w) => w,
+                None => Arc::new(Self::load_layer(source, gpu, layer, cfg)?),
+            });
         }
         // The window each layer's mask applies: a SWA layer caps at its sliding window,
         // a full-attention layer keeps `None`. Read from the model's SWA pattern.
@@ -858,6 +894,11 @@ impl Drop for Trunk {
     }
 }
 
+/// Where `layer` sits among the weights of a trunk over `range`, if it holds it.
+fn index_in(range: &Range<usize>, layer: usize) -> Option<usize> {
+    range.contains(&layer).then(|| layer - range.start)
+}
+
 /// Creates the description of a weight keeping its quantized blocks as they are.
 unsafe fn upload_weight(
     api: &sys::Api,
@@ -1054,6 +1095,42 @@ mod tests {
                     .unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_trunk_reuses_the_layers_the_old_one_holds() {
+        let old = 4..10;
+        assert_eq!(index_in(&old, 4), Some(0));
+        assert_eq!(index_in(&old, 9), Some(5));
+        assert_eq!(index_in(&old, 3), None);
+        assert_eq!(index_in(&old, 10), None);
+        assert_eq!(index_in(&(0..0), 0), None);
+    }
+
+    /// A trunk rebuilt over overlapping layers shares the old one's buffers for the layers
+    /// both hold (no second copy in VRAM), loads the others, and computes the same states.
+    #[test]
+    #[ignore = "needs the ggml DLLs and a dense Qwen3 GGUF (IAMULE_TEST_MODEL)"]
+    fn a_trunk_loaded_from_another_shares_its_layers() {
+        let (cfg, old, layers) = two_layer_trunk();
+        let gpu = crate::ggml::test_gpu();
+        let path = PathBuf::from(std::env::var("IAMULE_TEST_MODEL").expect("IAMULE_TEST_MODEL"));
+        let mut file = crate::source::GgufFile::open(&path).unwrap();
+        let wider = 0..cfg.num_layers.min(3);
+        let new = Trunk::load_reusing(&mut file, &cfg, wider.clone(), gpu, Some(&old)).unwrap();
+        for layer in layers.clone() {
+            assert!(Arc::ptr_eq(&old.weights[layer], &new.weights[layer]));
+        }
+        if wider.len() > layers.len() {
+            assert_eq!(Arc::strong_count(&new.weights[layers.len()]), 1);
+        }
+        let want = run_rows(&old, &cfg, &layers, 3, |_| {});
+        drop(old);
+        let got = run_rows(&new, &cfg, &layers, 3, |_| {});
+        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+            let gap = crate::testing::relative_gap(a, b);
+            assert!(gap < 1e-5, "call {i}: {gap}");
+        }
     }
 
     /// Six one-row calls on one cache: the first builds the graph, the rest reuse it. The same

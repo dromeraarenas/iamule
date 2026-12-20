@@ -28,7 +28,7 @@ Rutas servidas en loopback por el panel:
 - `POST /ui/mode` — cambia modo. Cuerpo: `{ "mode": "local"|"internet", "confirm": bool }`.
 - `POST /ui/node` — arranca/para. Cuerpo: `{ "action": "start"|"stop", "confirm": bool }`.
 
-Las rutas `POST` exigen que la cabecera `Origin` sea exactamente el origen del panel. Un origen distinto devuelve `403`.
+Las rutas `POST` exigen que la cabecera `Origin` sea exactamente el origen del panel y que `x-iamule-local` lleve el token local de la instalación (`local.token` en la carpeta de configuración; el panel lo pone en la página que sirve, en `<meta name="iamule-local">`). Un origen distinto, o sin el token, devuelve `403`.
 
 Respuesta de estado (`/ui/status` y respuestas de `POST`):
 

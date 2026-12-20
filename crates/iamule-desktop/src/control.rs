@@ -6,10 +6,18 @@ use std::path::{Path, PathBuf};
 
 use iamule_control::{ControlError, Governance, Mode, NOT_FOUND, Supervisor};
 
-pub const THEME_FILE: &str = "iamule-app-theme.txt";
-pub const TRAY_FILE: &str = "iamule-app-tray.txt";
+use crate::i18n::{fill, tr};
 
-const FOREIGN_NODE: &str = "Hay un nodo de IAMule abierto fuera de la app: solo lectura.";
+pub const THEME_FILE: &str = "iamule-app-theme.txt";
+pub const LANGUAGE_FILE: &str = "iamule-app-language.txt";
+pub const TRAY_FILE: &str = "iamule-app-tray.txt";
+pub const HARDWARE_FILE: &str = "iamule-app-hardware.txt";
+pub const SEARCH_FILE: &str = "iamule-app-search.txt";
+pub const SEARXNG_FILE: &str = "iamule-app-searxng.txt";
+
+fn foreign_node() -> String {
+    tr("There is an IAMule node open outside the app: read only.")
+}
 
 /// The saved theme: `dark` unless the file says `light` or `system`.
 pub fn read_theme(file: &Path) -> &'static str {
@@ -28,6 +36,21 @@ pub fn read_theme(file: &Path) -> &'static str {
 /// Whether closing the window leaves the icon in the tray: yes unless the file says `off`.
 pub fn read_tray(file: &Path) -> bool {
     iamule_control::read_unless_off(file)
+}
+
+/// Whether an opt-in switch is on: no, unless the file says `on`.
+pub fn read_on(file: &Path) -> bool {
+    fs::read_to_string(file)
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("on")
+}
+
+/// The SearXNG instance the person saved; `None` for none (DuckDuckGo).
+pub fn read_searxng(file: &Path) -> Option<String> {
+    let text = fs::read_to_string(file).ok()?;
+    let url = text.trim();
+    (!url.is_empty()).then(|| url.to_string())
 }
 
 /// What the window shows of the node's controls.
@@ -54,18 +77,18 @@ pub fn control_view(
             false,
             false,
             true,
-            "Hay una API de IAMule abierta fuera de la app: solo lectura.",
+            tr("There is an IAMule API open outside the app: read only."),
         ),
-        Governance::Stopped => (false, true, false, false, ""),
-        Governance::Running(_) => (true, false, true, false, ""),
-        Governance::Foreign => (true, false, false, true, FOREIGN_NODE),
+        Governance::Stopped => (false, true, false, false, String::new()),
+        Governance::Running(_) => (true, false, true, false, String::new()),
+        Governance::Foreign => (true, false, false, true, foreign_node()),
     };
     ControlView {
         running,
         can_start,
         can_stop,
         read_only,
-        notice: error.map_or_else(|| notice.to_string(), explain),
+        notice: error.map_or(notice, explain),
     }
 }
 
@@ -73,17 +96,17 @@ pub fn control_view(
 pub fn explain(error: &ControlError) -> String {
     match error {
         ControlError::Spawn { error, .. } if error.starts_with(NOT_FOUND) => {
-            "No se encuentra iamule junto a la app.".into()
+            tr("iamule was not found next to the app.")
         }
         ControlError::Spawn {
             what: "node",
             error,
-        } => format!("El nodo no arranca: {error}"),
-        ControlError::Spawn { error, .. } => format!("La API no arranca: {error}"),
-        ControlError::Save(error) => format!("No se pudo guardar el ajuste: {error}"),
-        ControlError::Foreign => FOREIGN_NODE.into(),
-        ControlError::AlreadyRunning => "El nodo ya está en marcha.".into(),
-        ControlError::NeedsConfirmation => "Conectar a internet necesita confirmación.".into(),
+        } => fill(&tr("The node does not start: {}"), &[error]),
+        ControlError::Spawn { error, .. } => fill(&tr("The API does not start: {}"), &[error]),
+        ControlError::Save(error) => fill(&tr("The setting could not be saved: {}"), &[error]),
+        ControlError::Foreign => foreign_node(),
+        ControlError::AlreadyRunning => tr("The node is already running."),
+        ControlError::NeedsConfirmation => tr("Connecting to the internet needs confirmation."),
     }
 }
 
@@ -218,6 +241,37 @@ mod tests {
         assert!(!read_tray(&file));
         let (_dir, file) = read_with("on");
         assert!(read_tray(&file));
+    }
+
+    #[test]
+    fn an_opt_in_switch_is_off_unless_the_file_says_on() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!read_on(&dir.path().join("missing")));
+        let file = dir.path().join("f.txt");
+        for (text, on) in [
+            ("on", true),
+            (" ON\r\n", true),
+            ("off", false),
+            ("", false),
+            ("yes", false),
+        ] {
+            fs::write(&file, text).unwrap();
+            assert_eq!(read_on(&file), on, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_searxng_instance_is_none_unless_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(SEARXNG_FILE);
+        assert_eq!(read_searxng(&file), None);
+        fs::write(&file, " https://searx.example.org \n").unwrap();
+        assert_eq!(
+            read_searxng(&file).as_deref(),
+            Some("https://searx.example.org")
+        );
+        fs::write(&file, "").unwrap();
+        assert_eq!(read_searxng(&file), None);
     }
 
     fn view(governance: Governance, api_up: bool) -> ControlView {

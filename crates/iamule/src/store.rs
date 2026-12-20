@@ -115,7 +115,15 @@ fn process_alive(pid: u32) -> bool {
     }
     #[cfg(not(windows))]
     {
-        if unsafe { libc::kill(pid as i32, 0) } == 0 {
+        // 0 and values above i32::MAX are no process: `kill` would read them as
+        // this process group or another group.
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        if pid == 0 {
+            return false;
+        }
+        if unsafe { libc::kill(pid, 0) } == 0 {
             true
         } else {
             std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
@@ -2907,7 +2915,19 @@ mod tests {
         let pieces = fx.dir.path().join("pieces");
         std::fs::create_dir_all(&pieces).unwrap();
         std::fs::write(pieces.join("t1.part"), b"junk").unwrap();
-        std::fs::write(pieces.join("t1.99.7.part"), b"junk").unwrap();
+        // A process that has ended: a fixed pid such as 99 may be a live system
+        // process (it is on GitHub's Linux runners).
+        let mut ended = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/c", "exit"])
+                .spawn()
+        } else {
+            std::process::Command::new("true").spawn()
+        }
+        .unwrap();
+        ended.wait().unwrap();
+        let dead = format!("t1.{}.7.part", ended.id());
+        std::fs::write(pieces.join(&dead), b"junk").unwrap();
         // One of ours and one of a dead process go; a part of another live process
         // on this PC is still being fetched and must survive.
         std::fs::write(

@@ -11,6 +11,8 @@ use serde_json::Value;
 pub const MODELS_DIR_VAR: &str = "IAMULE_MODELS_DIR";
 /// The file in the config directory that holds the models folder.
 pub const MODELS_POINTER_FILE: &str = "models-dir.txt";
+/// The file in the config directory that holds the memory shares (`memory_share`).
+pub const MEMORY_SHARE_FILE: &str = "memory-share.txt";
 
 /// A status file older than this belongs to a node that is no longer running.
 pub const STALE_AFTER: Duration = Duration::from_secs(45);

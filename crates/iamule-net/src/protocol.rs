@@ -20,8 +20,10 @@
 //! visits it twice, and each visit keeps its own caches there.
 //!
 //! `asker` is the PC whose question this is, even when a coordinator chose the
-//! chain and made the call: the node charges its quota, and keeps its caches,
-//! to that PC rather than to the coordinator that happened to ask.
+//! chain and made the call. A node does not trust it from the network: it
+//! charges its quota, and keeps its caches, to the peer that sent the call (a
+//! coordinator's calls for several PCs share its quota). Only calls this node
+//! makes to itself keep the `asker` its own coordinator set.
 //!
 //! `offset` is how many positions of `session` the stage must already hold in
 //! its KV cache. The stage drops anything beyond it before running, which is how

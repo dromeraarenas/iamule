@@ -870,15 +870,17 @@ impl TensorSource for Cancellable<'_> {
 }
 
 /// What `want` holds in memory, loaded from `tensors`, its trunk where `placement` says
-/// (the first layers on `gpu`, the others on the CPU); every weight `old` already holds
-/// on the same device is shared from it instead of read again, so a smaller `want`
-/// reads nothing. Not warmed up, and with no disk tramo (`with_disk`). Stops early once
+/// (the first layers on `gpu`, the others on the CPU in candle, even with a ggml device
+/// loaded); every weight `old` already holds on the same device is shared from it
+/// instead of read again (on a ggml device too, whose layers keep their buffers), so a
+/// smaller `want` reads nothing and the GPU part never needs a second copy of the layers
+/// it keeps. Not warmed up, and with no disk tramo (`with_disk`). Stops early once
 /// `cancel` is set.
 fn build_held(
     tensors: &dyn Tensors,
     layout: &Layout,
     (want, placement): (&Holdings, &Placement),
-    gpu: &Device,
+    gpu: Option<&Device>,
     old: &Held,
     cancel: Option<&AtomicBool>,
 ) -> Result<Held> {
@@ -915,10 +917,11 @@ fn build_held(
         } else {
             0..0
         };
-        for (layers, device, experts) in [
-            (on_gpu, gpu, t.experts.clone()),
-            (gpu_trunk, gpu, trunk_experts),
-            (cpu, &Device::Cpu, t.experts.clone()),
+        let gpu_device = gpu.unwrap_or(&Device::Cpu);
+        for (layers, to_gpu, experts) in [
+            (on_gpu, true, t.experts.clone()),
+            (gpu_trunk, true, trunk_experts),
+            (cpu, false, t.experts.clone()),
         ] {
             if layers.is_empty() {
                 continue;
@@ -929,16 +932,28 @@ fn build_held(
                 head: false,
                 experts,
             };
-            // The part held before on the same device that shares most layers.
+            let device = if to_gpu { gpu_device } else { &Device::Cpu };
+            // The part held before on the same device and engine that shares most layers:
+            // with a GPU side, a part for the GPU reuses one on it (a ggml device's stages
+            // have the CPU as candle's device too) and a part in RAM one in RAM. Without
+            // one, every part is loaded the same way.
             let reuse = (old.trunk.iter())
-                .filter(|stage| stage.device().same_device(device))
+                .filter(|stage| {
+                    stage.device().same_device(device)
+                        && (gpu.is_none() || stage.on_gpu() == to_gpu)
+                })
                 .max_by_key(|stage| {
                     let held = &stage.spec().layers;
                     held.end
                         .min(spec.layers.end)
                         .saturating_sub(held.start.max(spec.layers.start))
                 });
-            trunk.push(Stage::load_reusing(&mut source, spec, device, reuse)?);
+            // Without a GPU side the process's choice stands (an integrated GPU's ggml).
+            trunk.push(if to_gpu || gpu.is_none() {
+                Stage::load_reusing(&mut source, spec, device, reuse)?
+            } else {
+                Stage::load_in_ram(&mut source, spec, reuse)?
+            });
         }
     }
     let in_trunk = |layer, expert| trunk.iter().any(|stage| stage.experts().has(layer, expert));
@@ -1004,7 +1019,7 @@ fn fetch_missing(
 async fn load(
     served: Served,
     layout: Arc<Layout>,
-    (want, placement, gpu): (Holdings, Placement, Device),
+    (want, placement, gpu): (Holdings, Placement, Option<Device>),
     shared: Shared,
     cancel: Arc<AtomicBool>,
     loading: Arc<AtomicBool>,
@@ -1032,7 +1047,7 @@ async fn load(
             &*tensors,
             &layout,
             (&want, &placement),
-            &gpu,
+            gpu.as_ref(),
             &old,
             Some(&cancel),
         )?;
@@ -1280,7 +1295,7 @@ async fn adjust_with(
     if let Some(budget) = memory::budget_override() {
         warn!(
             budget_mb = budget >> 20,
-            "{} is set: the memory budget is fixed, not 70 % of what is free",
+            "{} is set: the memory budget is fixed, not a share of what is free",
             memory::BUDGET_VAR
         );
     }
@@ -1454,7 +1469,7 @@ impl Adjuster {
             disk: self.disk_budget(),
             disk_work: self.disk_work(layout, footprint),
             reserve: seen.reserve,
-            gpu: self.gpu_room(),
+            gpu: self.gpu_room(layout),
         };
         let (change, let_disk_go) = match adjust {
             Adjust::Shrink(_) if by_gpu => decide_gpu_shrink(target, &situation),
@@ -1571,8 +1586,8 @@ impl Adjuster {
     }
 
     /// The piece bytes the GPU may take (0 without one).
-    fn gpu_room(&self) -> u64 {
-        self.gpu.as_ref().map_or(0, |gpu| gpu.room)
+    fn gpu_room(&self, layout: &Layout) -> u64 {
+        self.gpu.as_ref().map_or(0, |gpu| gpu.room_for(layout))
     }
 
     /// The trunk's layers that run on the GPU, as ranges for the log and the status:
@@ -1587,14 +1602,12 @@ impl Adjuster {
 
     /// Where the trunk of `h` would run with the GPU's room as it stands.
     fn placement_of(&self, layout: &Layout, h: &Holdings) -> Placement {
-        Placement::of(layout, h, self.gpu_room())
+        Placement::of(layout, h, self.gpu_room(layout))
     }
 
-    /// The device of its GPU (the CPU without one: then no layer goes there).
-    fn gpu_device(&self) -> Device {
-        self.gpu
-            .as_ref()
-            .map_or(Device::Cpu, |gpu| gpu.device.clone())
+    /// candle's device of its GPU, if it has one (else no layer goes there).
+    fn gpu_device(&self) -> Option<Device> {
+        self.gpu.as_ref().map(|gpu| gpu.device.clone())
     }
 
     /// Moves layers between the GPU and the RAM if the GPU's room no longer matches
@@ -2106,7 +2119,7 @@ impl Adjuster {
                 disk: self.disk_budget(),
                 disk_work: self.disk_work(layout, footprint),
                 reserve: seen.reserve,
-                gpu: self.gpu_room(),
+                gpu: self.gpu_room(layout),
             },
         );
         match change {
@@ -2224,7 +2237,7 @@ impl Adjuster {
         let (old, gpu, at) = (current(&self.shared), self.gpu_device(), placement.clone());
         let runner = self.disk_runner.clone();
         let built = tokio::task::spawn_blocking(move || {
-            let held = build_held(&*tensors, &layout, (&want, &at), &gpu, &old, None)?;
+            let held = build_held(&*tensors, &layout, (&want, &at), gpu.as_ref(), &old, None)?;
             drop(old);
             let micros = if moved {
                 // Not cancellable on purpose: `rebuild` runs inline on the adjuster's
@@ -2355,9 +2368,10 @@ impl Adjuster {
                     Err(e) => warn!("could not time the layers: {e:#}"),
                 }
                 self.swap(held, &want).await;
+                // Before the announcement, which says which layers run on the GPU.
+                self.placement = ours.placement;
                 self.announce(&want);
                 self.mine = want;
-                self.placement = ours.placement;
                 self.grow_due = None;
                 self.evict(BTreeSet::new()).await;
                 self.measure().await;
@@ -2728,7 +2742,7 @@ impl Adjuster {
         // work loop only forgets the sessions that went through a tramo that changed.
         let runner = self.disk_runner.clone();
         let built = tokio::task::spawn_blocking(move || {
-            let held = build_held(&*tensors, &layout, (&ram, &at), &gpu, &old, None)?;
+            let held = build_held(&*tensors, &layout, (&ram, &at), gpu.as_ref(), &old, None)?;
             runner.with_disk(held, &layout, &ram.disk)
         })
         .await;
@@ -4428,6 +4442,11 @@ mod tests {
             heard: &[(PeerId, Holdings)],
             gpu: Option<Arc<Dial>>,
         ) -> Self {
+            let gpu = gpu.map(|meter| GpuSide {
+                device: Device::Cpu,
+                meter,
+                dense_only: false,
+            });
             Self::start_with_disk(dir, manifest, free, timing, tensors, heard, gpu, true, true)
                 .await
         }
@@ -4443,7 +4462,7 @@ mod tests {
             timing: Timing,
             tensors: Option<Arc<dyn Tensors>>,
             heard: &[(PeerId, Holdings)],
-            gpu: Option<Arc<Dial>>,
+            gpu: Option<GpuSide>,
             disk_ok: bool,
             download: bool,
         ) -> Self {
@@ -4475,10 +4494,7 @@ mod tests {
                     ..Served::from_store(manifest, store, download)
                 },
                 meter: dial.clone(),
-                gpu: gpu.map(|meter| GpuSide {
-                    device: Device::Cpu,
-                    meter,
-                }),
+                gpu,
                 timing,
                 watch: Some(watch),
                 ladder: None,
@@ -4543,6 +4559,11 @@ mod tests {
         /// The layers of each part of its trunk, as its work loop has them.
         fn trunk_parts(&self) -> Vec<Range<usize>> {
             current(&self.worker.shared).trunk_parts()
+        }
+
+        /// The layers it says run on its GPU: with their experts, and without.
+        fn own_gpu(&self) -> (Vec<Range<u32>>, Vec<Range<u32>>) {
+            lock(&self.worker.peers).own_gpu()
         }
 
         /// Whether an expert of its trunk stays in RAM, as its work loop has it.
@@ -5395,7 +5416,7 @@ mod tests {
         worker.ask(b, 1, 0, 2000).await.unwrap();
         worker.ask(b, 2, 0, 600).await.unwrap();
         let held = worker.caches().await.held;
-        assert_eq!(held, 19 * granule);
+        assert_eq!(held, 21 * granule); // grown a chunk of positions at a time
 
         let dial = Arc::new(Dial::default());
         dial.free.store(1 << 30, Ordering::Relaxed);
@@ -5597,6 +5618,7 @@ mod tests {
             gpu: gpu.map(|meter| GpuSide {
                 device: Device::Cpu,
                 meter,
+                dense_only: false,
             }),
             timing: Timing {
                 ladder: waits,
@@ -6241,15 +6263,7 @@ mod tests {
         assert_eq!(placement.cpu, 0..layout.layers);
         let config = ModelConfig::read(&path).unwrap();
         let old = Held::helper(ExpertBank::default(), config.hidden_size);
-        let held = build_held(
-            &store,
-            &layout,
-            (&all, &placement),
-            &Device::Cpu,
-            &old,
-            None,
-        )
-        .unwrap();
+        let held = build_held(&store, &layout, (&all, &placement), None, &old, None).unwrap();
         assert_eq!(held.trunk.len(), 1);
 
         let load = |spec: StageSpec| {
@@ -6481,7 +6495,7 @@ mod tests {
     fn gpu_for(pieces: u64) -> Arc<Dial> {
         let dial = Arc::new(Dial::default());
         let weights = 1.0 - memory::CACHE_RESERVE;
-        let free = (pieces * 6 / 5) as f64 / memory::SHARE / weights;
+        let free = (pieces * 6 / 5) as f64 / memory::shares().gpu_fraction() / weights;
         dial.free.store(free as u64 + 2, Ordering::Relaxed);
         dial
     }
@@ -6972,6 +6986,7 @@ mod tests {
         let side = GpuSide {
             device: Device::Cpu,
             meter: dial.clone(),
+            dense_only: false,
         };
         let gpu = GpuMemory::new(side, &Hysteresis::new());
         let read = (1u64 << 30, 1u64 << 28);
@@ -6988,6 +7003,7 @@ mod tests {
         let side = GpuSide {
             device: Device::Cpu,
             meter: dial.clone(),
+            dense_only: false,
         };
         let mut gpu = GpuMemory::new(side, &Hysteresis::new());
         let gb = 1u64 << 30;
@@ -7080,6 +7096,138 @@ mod tests {
         assert_eq!(n.next().await, Step::Announced(grown));
     }
 
+    /// A ggml (Vulkan) GPU as `auto_gpu` stands one up: its own memory, candle's device
+    /// the CPU, and only a dense trunk runs there.
+    fn vulkan(meter: Arc<Dial>) -> GpuSide {
+        GpuSide {
+            device: Device::Cpu,
+            meter,
+            dense_only: true,
+        }
+    }
+
+    /// An automatic node with a Vulkan GPU and `free` RAM, disk after `disk_after`.
+    async fn start_on_vulkan(
+        dir: &tempfile::TempDir,
+        manifest: &'static Manifest,
+        free: u64,
+        gpu: Arc<Dial>,
+        disk_after: Duration,
+    ) -> DiskNode {
+        let timing = Timing {
+            disk_after,
+            ..quick()
+        };
+        DiskNode::start_with_disk(
+            dir,
+            manifest,
+            free,
+            timing,
+            None,
+            &[],
+            Some(vulkan(gpu)),
+            true,
+            true,
+        )
+        .await
+    }
+
+    /// Issue #182: a Vulkan GPU with room for the whole trunk takes it all, though the
+    /// RAM has room for less than one layer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_vulkan_gpu_with_room_takes_the_whole_trunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest, layout) = dense_online(&dir, 4);
+        let layer = choose::layer_bytes(&layout, 0..1);
+        let gpu = gpu_for(layer * 9 / 2);
+        let mut n =
+            start_on_vulkan(&dir, manifest, free_for_dense(layer / 2), gpu, DISK_AFTER).await;
+        let Step::Swapped(grown) = n.next().await else {
+            panic!("it grows");
+        };
+        assert_eq!(grown.tramos, whole(&layout).tramos, "{grown:?}");
+        assert_eq!(n.next().await, Step::Announced(grown));
+        assert_eq!(n.trunk_parts(), vec![0..4]);
+        assert_eq!(n.own_gpu(), (vec![0..4], vec![]));
+        assert!(n.runs_from_disk().is_empty());
+    }
+
+    /// Issue #182: with a Vulkan GPU short of memory, the first layers go to the GPU,
+    /// the next to the RAM.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_short_vulkan_gpu_takes_the_first_layers_and_the_ram_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest, layout) = dense_online(&dir, 4);
+        let layer = choose::layer_bytes(&layout, 0..1);
+        let (free, gpu) = (free_for_dense(layer * 7 / 4), gpu_for(layer * 3 / 2));
+        let mut n = start_on_vulkan(&dir, manifest, free, gpu, DISK_AFTER).await;
+        let Step::Swapped(grown) = n.next().await else {
+            panic!("it grows");
+        };
+        assert_eq!(choose::bytes(&layout, &grown), 2 * layer, "{grown:?}");
+        let t = grown.tramos[0].layers.start;
+        // The GPU layers are published with the announcement, which follows the swap.
+        assert_eq!(n.next().await, Step::Announced(grown));
+        assert_eq!(n.own_gpu(), (vec![t..t + 1], vec![]));
+        let t = t as usize;
+        assert_eq!(n.trunk_parts(), vec![t..t + 1, t + 1..t + 2]);
+    }
+
+    /// Issue #182: the GPU and the RAM both short, the layers neither holds run from
+    /// disk: GPU first, then RAM, then disk. A Vulkan GPU with room for one layer takes
+    /// the first; the RAM, with room for one layer and running one from disk, holds the
+    /// second and runs the other two from disk. Counted in RAM, as before the GPU had a
+    /// side, both layers left no room for the disk.
+    #[test]
+    fn short_vulkan_and_ram_leave_the_rest_to_the_disk() {
+        let layout = dense_layout(4);
+        let layer = choose::layer_bytes(&layout, 0..1);
+        let mut gpu = GpuMemory::new(vulkan(Arc::new(Dial::default())), &Hysteresis::new());
+        gpu.room = layer * 3 / 2;
+        let mine = holding(vec![tramo(0..2, true, 0..0)]);
+        let placement = Placement::of(&layout, &mine, gpu.room_for(&layout));
+        assert_eq!(placement.gpu, 0..1);
+        assert_eq!(placement.cpu, 1..2);
+        let footprint = Footprint::new(1000, false);
+        let disk = [2..4];
+        let need = layer + choose::disk_work_bytes(&layout, 2..4);
+        let target = footprint.baseline + footprint.real(need) + 1 + chunk_cache(&layout, &disk[0]);
+        let on_gpu = placement.gpu_bytes(&layout, &mine);
+        assert!(runs_beside(
+            &layout,
+            footprint,
+            target,
+            (&mine, on_gpu),
+            &disk,
+            0
+        ));
+        assert!(!runs_beside(
+            &layout,
+            footprint,
+            target,
+            (&mine, 0),
+            &disk,
+            0
+        ));
+    }
+
+    /// Issue #182: a model the ggml trunk cannot run (here with experts) keeps every
+    /// layer off a Vulkan GPU, whatever room it has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_vulkan_gpu_takes_no_layer_of_a_model_with_experts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let layout = tiny_layout();
+        let layer = choose::layer_bytes(&layout, 0..1);
+        let gpu = gpu_for(layer * 4);
+        let mut n = start_on_vulkan(&dir, manifest, free_for(layer * 5 / 4), gpu, DISK_AFTER).await;
+        let Step::Swapped(grown) = n.next().await else {
+            panic!("it grows");
+        };
+        assert_eq!(choose::bytes(&layout, &grown), layer, "{grown:?}");
+        assert_eq!(n.own_gpu(), (vec![], vec![]));
+    }
+
     /// A node with two trunk parts and the experts of both in `extra` answers the same
     /// bits as one whose single part holds all the experts: on the CPU it is one and
     /// the same calculation.
@@ -7152,9 +7300,10 @@ mod tests {
         assert_eq!(n.next().await, Step::Announced(all.clone()));
         assert_eq!(n.trunk_parts(), vec![0..2, 2..4]);
 
-        // Over its target by more than a layer there: its room is less than one.
+        // Over its target by more than a layer there (it keeps only a tenth of the GPU
+        // free, so that takes over ten layers): its room is less than one.
         gpu.free.store(0, Ordering::Relaxed);
-        gpu.own.store(5 * layer, Ordering::Relaxed);
+        gpu.own.store(20 * layer, Ordering::Relaxed);
         assert_eq!(n.next().await, Step::Swapped(all.clone()));
         assert_eq!(n.trunk_parts(), vec![0..4]);
         assert_eq!(n.next().await, Step::Announced(all.clone()));
@@ -7219,7 +7368,7 @@ mod tests {
         let heard = heard_from(&addr, node.peer_id(), |h| h.offer > 0).await;
         let ram = Footprint::new(1000, false).piece_budget(memory::target(ROOMY, 1000), 0);
         // Its weights may take what the reserve for caches leaves of its target there.
-        let target = Hysteresis::new().for_gpu().target(12 * OFFER_UNIT, 0);
+        let target = quick().hysteresis.for_gpu().target(12 * OFFER_UNIT, 0);
         let weights = (target as f64 * (1.0 - memory::CACHE_RESERVE)) as u64;
         let on_gpu = Footprint::on_gpu(0).room(weights, 0, 0);
         assert_eq!(heard.offer, offer_units(ram + on_gpu));

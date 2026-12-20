@@ -150,7 +150,7 @@ impl Order {
     }
 
     /// Whether this is an order of the model screens: the API only takes those from
-    /// the panel's own origin.
+    /// the panel (its origin and the installation's local token).
     pub fn is_for_the_models(&self) -> bool {
         matches!(self, Self::Choose(_) | Self::Download(_) | Self::Delete(_))
     }
@@ -159,14 +159,21 @@ impl Order {
 const NO_ANSWER: &str = "the API did not answer";
 
 /// Sends `order`: the agent it created or changed, or why not (the API's own
-/// message, or "the API did not answer").
-pub fn send(agent: &ureq::Agent, api: &str, order: &Order) -> Result<Agent, String> {
+/// message, or "the API did not answer"). The model orders go as the panel, with
+/// `local_token`.
+pub fn send(
+    agent: &ureq::Agent,
+    api: &str,
+    order: &Order,
+    local_token: &str,
+) -> Result<Agent, String> {
     let (path, body) = order.request();
     let mut request = agent
         .post(format!("http://{api}{path}"))
         .header("content-type", "application/json");
     if order.is_for_the_models() {
-        request = request.header("origin", iamule_control::PANEL_ORIGIN);
+        request = (request.header("origin", iamule_control::PANEL_ORIGIN))
+            .header(iamule_control::LOCAL_TOKEN_HEADER, local_token);
     }
     let mut response = request
         .send(body.unwrap_or_default())
@@ -187,6 +194,9 @@ mod tests {
     use super::*;
     use crate::agents::Busy;
     use crate::testserver::{http, serve, serve_seen};
+
+    /// The local token of the tests: never the real one.
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]
     fn a_200_with_status_json_is_ok() {
@@ -262,7 +272,7 @@ mod tests {
     fn creating_posts_the_name_and_returns_the_key() {
         let body = r#"{"id":"open-code","name":"Open Code","key":"iam-open-code-00"}"#;
         let (addr, seen) = serve_seen(http("201 Created", body));
-        let made = send(&agent(), &addr, &Order::Create("Open Code".into())).unwrap();
+        let made = send(&agent(), &addr, &Order::Create("Open Code".into()), TOKEN).unwrap();
         assert_eq!(made.key, "iam-open-code-00");
         let request = seen.recv().unwrap();
         assert!(
@@ -279,7 +289,7 @@ mod tests {
             id: "opencode".into(),
             model: "qwen3-4b".into(),
         };
-        send(&agent(), &addr, &order).unwrap();
+        send(&agent(), &addr, &order, TOKEN).unwrap();
         let request = seen.recv().unwrap();
         assert!(
             request.starts_with("POST /api/agents/opencode/model "),
@@ -291,7 +301,7 @@ mod tests {
     #[test]
     fn revoking_posts_to_the_agent() {
         let (addr, seen) = serve_seen(http("200 OK", r#"{"id":"opencode","revoked":true}"#));
-        let revoked = send(&agent(), &addr, &Order::Revoke("opencode".into())).unwrap();
+        let revoked = send(&agent(), &addr, &Order::Revoke("opencode".into()), TOKEN).unwrap();
         assert!(revoked.revoked);
         let request = seen.recv().unwrap();
         assert!(
@@ -304,13 +314,13 @@ mod tests {
     fn a_refusal_gives_the_message_of_the_api() {
         let refusal = r#"{"error":{"message":"an agent with this name already has access"}}"#;
         let addr = serve(http("409 Conflict", refusal));
-        let why = send(&agent(), &addr, &Order::Create("a".into())).unwrap_err();
+        let why = send(&agent(), &addr, &Order::Create("a".into()), TOKEN).unwrap_err();
         assert_eq!(why, "an agent with this name already has access");
     }
 
     #[test]
     fn no_answer_is_an_error_not_a_panic() {
-        let why = send(&agent(), &closed_port(), &Order::Create("a".into())).unwrap_err();
+        let why = send(&agent(), &closed_port(), &Order::Create("a".into()), TOKEN).unwrap_err();
         assert_eq!(why, "the API did not answer");
     }
 
@@ -343,11 +353,13 @@ mod tests {
             ),
         ] {
             let (addr, seen) = serve_seen(http("200 OK", "{}"));
-            send(&agent(), &addr, &order).unwrap();
+            send(&agent(), &addr, &order, TOKEN).unwrap();
             let request = seen.recv().unwrap();
             assert!(request.starts_with(&format!("POST {path} ")), "{request}");
             let origin = format!("origin: {}", iamule_control::PANEL_ORIGIN);
             assert!(request.to_ascii_lowercase().contains(&origin), "{request}");
+            let token = format!("{}: {TOKEN}", iamule_control::LOCAL_TOKEN_HEADER);
+            assert!(request.to_ascii_lowercase().contains(&token), "{request}");
             assert!(request.ends_with(body), "{request}");
         }
     }
@@ -355,9 +367,10 @@ mod tests {
     #[test]
     fn an_agent_order_carries_no_origin() {
         let (addr, seen) = serve_seen(http("200 OK", r#"{"id":"a","revoked":true}"#));
-        send(&agent(), &addr, &Order::Revoke("a".into())).unwrap();
+        send(&agent(), &addr, &Order::Revoke("a".into()), TOKEN).unwrap();
         let request = seen.recv().unwrap().to_ascii_lowercase();
         assert!(!request.contains("origin:"), "{request}");
+        assert!(!request.contains(TOKEN), "{request}");
     }
 
     #[test]

@@ -19,18 +19,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: read
-        name: The tag must be v<NETWORK_VERSION>, or v<NETWORK_VERSION>-rcN for a trial release
+        name: The tag must be v<version>, or v<version>-rcN for a trial release (the workspace version in Cargo.toml)
         run: |
-          version=$(sed -n 's/.*pub const NETWORK_VERSION.*"\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/p' crates/iamule-net/src/lib.rs)
+          version=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/p' Cargo.toml | head -n 1)
           if [ -z "$version" ]; then
-            echo "NETWORK_VERSION was not found." >&2
+            echo "The workspace version was not found in Cargo.toml." >&2
             exit 1
           fi
           case "$GITHUB_REF_NAME" in
             "v$version") prerelease=false ;;
             "v$version"-rc[0-9]*) prerelease=true ;;
             *)
-              echo "Tag $GITHUB_REF_NAME does not match NETWORK_VERSION $version: expected v$version or v$version-rcN." >&2
+              echo "Tag $GITHUB_REF_NAME does not match the version $version in Cargo.toml: expected v$version or v$version-rcN." >&2
               exit 1 ;;
           esac
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -48,7 +48,7 @@ jobs:
         include:
           - { name: linux-x86_64, runner: ubuntu-latest }
           - { name: linux-aarch64, runner: ubuntu-24.04-arm }
-          - { name: macos-arm64, runner: macos-14 }
+          - { name: macos-arm64, runner: macos-latest }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4

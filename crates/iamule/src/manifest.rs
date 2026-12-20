@@ -103,7 +103,7 @@ fn is_gguf(format: &SourceFormat) -> bool {
     *format == SourceFormat::Gguf
 }
 
-fn is_sha256_hex(s: &str) -> bool {
+pub(crate) fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

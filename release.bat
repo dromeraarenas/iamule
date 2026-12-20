@@ -14,6 +14,9 @@ if defined RUSTFLAGS (
   echo RUSTFLAGS is set: the release must be built for baseline x86-64.
   exit /b 1
 )
+rem The update test's local server and throwaway key must never reach a release.
+if defined IAMULE_UPDATE_TEST_ORIGIN goto :update_test
+if defined IAMULE_UPDATE_TEST_KEY goto :update_test
 
 call "%~dp0build-cuda.bat"
 if errorlevel 1 (
@@ -53,17 +56,22 @@ if errorlevel 1 exit /b 1
 copy /y packaging\windows\uninstall.ps1 dist\uninstall.ps1 >nul
 if errorlevel 1 exit /b 1
 
-for /f %%v in ('powershell -NoProfile -Command "(Select-String -Path crates\iamule-net\src\lib.rs -Pattern 'pub const NETWORK_VERSION.*?([0-9]+[.][0-9]+[.][0-9]+)').Matches[0].Groups[1].Value"') do set "VERSION=%%v"
+for /f %%v in ('powershell -NoProfile -Command "(Select-String -Path Cargo.toml -Pattern '^version = ')[0].Line -replace '[^0-9.]',''"') do set "VERSION=%%v"
 if not defined VERSION (
-  echo NETWORK_VERSION was not found.
+  echo The workspace version was not found in Cargo.toml.
   exit /b 1
 )
 set "ZIP=dist\iamule-%VERSION%-windows-x64.zip"
 rem bsdtar: Compress-Archive is far too slow with ~900 MB of DLLs.
 tar.exe -a -c -f "%ZIP%" -C dist iamule.exe iamule-app.exe iamule-cuda12.exe install.cmd install.ps1 uninstall.ps1 cuda ggml
 if errorlevel 1 exit /b 1
-rem SHA256SUMS: one line per zip, as sha256sum prints it ("<hash>  <name>").
-powershell -NoProfile -Command "Get-ChildItem dist\*.zip | ForEach-Object { '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name } | Set-Content -Encoding ascii dist\SHA256SUMS"
+rem SHA256SUMS: one line per zip, as sha256sum prints it ("<hash>  <name>"), in LF.
+powershell -NoProfile -Command "$lines = Get-ChildItem dist\*.zip | ForEach-Object { '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name }; [IO.File]::WriteAllText('dist\SHA256SUMS', (($lines -join [char]10) + [char]10), [Text.UTF8Encoding]::new($false))"
 if errorlevel 1 exit /b 1
 for /f %%i in ('powershell -NoProfile -Command "(Get-Item '%ZIP%').Length"') do echo Size: %%i bytes
 echo Ready: %ZIP%
+exit /b 0
+
+:update_test
+echo IAMULE_UPDATE_TEST_ORIGIN or IAMULE_UPDATE_TEST_KEY is set: a release must check updates against GitHub and the release key.
+exit /b 1

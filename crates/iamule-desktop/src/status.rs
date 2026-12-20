@@ -28,6 +28,30 @@ pub struct Status {
     pub network: Vec<NetworkModel>,
     pub votes: Vec<Vote>,
     pub models_dir: Option<ModelsDirView>,
+    pub versions: Versions,
+}
+
+/// The node's versions: the network's, a newer network seen about, and a newer app
+/// version a node about announces (a hint to look for an update sooner).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Versions {
+    pub network: String,
+    pub newer_network: Option<String>,
+    pub newer_app: Option<String>,
+}
+
+impl Status {
+    /// Whether this node is taking pieces or loading a model: a question now may be
+    /// refused for lack of memory that the load is about to settle.
+    pub fn loading(&self) -> bool {
+        let taking = self.nodes.local.layers.iter().any(|l| !l.taking.is_empty());
+        let loading = (self.network.iter())
+            .filter(|m| m.state == NetworkState::Loading)
+            .flat_map(|m| &m.nodes)
+            .any(|n| n.local && !n.loading.is_empty());
+        taking || loading
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -168,4 +192,31 @@ pub struct Vote {
     pub model: String,
     pub offer: Memory,
     pub accepts: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!("../tests/fixtures/status.json")).unwrap()
+    }
+
+    #[test]
+    fn a_node_taking_pieces_or_a_loading_model_is_loading() {
+        let status: Status = serde_json::from_value(fixture()).unwrap();
+        assert!(!status.loading());
+
+        let mut json = fixture();
+        json["nodes"]["local"]["layers"] = serde_json::json!([{"model": "m", "taking": ["blk.0"]}]);
+        assert!(serde_json::from_value::<Status>(json).unwrap().loading());
+
+        let mut json = fixture();
+        json["nodes"]["local"]["layers"] = serde_json::json!([]);
+        json["network"] = serde_json::json!([{
+            "name": "m", "state": "loading",
+            "nodes": [{"local": true, "loading": [[0, 4]]}],
+        }]);
+        assert!(serde_json::from_value::<Status>(json).unwrap().loading());
+    }
 }

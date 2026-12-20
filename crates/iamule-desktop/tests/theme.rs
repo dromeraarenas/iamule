@@ -8,7 +8,11 @@ use slint::{Color, ComponentHandle};
 
 fn window() -> iamule_desktop::AppWindow {
     i_slint_backend_testing::init_no_event_loop();
-    iamule_desktop::AppWindow::new().expect("the window is built")
+    // The strings these tests look for are Spanish.
+    let window = iamule_desktop::AppWindow::new().expect("the window is built");
+    // After the window: building it picks the system's language.
+    iamule_desktop::i18n::select("es");
+    window
 }
 
 fn mode(window: &iamule_desktop::AppWindow, value: &str) {
@@ -176,6 +180,31 @@ fn accent_on_text_buttons_meets_aa() {
             "on-accent on accent in {mode_name} mode falls below AA"
         );
     }
+}
+
+#[test]
+fn every_scrolling_list_leaves_room_for_its_scrollbar() {
+    let mut files = Vec::new();
+    collect_slint_files(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("ui"),
+        &mut files,
+    );
+    let mut lacking = Vec::new();
+    for path in files {
+        if path.file_name().is_some_and(|name| name == "theme.slint") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).expect("the file is readable");
+        let lists = text.matches("ScrollView {").count() + text.matches("ListView {").count();
+        let margins = text.matches("Theme.scrollbar").count();
+        if lists != margins {
+            lacking.push(format!(
+                "{}: {lists} lists, {margins} margins",
+                path.display()
+            ));
+        }
+    }
+    assert!(lacking.is_empty(), "{}", lacking.join("\n"));
 }
 
 #[test]

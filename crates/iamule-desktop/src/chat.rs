@@ -1,6 +1,7 @@
 //! The chat request to the node's API and the reading of its streamed answer.
 //!
-//! The app asks as the panel does (its `Origin`): the API then treats the chat as the
+//! The app asks as the panel does (its `Origin` and the installation's local token):
+//! the API then treats the chat as the
 //! person's own, with no key, no entry in the agents' activity and `iamule.notice` events.
 
 use std::io::{BufRead, BufReader, Read};
@@ -10,13 +11,23 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::chats::{Message, Usage};
+use crate::search;
 
 /// Tokens an answer may take. Without a limit the node reserves the whole context
 /// of the model for the turn, more memory than a small PC frees.
 pub const MAX_TOKENS: u32 = 1024;
 
-const NO_ANSWER: &str = "the API did not answer";
-const CUT_OFF: &str = "the answer was cut off";
+pub(crate) const NO_ANSWER: &str = "the API did not answer";
+/// Texts a node or the API gives when it refuses a turn only because it is still
+/// starting (see `admission.rs`, `coordinate.rs` and `api.rs` of the `iamule` crate;
+/// `no-room-memory` is `NO_ROOM_MEMORY` of `iamule-net/src/protocol.rs`).
+pub(crate) const STARTING: [&str; 4] = [
+    "the API is still starting",
+    "no-room-memory",
+    "this PC has ",
+    "no node is connected yet",
+];
+pub(crate) const CUT_OFF: &str = "the answer was cut off";
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 
@@ -27,6 +38,8 @@ pub struct Request {
     pub messages: Vec<Message>,
     /// The id of the chat: the nodes reuse the cache of a conversation they know.
     pub conversation: u64,
+    /// The system message of the chat; empty for none.
+    pub system: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,11 +55,48 @@ pub enum Event {
     Done,
 }
 
-/// The JSON body of `request`: `stream: true`, `max_tokens: MAX_TOKENS`.
+/// Whether `why` (a `Failed` text) is a refusal that goes away once the node has loaded
+/// the model, so the app waits and asks again instead of failing.
+pub fn loading(why: &str) -> bool {
+    why == NO_ANSWER || STARTING.iter().any(|prefix| why.starts_with(prefix))
+}
+
+/// What the model is told at the start of a chat: where it is, which model it is and,
+/// if the person allows it, which PC it runs on and, if they allow it, the web search
+/// tool. English: it is for the model.
+pub fn system_prompt(model: Option<&str>, hardware: Option<&str>, search: bool) -> String {
+    let model = model.map_or_else(
+        || "The model answering is chosen automatically by IAMule.".to_string(),
+        |id| format!("The model answering is {id}."),
+    );
+    let mut prompt = format!(
+        "You are the assistant in the chat of IAMule, a peer-to-peer network that runs open AI \
+         models on the PCs of the people who share them. {model} Answer in the language the \
+         person writes in."
+    );
+    if let Some(hardware) = hardware {
+        prompt.push_str(&format!(" This PC: {hardware}."));
+    }
+    if search {
+        prompt.push_str(&search::tool_prompt());
+    }
+    prompt
+}
+
+/// The JSON body of `request`: `stream: true`, `max_tokens: MAX_TOKENS`. A saved search
+/// goes as the call the model made and the results it got, in plain turns: the API does
+/// not write `tools` into the template, so the text is the same for every model.
 pub fn body(request: &Request) -> String {
-    let messages: Vec<Value> = (request.messages.iter())
-        .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
-        .collect();
+    let system = (!request.system.is_empty())
+        .then(|| serde_json::json!({ "role": "system", "content": request.system }));
+    let turns = request.messages.iter().flat_map(|m| match &m.search {
+        Some(found) => vec![
+            serde_json::json!({ "role": "assistant", "content": search::call_text(&found.query) }),
+            serde_json::json!({ "role": "user", "content": search::tool_response(found) }),
+        ],
+        _ => vec![serde_json::json!({ "role": m.role, "content": m.content })],
+    });
+    let messages: Vec<Value> = system.into_iter().chain(turns).collect();
     serde_json::json!({
         "model": request.model,
         "messages": messages,
@@ -147,6 +197,7 @@ fn http() -> ureq::Agent {
 pub fn stream(
     api: &str,
     origin: &str,
+    local_token: &str,
     request: &Request,
     cancel: &AtomicBool,
     on: &mut dyn FnMut(Event),
@@ -154,6 +205,7 @@ pub fn stream(
     let sent = (http().post(format!("http://{api}/v1/chat/completions")))
         .header("content-type", "application/json")
         .header("origin", origin)
+        .header(iamule_control::LOCAL_TOKEN_HEADER, local_token)
         .send(body(request));
     let Ok(mut response) = sent else {
         return on(Event::Failed(NO_ANSWER.into()));
@@ -209,6 +261,8 @@ mod tests {
 
     const CHUNK: &str = r#"data: {"model":"qwen3-4b","choices":[{"index":0,"delta":{"content":"Mad"},"finish_reason":null}]}"#;
     const PANEL: &str = "http://127.0.0.1:4666";
+    /// The local token of the tests: never the real one.
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn request() -> Request {
         Request {
@@ -217,15 +271,19 @@ mod tests {
                 role: "user".into(),
                 content: "hi".into(),
                 model: String::new(),
+                ..Message::default()
             }],
             conversation: 1765000000000,
+            system: String::new(),
         }
     }
 
     fn events_of(addr: &str) -> Vec<Event> {
         let mut events = Vec::new();
         let cancel = AtomicBool::new(false);
-        stream(addr, PANEL, &request(), &cancel, &mut |e| events.push(e));
+        stream(addr, PANEL, TOKEN, &request(), &cancel, &mut |e| {
+            events.push(e)
+        });
         events
     }
 
@@ -234,6 +292,90 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
         );
         Box::leak(text.into_boxed_str())
+    }
+
+    #[test]
+    fn the_system_message_goes_first_and_only_if_there_is_one() {
+        let mut request = request();
+        let first: Value = serde_json::from_str(&body(&request)).unwrap();
+        assert_eq!(first["messages"][0]["role"], "user");
+        request.system = "You are IAMule.".into();
+        let body: Value = serde_json::from_str(&body(&request)).unwrap();
+        assert_eq!(
+            body["messages"][0],
+            serde_json::json!({"role": "system", "content": "You are IAMule."})
+        );
+        assert_eq!(body["messages"][1]["role"], "user");
+    }
+
+    #[test]
+    fn the_system_prompt_says_iamule_the_model_and_the_hardware_only_if_given() {
+        let fixed = system_prompt(Some("qwen3-4b"), None, false);
+        assert!(fixed.contains("IAMule") && fixed.contains("qwen3-4b"));
+        assert!(!fixed.contains("This PC"));
+        assert!(system_prompt(None, None, false).contains("chosen automatically"));
+        let pc = "Windows 11, CPU X (8 threads), 15.9 GiB RAM";
+        assert!(system_prompt(None, Some(pc), false).contains(&format!("This PC: {pc}")));
+    }
+
+    #[test]
+    fn the_system_prompt_offers_the_search_only_if_asked() {
+        assert!(!system_prompt(None, None, false).contains(search::TOOL_MARK));
+        assert!(!system_prompt(None, None, false).contains("web_search"));
+        let with = system_prompt(Some("qwen3-4b"), None, true);
+        assert!(with.starts_with(&system_prompt(Some("qwen3-4b"), None, false)));
+        assert!(with.ends_with(&search::tool_prompt()));
+    }
+
+    #[test]
+    fn a_saved_search_is_sent_as_the_call_and_its_results() {
+        use crate::chats::{Search, Source};
+        let mut request = request();
+        let found = Search {
+            query: "iamule".into(),
+            sources: vec![Source {
+                title: "T".into(),
+                url: "https://example.org/".into(),
+                snippet: "s".into(),
+            }],
+        };
+        request.messages.push(Message {
+            role: "search".into(),
+            search: Some(found.clone()),
+            ..Message::default()
+        });
+        request.messages.push(Message {
+            role: "assistant".into(),
+            content: "ok".into(),
+            ..Message::default()
+        });
+        let body: Value = serde_json::from_str(&body(&request)).unwrap();
+        let sent = body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "user", "assistant"]);
+        assert_eq!(sent[1]["content"], search::call_text("iamule"));
+        assert_eq!(sent[2]["content"], search::tool_response(&found));
+        assert!(body.get("tools").is_none());
+    }
+
+    #[test]
+    fn startup_refusals_are_loading_and_real_failures_are_not() {
+        for why in [
+            "the API is still starting; try again shortly",
+            "no-room-memory: the turn needs 943718400 bytes of cache and this node can free 0",
+            "this PC has 1.2 GiB free, and coordinating qwen3-4b takes 2.5 GiB or more",
+            "no node is connected yet: start `iamule` on a machine that runs qwen3-4b",
+            "the API did not answer",
+        ] {
+            assert!(loading(why), "{why}");
+        }
+        for why in [
+            "This model's maximum context length is 40960 tokens.",
+            "no-room-quota: the turn needs 5 bytes more",
+            "the answer was cut off",
+        ] {
+            assert!(!loading(why), "{why}");
+        }
     }
 
     #[test]
@@ -327,13 +469,17 @@ mod tests {
     }
 
     #[test]
-    fn the_request_carries_the_panel_origin_and_no_key() {
+    fn the_request_carries_the_panel_origin_and_token_and_no_key() {
         let (addr, seen) = serve_seen(sse("data: [DONE]\n\n"));
         events_of(&addr);
         let request = seen.recv().unwrap().to_lowercase();
         assert!(request.starts_with("post /v1/chat/completions http/1.1"));
         assert!(
             request.contains("origin: http://127.0.0.1:4666"),
+            "{request}"
+        );
+        assert!(
+            request.contains(&format!("x-iamule-local: {TOKEN}")),
             "{request}"
         );
         assert!(!request.contains("authorization"), "{request}");
@@ -377,7 +523,9 @@ mod tests {
         let (addr, _) = serve_seen(sse(&format!("{CHUNK}\n\ndata: [DONE]\n\n")));
         let cancel = AtomicBool::new(true);
         let mut events = Vec::new();
-        stream(&addr, PANEL, &request(), &cancel, &mut |e| events.push(e));
+        stream(&addr, PANEL, TOKEN, &request(), &cancel, &mut |e| {
+            events.push(e)
+        });
         assert!(events.is_empty(), "{events:?}");
     }
 

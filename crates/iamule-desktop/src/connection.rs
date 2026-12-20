@@ -4,6 +4,8 @@
 
 use std::time::Duration;
 
+use crate::i18n::{tr, tr_n};
+
 /// How long the node is taken to look for nodes on the local network (mDNS announces no end).
 pub const LAN_SEARCH: Duration = Duration::from_secs(8);
 
@@ -25,6 +27,16 @@ impl NodeFacts {
                 .then(|| status["public_dht"]["searches"].as_u64().unwrap_or(0)),
         }
     }
+
+    /// The peers as the API counts them (the "Pares" row of the Home card), when it has
+    /// answered. The status file also lists links that serve nothing (a bootstrap node),
+    /// so the two figures can differ; the connection says what the row says.
+    pub fn counting(self, api_peers: Option<usize>) -> Self {
+        Self {
+            peers: api_peers.unwrap_or(self.peers),
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,13 +52,12 @@ pub enum Connection {
 impl Connection {
     pub fn text(self) -> String {
         match self {
-            Self::Stopped => "Nodo parado".into(),
-            Self::Starting => "Arrancando el nodo…".into(),
-            Self::SearchingLan => "Buscando nodos en la red local…".into(),
-            Self::SearchingDht => "Buscando en internet (DHT)…".into(),
-            Self::Alone => "Solo este PC".into(),
-            Self::Connected(1) => "Conectado a 1 nodo".into(),
-            Self::Connected(peers) => format!("Conectado a {peers} nodos"),
+            Self::Stopped => tr("Node stopped"),
+            Self::Starting => tr("Starting the node…"),
+            Self::SearchingLan => tr("Looking for nodes on the local network…"),
+            Self::SearchingDht => tr("Looking on the internet (DHT)…"),
+            Self::Alone => tr("No peers connected"),
+            Self::Connected(peers) => tr_n("{} peer connected", "{} peers connected", peers as u64),
         }
     }
 
@@ -138,15 +149,36 @@ mod tests {
     }
 
     #[test]
+    fn the_connection_counts_the_peers_the_api_counts() {
+        // The file lists one link (a bootstrap node) but the API sees no peer serving:
+        // "Pares 0" and the connection must agree.
+        let file = NodeFacts::from_json(&json!({"public_dht": {"searches": 1}, "peers": [{}]}));
+        assert_eq!(file.peers, 1);
+        assert_eq!(
+            connection(true, Some(file.counting(Some(0))), LONG),
+            Connection::Alone
+        );
+        assert_eq!(
+            connection(true, Some(file.counting(Some(2))), LONG),
+            Connection::Connected(2)
+        );
+        // Before the API answers, the file is all there is.
+        assert_eq!(
+            connection(true, Some(file.counting(None)), LONG),
+            Connection::Connected(1)
+        );
+    }
+
+    #[test]
     fn every_step_has_its_text() {
         let texts = [
             (Connection::Stopped, "Nodo parado"),
             (Connection::Starting, "Arrancando el nodo…"),
             (Connection::SearchingLan, "Buscando nodos en la red local…"),
             (Connection::SearchingDht, "Buscando en internet (DHT)…"),
-            (Connection::Alone, "Solo este PC"),
-            (Connection::Connected(1), "Conectado a 1 nodo"),
-            (Connection::Connected(4), "Conectado a 4 nodos"),
+            (Connection::Alone, "Sin pares conectados"),
+            (Connection::Connected(1), "1 par conectado"),
+            (Connection::Connected(4), "4 pares conectados"),
         ];
         for (step, text) in texts {
             assert_eq!(step.text(), text);

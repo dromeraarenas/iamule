@@ -33,8 +33,11 @@ pub const MAX_PIECE_CHUNK: usize = 16 << 20;
 const MAX_KEY_BYTES: usize = 32;
 /// Tag and length before the body of a response.
 const RESPONSE_HEADER: usize = 5;
-/// The largest message either way.
+/// The largest response.
 const MAX_MESSAGE_BYTES: usize = MAX_PIECE_CHUNK + RESPONSE_HEADER;
+/// The largest request, well above a valid one (model name, key, offset and
+/// length: about 300 bytes).
+const MAX_REQUEST_BYTES: usize = 512;
 
 /// Error message: the node does not have that piece.
 pub const PIECE_NOT_STORED: &str = "piece-not-stored";
@@ -97,7 +100,7 @@ impl request_response::Codec for PiecesCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
-        let buf = read_frame(io, MAX_MESSAGE_BYTES).await?;
+        let buf = read_frame(io, MAX_REQUEST_BYTES).await?;
         let mut r = Reader(&buf);
         let model = r.model()?;
         let key_len = r.u8()? as usize;
@@ -264,6 +267,21 @@ mod tests {
             assert!(write_req(bad.clone()).await.is_err());
             assert!(read_req(raw_request(&bad)).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_frame_above_the_request_limit_is_refused_unread() {
+        let longest = PieceRequest {
+            model: "m".repeat(crate::protocol::MAX_MODEL_BYTES),
+            key: "k".repeat(MAX_KEY_BYTES),
+            ..request()
+        };
+        assert!(encode_request(&longest).unwrap().len() <= MAX_REQUEST_BYTES);
+        assert!(read_req(raw_request(&longest)).await.is_ok());
+        // Only the length is sent: the codec refuses it before reading on.
+        let claim = (MAX_REQUEST_BYTES as u32 + 1).to_le_bytes().to_vec();
+        let err = read_req(claim).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]

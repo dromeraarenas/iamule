@@ -82,6 +82,12 @@ pub struct PeerTable {
     links: HashMap<PeerId, Link>,
     /// How this node's KV caches stand, once its work loop has said.
     caches: Option<CacheStatus>,
+    /// The newest network version seen on IAMule nodes that are not peers
+    /// because theirs is newer than this one's: time to update.
+    newer_network: Option<String>,
+    /// The newest app version seen on IAMule nodes about, if newer than this one's:
+    /// the app asks GitHub for an update sooner (nothing is downloaded from peers).
+    newer_app: Option<String>,
     /// What this node's ladder says of the network's model ([`render_network`]),
     /// once it has chosen; without it the status works it out from the peers.
     network: Option<String>,
@@ -113,6 +119,8 @@ impl PeerTable {
             reach: None,
             links: HashMap::new(),
             caches: None,
+            newer_network: None,
+            newer_app: None,
             network: None,
             publish: None,
             own: None,
@@ -466,6 +474,21 @@ impl PeerTable {
                     info!(%peer, "peer holds {}", describe(holdings.as_ref()));
                 }
             }
+            NetEvent::OtherNetwork { peer, version } => {
+                let ours = iamule_net::NETWORK_VERSION;
+                if newer_version(version, ours, self.newer_network.as_deref()) {
+                    if announce {
+                        info!(%peer, "a node of network {version} is about: update IAMule to join it");
+                    }
+                    self.newer_network = Some(version.clone());
+                }
+            }
+            NetEvent::OtherApp { version, .. } => {
+                let ours = env!("CARGO_PKG_VERSION");
+                if newer_version(version, ours, self.newer_app.as_deref()) {
+                    self.newer_app = Some(version.clone());
+                }
+            }
             NetEvent::Reachability(reach) => self.reach = Some(reach.clone()),
             NetEvent::Link { peer, link } => {
                 self.links.insert(*peer, link.clone());
@@ -580,6 +603,10 @@ impl PeerTable {
                 "bytes_shared": self.counters.bytes_shared(),
             },
             "turns_whole": self.counters.turns_whole(),
+            "newer_network": self.newer_network,
+            "newer_app": self.newer_app,
+            // Where this node's engine computes, for the API (another process).
+            "gpu": crate::ui_status::engine_gpu(),
             "caches": self.caches.as_ref().map(|caches| json!({
                 "held": caches.held,
                 "memory": caches.cache_memory,
@@ -1073,8 +1100,36 @@ fn same_pieces(a: &Option<Holdings>, b: &Option<Holdings>) -> bool {
     }
 }
 
+/// Whether `version` is newer than `ours` and than `seen`, the newest one noted so
+/// far. Versions are `x.y.z`; anything else is not newer.
+fn newer_version(version: &str, ours: &str, seen: Option<&str>) -> bool {
+    let parse = |v: &str| -> Option<Vec<u32>> {
+        let parts: Option<Vec<u32>> = v.split('.').map(|n| n.parse().ok()).collect();
+        parts.filter(|p| p.len() == 3)
+    };
+    let Some(new) = parse(version) else {
+        return false;
+    };
+    let ours = parse(ours);
+    let seen = seen.and_then(parse);
+    ours.is_some_and(|ours| new > ours) && seen.is_none_or(|seen| new > seen)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_newer_network_is_news() {
+        use super::newer_version;
+        let ours = iamule_net::NETWORK_VERSION;
+        assert!(newer_version("9.0.0", ours, None));
+        assert!(!newer_version(ours, ours, None));
+        assert!(!newer_version("0.1.0", ours, None));
+        assert!(!newer_version("9.0.0", ours, Some("9.1.0")));
+        assert!(newer_version("9.2.0", ours, Some("9.1.0")));
+        assert!(!newer_version("nonsense", ours, None));
+        assert!(!newer_version("9.0.0-rc1", ours, None));
+    }
+
     use super::*;
     use crate::node::tests::hear;
     use iamule_net::{AminoState, OFFER_UNIT};

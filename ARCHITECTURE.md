@@ -6,19 +6,20 @@ IAMule is a Rust workspace (`Cargo.toml`: `members = ["crates/*"]`, `exclude = [
 
 | Crate | Role | Depends on (workspace) |
 |---|---|---|
-| `crates/iamule` (binary `iamule`) | CLI, node, local OpenAI-compatible API, local web panel, model catalogue and piece store. | `iamule-control`, `iamule-model`, `iamule-net`, `iamule-plan` |
+| `crates/iamule` (binary `iamule`) | CLI, node, local OpenAI-compatible API, local web panel, model catalogue and piece store. | `iamule-control`, `iamule-model`, `iamule-net`, `iamule-plan`, `iamule-update` |
 | `crates/iamule-model` | Runs a slice of a quantized transformer (`Stage`) and decodes with it (plain, speculative, prompt lookup, MTP). | `vendor/candle-core` (patched `candle-core 0.11.1`) |
-| `crates/iamule-net` | P2P layer over `libp2p`: transport, discovery, RTT, NAT/relay and request-response protocols; defines `NETWORK_VERSION`. | — |
+| `crates/iamule-net` | P2P layer over `libp2p`: transport, discovery, RTT, NAT/relay and request-response protocols; defines `NETWORK_VERSION` (the network's version, apart from the app's in `Cargo.toml`). | — |
 | `crates/iamule-plan` | Pure planner: cost model and exact search for the fastest peer chain. | — |
 | `crates/iamule-control` | Shared helpers between the web panel and desktop app (state files, mode, child registry, supervisor). No async runtime or networking. | — |
-| `crates/iamule-desktop` (lib `iamule_desktop`, binary `iamule-app`) | Native Slint desktop window and tray icon talking to the node's local API. | `iamule-control` |
+| `crates/iamule-desktop` (lib `iamule_desktop`, binary `iamule-app`) | Native Slint desktop window and tray icon talking to the node's local API. | `iamule-control`, `iamule-update` |
+| `crates/iamule-update` | Updates: asks GitHub for the latest release, downloads it, verifies the minisign (SLH-DSA) signature of `SHA256SUMS` with the compiled-in release key and the archive's SHA-256, extracts it into a per-user private folder and starts the installer in update mode (waiting for it to say it runs). | — |
 | `vendor/candle-core` | `candle-core 0.11.1` patched via `[patch.crates-io]` to ask `cudarc` for `dynamic-loading` so CUDA builds load CUDA DLLs on first use and still start without them. | — |
 
 ## Module map
 
 ### `crates/iamule`
 
-Subcommands (`enum Command` in `crates/iamule/src/main.rs`): `serve` (default), `ask`, `api`, `ui`, `test`, `status`, `models`, `download`, `join`, `bench`, `plan`, and five hidden commands: `manifest`, `seed`, `draft-vocab`, `bundle`, `vulkan-probe`.
+Subcommands (`enum Command` in `crates/iamule/src/main.rs`): `serve` (default), `ask`, `api`, `ui`, `test`, `status`, `models`, `download`, `join`, `bench`, `plan`, `update`, and five hidden commands: `manifest`, `seed`, `draft-vocab`, `bundle`, `vulkan-probe`.
 
 Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/glm-4.7-flash.vocab`.
 
@@ -36,12 +37,14 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
   - `crates/iamule/src/choose.rs`: pure piece-selection logic.
   - `crates/iamule/src/chain.rs`: builds chains of trunks covering every layer (`choose_chain`, `ChainFinder`).
   - `crates/iamule/src/plan.rs`: `iamule plan` CLI command over `iamule-plan`.
+  - `crates/iamule/src/update.rs`: `iamule update` CLI command over `iamule-update`.
   - `crates/iamule/src/memory.rs`: free RAM/disk and memory budgeting rules.
   - `crates/iamule/src/admission.rs`: KV-cache admission and eviction policy.
   - `crates/iamule/src/auto.rs`: automatic node choosing which pieces to hold.
   - `crates/iamule/src/auto/gpu.rs`: GPU placement for automatic nodes.
 - **Node and coordination**
   - `crates/iamule/src/node.rs`: node process serving stage requests across conversations.
+  - `crates/iamule/src/backlog.rs`: what each peer may have waiting on a node (`Backlog`) and the per-peer turns of the stage work (`Fair`).
   - `crates/iamule/src/coordinate.rs`: node coordinator answering client questions.
   - `crates/iamule/src/remote.rs`: target model as seen from the client (embeddings and LM head run locally).
   - `crates/iamule/src/conversation.rs`: client-side conversation state across turns.
@@ -54,6 +57,7 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
   - `crates/iamule/src/asker.rs`: lightweight client asking the network (`Asker::ask`, `Asker::ask_among`).
   - `crates/iamule/src/api.rs`: `iamule api` OpenAI-compatible HTTP server (`run`, `chat_completions`).
   - `crates/iamule/src/router.rs`: picks which ready model Auto routes a request to (`weigh`, `pick`).
+  - `crates/iamule/src/tools.rs`: tool calling: writes tools, calls and results in each family's chat format (`written`) and reads the calls of an answer (`read`, `Watch` while streaming).
   - `crates/iamule/src/agents.rs`: per-agent API keys and access records.
   - `crates/iamule/src/busy.rs`: tracks in-flight and queued requests per agent.
   - `crates/iamule/src/activity.rs`: recent answered requests for the UI activity table.
@@ -155,11 +159,19 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
 - `crates/iamule-control/src/registry.rs`: tracks spawned node/API child processes.
 - `crates/iamule-control/src/supervisor.rs`: starts, finds and stops node and API children.
 
+### `crates/iamule-update`
+
+- `crates/iamule-update/src/lib.rs`: GitHub's latest release, URLs built from the version, download limits, the private work folder, `prepare` (signature first, then the archive hashed as it downloads, then extraction, each update in a folder of its own), `start_installer` (update mode, `running` handshake, out of the app's job object) and the installer's result. The `update-test` feature (end-to-end test only) reads a test server and key when compiling.
+- `crates/iamule-update/src/verify.rs`: minisign signature of `SHA256SUMS`, bound to its release by the trusted comment, and the hash it lists.
+- `crates/iamule-update/src/archive.rs`: `.zip` / `.tar.gz` extraction that refuses entries and links outside the folder, and hard links.
+- `crates/iamule-update/src/version.rs`: `x.y.z` release versions (pre-releases do not count).
+- `crates/iamule-update/fixtures/`: a throwaway test key and what the real `minisign` signed with it.
+
 ### `crates/iamule-desktop`
 
-- Source (`crates/iamule-desktop/src/*.rs`): `lib.rs`, `main.rs`, `agent_config.rs`, `agents.rs`, `bridge.rs`, `chat.rs`, `chats.rs`, `client.rs`, `connection.rs`, `control.rs`, `instance.rs`, `library.rs`, `session.rs`, `settings.rs`, `status.rs`, `testserver.rs`, `view.rs`.
+- Source (`crates/iamule-desktop/src/*.rs`): `lib.rs`, `main.rs`, `agent_config.rs`, `agents.rs`, `bridge.rs`, `chat.rs`, `chats.rs`, `client.rs`, `connection.rs`, `control.rs`, `i18n.rs`, `instance.rs`, `library.rs`, `session.rs`, `settings.rs`, `status.rs`, `testserver.rs`, `update.rs`, `view.rs`; `i18n.rs` reads the gettext catalogues in `lang/` that Slint bundles too.
 - UI (`crates/iamule-desktop/ui/*.slint`): `about`, `agents`, `app`, `chat`, `empty`, `folder_hint`, `home`, `models`, `network`, `settings`, `sidebar`, `simple`, `theme`.
-- Build and tests: `crates/iamule-desktop/build.rs`, `crates/iamule-desktop/tests/{chat_real,exe_icon,icons,opencode_real,theme,ui,ui_settings}.rs`.
+- Build and tests: `crates/iamule-desktop/build.rs`, `crates/iamule-desktop/tests/{catalogues,chat_real,exe_icon,icons,opencode_real,theme,ui,ui_language,ui_settings}.rs`.
 
 ## Request flow
 
@@ -175,12 +187,13 @@ Client / OpenAI API / Desktop app
 
 ## Packaging and build scripts
 
-- `packaging/windows/`: `install.cmd`, `install.ps1`, `uninstall.ps1` and PowerShell E2E/screenshot scripts.
-- `packaging/unix/`: `install.sh`, `uninstall.sh`, `test-install.sh`.
+- `packaging/windows/`: `install.cmd`, `install.ps1` (also `-Update`, the update mode), `uninstall.ps1` and PowerShell E2E/screenshot scripts (`test-update.ps1`: the update against a signed test release on a local server).
+- `packaging/unix/`: `install.sh` (also `--update`), `uninstall.sh`, `test-install.sh`.
 - `packaging/macos/`: `Info.plist`, `make-app.sh`, `uninstall.command`.
 - `packaging/icons/`: `make-icons.ps1` icon generator.
 - `release.bat`: builds the Windows x64 release archive (`iamule`, `iamule-app`, `iamule-cuda12`, `cuda/`, `ggml/`).
 - `release-arm64.bat`: builds the Windows ARM64 CPU-only archive.
+- `sign-release.ps1`: checks every file a published release's `SHA256SUMS` lists (and the Windows zip against the local `dist`), signs the list with the maintainer's minisign key after a typed confirmation and uploads `SHA256SUMS.sig`.
 - `release.sh`: builds the Linux/macOS release archive (CPU-only when `CUDA_PATH` is unset; adds CUDA on Linux x86-64 when set).
 - `build-cuda.bat`: builds `iamule` with `--features cuda` into `target-cuda/` on Windows (needs CUDA Toolkit 12.8).
 - `build-cuda.sh`: Linux x86-64 counterpart of `build-cuda.bat`.

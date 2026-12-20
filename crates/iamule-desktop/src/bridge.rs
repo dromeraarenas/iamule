@@ -9,18 +9,27 @@ use slint::{Model, ModelRc, SharedString, VecModel};
 use crate::agent_config::{self, ConfigKind};
 use crate::agents::{AgentsReply, Entry};
 use crate::client::Fetch;
+use crate::i18n::tr;
 use crate::library::Library;
+use crate::markdown::{self, Block};
 use crate::session::ChatSession;
 use crate::status::Status;
 use crate::view::{self, BusyKind, SegmentKind, StateKind};
 use crate::{
-    ActivityRow, AgentRow, AppWindow, CatalogueRow, ChatMessageRow, ChatRow, KeyValue, ModelRow,
-    NodeRow, PeerRow, SegmentRow, VoteRow,
+    ActivityRow, AgentRow, AppWindow, BlockKind, CatalogueRow, ChatBlock, ChatMessageRow, ChatRow,
+    KeyValue, ModelRow, NodeRow, PeerRow, SegmentRow, VoteRow,
 };
 
 /// What the window says when the API does not give a status.
-pub const STARTING: &str = "Arrancando…";
-pub const NO_DATA: &str = "Sin datos: el nodo no está en marcha.";
+/// What a page says while the node starts. The pages compare their `data-state` with the same text.
+pub fn starting() -> String {
+    tr("Starting…")
+}
+
+/// What a page says when the API is down.
+pub fn no_data() -> String {
+    tr("No data: the node is not running.")
+}
 
 /// Makes `model` hold `rows`: rows that are equal stay as they are, the ones that
 /// changed are replaced, and the model grows or shrinks at the end.
@@ -36,6 +45,32 @@ pub fn sync_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec
     while model.row_count() > rows.len() {
         model.remove(model.row_count() - 1);
     }
+}
+
+/// The blocks of a model's answer as the window draws them.
+fn chat_blocks(content: &str) -> Vec<ChatBlock> {
+    markdown::blocks(content)
+        .into_iter()
+        .map(|part| match part {
+            Block::Text(text) => ChatBlock {
+                kind: BlockKind::Text,
+                styled: markdown::styled(&text),
+                ..Default::default()
+            },
+            Block::Heading { level, text } => ChatBlock {
+                kind: BlockKind::Heading,
+                text: markdown::plain(&text).into(),
+                level: level.into(),
+                ..Default::default()
+            },
+            Block::Code { lang, text } => ChatBlock {
+                kind: BlockKind::Code,
+                text: text.into(),
+                lang: lang.into(),
+                ..Default::default()
+            },
+        })
+        .collect()
 }
 
 /// The models the window reads, kept to update them in place.
@@ -56,6 +91,10 @@ pub struct Models {
     model_options: Rc<VecModel<SharedString>>,
     chats: Rc<VecModel<ChatRow>>,
     chat_messages: Rc<VecModel<ChatMessageRow>>,
+    /// The blocks of each message of the chat, by position, with the text they were
+    /// made from: a `ModelRc` is never equal to another, so a message that did not
+    /// change keeps its own and its row is left alone.
+    chat_blocks: RefCell<Vec<(bool, String, ModelRc<ChatBlock>)>>,
     chat_model_options: Rc<VecModel<SharedString>>,
     node_summary: Rc<VecModel<KeyValue>>,
     api_http: &'static str,
@@ -114,6 +153,7 @@ impl Models {
             model_options: Rc::default(),
             chats: Rc::default(),
             chat_messages: Rc::default(),
+            chat_blocks: RefCell::default(),
             chat_model_options: Rc::default(),
             node_summary: Rc::default(),
             api_http,
@@ -367,18 +407,42 @@ impl Models {
                 })
                 .collect(),
         );
+        let messages = session.messages();
+        let count = messages.len();
+        let transcript = view::transcript(&messages);
+        // "Reintentar" only on the last question, and not while an answer is coming.
+        let retry_at = (!session.busy())
+            .then(|| messages.iter().rposition(|m| m.role == "user"))
+            .flatten();
         sync_model(
             &self.chat_messages,
-            session
-                .messages()
+            messages
                 .into_iter()
-                .map(|message| ChatMessageRow {
-                    mine: message.role == "user",
-                    text: message.content.into(),
-                    model: message.model.into(),
+                .enumerate()
+                .map(|(at, message)| {
+                    let mine = message.role == "user";
+                    // A search row carries its sources (as Markdown links) in `text`.
+                    let content = match &message.search {
+                        Some(search) => view::sources_markdown(search),
+                        None => message.content,
+                    };
+                    ChatMessageRow {
+                        mine,
+                        search: (message.search.as_ref())
+                            .map(|s| s.query.clone())
+                            .unwrap_or_default()
+                            .into(),
+                        blocks: self.blocks_of(at, mine, &content),
+                        text: content.into(),
+                        model: message.model.into(),
+                        retry: !message.failed.is_empty() && Some(at) == retry_at,
+                        failed: message.failed.into(),
+                    }
                 })
                 .collect(),
         );
+        self.chat_blocks.borrow_mut().truncate(count);
+        window.set_chat_transcript(transcript.into());
         window.set_chat_busy(session.busy());
         window.set_chat_notice(session.notice().into());
         let fixed = open.model.as_deref();
@@ -396,6 +460,26 @@ impl Models {
         window.set_chat_context(view::context_text(open.usage.as_ref()).into());
     }
 
+    /// The blocks of the message at `at`: only the model's are Markdown.
+    fn blocks_of(&self, at: usize, mine: bool, content: &str) -> ModelRc<ChatBlock> {
+        let mut cache = self.chat_blocks.borrow_mut();
+        if let Some((was_mine, was, blocks)) = cache.get(at)
+            && *was_mine == mine
+            && was == content
+        {
+            return blocks.clone();
+        }
+        let rows = if mine {
+            Vec::new()
+        } else {
+            chat_blocks(content)
+        };
+        let blocks = ModelRc::from(Rc::new(VecModel::from(rows)));
+        cache.truncate(at);
+        cache.push((mine, content.to_string(), blocks.clone()));
+        blocks
+    }
+
     /// Shows the summary of the node in the foot of the home column.
     pub fn show_summary(&self, status: Option<&Status>) {
         sync_model(&self.node_summary, key_values(view::node_summary(status)));
@@ -406,8 +490,8 @@ impl Models {
     pub fn show(&self, window: &AppWindow, fetch: &Fetch) {
         match fetch {
             Fetch::Ok(status) => self.apply(window, status),
-            Fetch::Starting => window.set_data_state(STARTING.into()),
-            Fetch::Down => window.set_data_state(NO_DATA.into()),
+            Fetch::Starting => window.set_data_state(starting().into()),
+            Fetch::Down => window.set_data_state(no_data().into()),
         }
     }
 }

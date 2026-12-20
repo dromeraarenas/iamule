@@ -1,0 +1,31 @@
+[package]
+name = "iamule-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "IAMule updates: find a newer release on GitHub, download it, check its signature and hand it to the installer"
+
+[features]
+# Only for the end-to-end test (packaging/windows/test-update.ps1): reads
+# IAMULE_UPDATE_TEST_ORIGIN and IAMULE_UPDATE_TEST_KEY when compiling. Releases never set it.
+update-test = []
+
+[dependencies]
+flate2 = "1.1.11"
+# Verifies minisign signatures (SLH-DSA, the post-quantum default of minisign 2); no dependencies.
+minisign-verify = "0.3.2"
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+tar = { version = "0.4.46", default-features = false }
+ureq = { version = "3.5.1", features = ["platform-verifier"] }
+zip = { version = "9.4.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

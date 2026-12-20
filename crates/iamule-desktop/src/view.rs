@@ -2,7 +2,8 @@
 //! number can be tested without a window.
 
 use crate::agents::{Agent, AgentsReply, Busy, Entry};
-use crate::chats::{Summary, Usage};
+use crate::chats::{Message, Search, Summary, Usage};
+use crate::i18n::{decimal, fill, tr, tr_n};
 use crate::library::{Library, LibraryModel};
 use crate::status::{
     Contribution, Memory, NetworkModel, NetworkState, NodeShare, NodeStatus, Progress, Status,
@@ -102,7 +103,6 @@ pub struct ModelsView {
 }
 
 const NONE: &str = "—";
-const UNMEASURED: &str = "sin medir";
 /// What a summary row says when it does not know the value.
 const UNKNOWN: &str = "—";
 
@@ -116,11 +116,6 @@ pub fn short_peer(peer: &str) -> String {
     format!("…{tail}")
 }
 
-/// A number with a decimal comma.
-fn decimal(value: f64, digits: usize) -> String {
-    format!("{value:.digits$}").replace('.', ",")
-}
-
 /// `5,3`: gibibytes with one digit, half rounded up.
 fn gib_number(bytes: u64) -> String {
     let gib = bytes as f64 / (1u64 << 30) as f64;
@@ -132,8 +127,9 @@ pub fn gib(memory: &Memory) -> String {
     format!("{} GiB", gib_number(memory.bytes))
 }
 
-fn plural(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
+/// What a summary row says for a figure the node has not measured.
+fn unmeasured() -> String {
+    tr("not measured")
 }
 
 /// The model as a person reads it: without the `.gguf`.
@@ -155,15 +151,14 @@ fn parse_range(text: &str) -> Option<(u32, u32)> {
 
 fn link_text(node: &NodeStatus, local: bool) -> String {
     if local {
-        return "Este PC".into();
+        return tr("This PC");
     }
     match node.link.as_deref() {
-        Some("direct") => "Directa",
-        Some("hole-punched") => "Directa (perforada)",
-        Some("relay-only") => "Por relé",
-        _ => NONE,
+        Some("direct") => tr("Direct"),
+        Some("hole-punched") => tr("Direct (hole-punched)"),
+        Some("relay-only") => tr("Via relay"),
+        _ => NONE.into(),
     }
-    .into()
 }
 
 fn latency_text(node: &NodeStatus, local: bool) -> String {
@@ -180,20 +175,19 @@ fn hardware_text(node: &NodeStatus, local: bool) -> String {
             parts.push(node.device.clone());
         }
         if node.ram.total.bytes > 0 {
-            parts.push(format!(
-                "RAM {} (libre {})",
-                gib(&node.ram.total),
-                gib_number(node.ram.free.bytes)
+            parts.push(fill(
+                &tr("RAM {} ({} free)"),
+                &[&gib(&node.ram.total), &gib_number(node.ram.free.bytes)],
             ));
         }
     } else {
         if node.ram.offered.bytes > 0 {
-            parts.push(format!("RAM ofrecida {}", gib(&node.ram.offered)));
+            parts.push(fill(&tr("RAM offered {}"), &[&gib(&node.ram.offered)]));
         }
         if node.layer_micros > 0 {
-            parts.push(format!(
-                "{} ms/capa",
-                decimal(f64::from(node.layer_micros) / 1000.0, 1)
+            parts.push(fill(
+                &tr("{} ms/layer"),
+                &[&decimal(f64::from(node.layer_micros) / 1000.0, 1)],
             ));
         }
     }
@@ -209,33 +203,32 @@ fn join_or(parts: Vec<String>, empty: &str) -> String {
     }
 }
 
-/// The credits figure, or `sin medir` while the API has none.
+/// The credits figure, or "not measured" while the API has none.
 fn credits_text(status: &Status) -> String {
     status
         .credits
         .value
-        .map_or(UNMEASURED.into(), |v| decimal(v, 0))
+        .map_or_else(unmeasured, |v| decimal(v, 0))
 }
 
 /// What this node did for others, as `(name, value)` rows.
 fn contribution_rows(c: &Contribution) -> Vec<(String, String)> {
     vec![
         (
-            "Turnos atendidos a otros".into(),
-            c.turns_for_peers
-                .map_or(UNMEASURED.into(), |n| n.to_string()),
+            tr("Turns served to others"),
+            c.turns_for_peers.map_or_else(unmeasured, |n| n.to_string()),
         ),
-        ("Capas servidas".into(), c.layers.to_string()),
-        ("Piezas guardadas".into(), c.pieces.to_string()),
+        (tr("Layers served"), c.layers.to_string()),
+        (tr("Pieces stored"), c.pieces.to_string()),
     ]
 }
 
 fn disk_text(start: u32, end: u32) -> String {
-    format!("disco {}", layers_text(start, end))
+    fill(&tr("disk {}"), &[&layers_text(start, end)])
 }
 
 fn loading_text(start: u32, end: u32) -> String {
-    format!("cargando {}", layers_text(start, end))
+    fill(&tr("loading {}"), &[&layers_text(start, end)])
 }
 
 /// What a node serves, as its layers say: `Qwen3-4B-Q4_K_M 0–17 · cargando 18–35`.
@@ -255,7 +248,7 @@ fn serving_text(node: &NodeStatus) -> String {
             parts.push(loading_text(start, end));
         }
     }
-    join_or(parts, "nada")
+    join_or(parts, &tr("nothing"))
 }
 
 fn peer_row(node: &NodeStatus, local: bool) -> PeerRow {
@@ -279,36 +272,32 @@ pub fn network_view(status: &Status) -> NetworkView {
         .model
         .chosen
         .as_deref()
-        .map_or("sin modelo".to_string(), |id| format!("modelo {id}"));
+        .map_or_else(|| tr("no model"), |id| fill(&tr("model {}"), &[&id]));
     let summary = format!(
         "{} · {} · {model}",
-        plural(peers.len(), "nodo", "nodos"),
-        plural(status.nodes.peers.len(), "par", "pares"),
+        tr_n("{} node", "{} nodes", peers.len() as u64),
+        tr_n("{} peer", "{} peers", status.nodes.peers.len() as u64),
     );
     let c = &status.contribution;
     let traffic = vec![
+        (tr("Requests to this API"), c.requests_local.to_string()),
         (
-            "Peticiones a esta API".to_string(),
-            c.requests_local.to_string(),
+            tr("Turns served to others"),
+            c.turns_for_peers.map_or_else(unmeasured, |n| n.to_string()),
         ),
         (
-            "Turnos atendidos a otros".into(),
-            c.turns_for_peers
-                .map_or(UNMEASURED.into(), |n| n.to_string()),
+            tr("Bytes shared"),
+            c.bytes_shared.as_ref().map_or_else(unmeasured, gib),
         ),
-        (
-            "Bytes compartidos".into(),
-            c.bytes_shared.as_ref().map_or(UNMEASURED.into(), gib),
-        ),
-        ("Capas servidas".into(), c.layers.to_string()),
-        ("Piezas guardadas".into(), c.pieces.to_string()),
+        (tr("Layers served"), c.layers.to_string()),
+        (tr("Pieces stored"), c.pieces.to_string()),
     ];
     NetworkView {
         peers,
         summary,
         traffic,
         credits: credits_text(status),
-        credits_note: "estimación local".into(),
+        credits_note: tr("local estimate"),
     }
 }
 
@@ -342,7 +331,7 @@ fn share_text(share: &NodeShare) -> String {
         .chain(share.disk.iter().map(|&(s, e)| disk_text(s, e)))
         .chain(share.loading.iter().map(|&(s, e)| loading_text(s, e)))
         .collect();
-    join_or(parts, "nada")
+    join_or(parts, &tr("nothing"))
 }
 
 fn model_row(model: &NetworkModel, chosen: Option<&str>) -> ModelRow {
@@ -356,29 +345,29 @@ fn model_row(model: &NetworkModel, chosen: Option<&str>) -> ModelRow {
             .unwrap_or(0)
     });
     let (state, state_kind) = match model.state {
-        NetworkState::Ready => ("Listo", StateKind::Ready),
-        NetworkState::Loading => ("Cargando", StateKind::Loading),
-        NetworkState::Missing => ("Faltan capas", StateKind::Missing),
-        NetworkState::Unknown => ("Desconocido", StateKind::Unknown),
+        NetworkState::Ready => (tr("Ready"), StateKind::Ready),
+        NetworkState::Loading => (tr("Loading"), StateKind::Loading),
+        NetworkState::Missing => (tr("Missing layers"), StateKind::Missing),
+        NetworkState::Unknown => (tr("Unknown"), StateKind::Unknown),
     };
     ModelRow {
         name: model_name(&model.name).to_string(),
         id: model.id.clone().unwrap_or_default(),
         nodes: model.nodes.len(),
         covered: match model.layers {
-            Some(layers) => format!("{}/{layers} capas", model.covered),
-            None => format!("{} capas", model.covered),
+            Some(layers) => fill(&tr("{}/{} layers"), &[&model.covered, &layers]),
+            None => fill(&tr("{} layers"), &[&model.covered]),
         },
         fraction: match model.layers {
             Some(layers) if layers > 0 => (model.covered as f32 / layers as f32).min(1.0),
             _ => 0.0,
         },
-        state: state.into(),
+        state,
         state_kind,
         speed: model.tokens_per_second.map_or(NONE.into(), |tps| {
             // A slow but measured speed must not read as zero.
             let digits = if tps < 1.0 { 3 } else { 1 };
-            format!("≈ {} tok/s", decimal(tps, digits))
+            fill(&tr("≈ {} tok/s"), &[&decimal(tps, digits)])
         }),
         chosen: model.id.as_deref().is_some_and(|id| Some(id) == chosen),
         detail: model
@@ -412,12 +401,12 @@ pub fn models_view(status: &Status) -> ModelsView {
                 local: vote.local,
                 offer: gib(&vote.offer),
                 model: if vote.model.is_empty() {
-                    "ninguno".into()
+                    tr("none")
                 } else {
                     model_name(&vote.model).to_string()
                 },
                 accepts: if vote.accepts.is_empty() {
-                    "solo el suyo".into()
+                    tr("only its own")
                 } else {
                     vote.accepts.join(", ")
                 },
@@ -457,18 +446,21 @@ pub struct CatalogueView {
 fn catalogue_row(model: &LibraryModel, download_running: bool) -> CatalogueRow {
     let percent = decimal(model.percent, 0);
     let (state, state_kind) = if model.downloading {
-        (format!("Descargando {percent} %"), StateKind::Loading)
+        (
+            fill(&tr("Downloading {} %"), &[&percent]),
+            StateKind::Loading,
+        )
     } else if model.status == "listo" {
-        ("En disco".to_string(), StateKind::Ready)
+        (tr("On disk"), StateKind::Ready)
     } else if model.downloaded.bytes > 0 {
-        (format!("Parcial {percent} %"), StateKind::Missing)
+        (fill(&tr("Partial {} %"), &[&percent]), StateKind::Missing)
     } else {
-        ("No descargado".to_string(), StateKind::Missing)
+        (tr("Not downloaded"), StateKind::Missing)
     };
     let note = match (model.role.as_str(), model.needs_network) {
-        ("draft", _) => "solo borrador: no cambia el modelo de la red",
-        ("library", false) => "fuera de la escalera de Auto: se elige a mano",
-        _ => "",
+        ("draft", _) => tr("draft only: it does not change the network's model"),
+        ("library", false) => tr("outside the Auto ladder: pick it by hand"),
+        _ => String::new(),
     };
     CatalogueRow {
         id: model.id.clone(),
@@ -476,18 +468,17 @@ fn catalogue_row(model: &LibraryModel, download_running: bool) -> CatalogueRow {
         size: gib(&model.total),
         memory: gib(&model.memory),
         place: if model.needs_network {
-            "Necesita la red"
+            tr("Needs the network")
         } else {
-            "Cabe en este PC"
-        }
-        .into(),
+            tr("Fits on this PC")
+        },
         state,
         state_kind,
         chosen: model.selected,
         can_choose: model.selectable && !model.selected,
         can_download: model.status != "listo" && !download_running,
         can_delete: model.deletable && !model.selected && !download_running,
-        note: note.into(),
+        note,
     }
 }
 
@@ -500,7 +491,7 @@ pub fn catalogue_view(library: &Library) -> CatalogueView {
             .collect(),
         auto: library.selected.is_empty(),
         notice: if library.download.error.is_some() {
-            "La última descarga falló.".into()
+            tr("The last download failed.")
         } else {
             String::new()
         },
@@ -516,21 +507,23 @@ pub fn downloads_view(status: &Status, library: Option<&Library>) -> Vec<(String
     let on_disk: u64 = readable().map(|model| model.pieces.bytes.bytes).sum();
     let pending: u64 = readable().map(|model| pending_bytes(&model.pieces)).sum();
     let mut rows = vec![
-        ("En el disco".to_string(), gib(&Memory { bytes: on_disk })),
-        ("Pendiente de bajar".into(), gib(&Memory { bytes: pending })),
+        (tr("Total on disk"), gib(&Memory { bytes: on_disk })),
+        (tr("Left to download"), gib(&Memory { bytes: pending })),
     ];
     for model in &status.models {
         let value = match &model.error {
-            Some(_) => "no se pudo leer".to_string(),
-            None => format!(
-                "{}/{} piezas · {} en disco · {} pendiente ({} %)",
-                model.pieces.count,
-                model.pieces.total,
-                gib(&model.pieces.bytes),
-                gib(&Memory {
-                    bytes: pending_bytes(&model.pieces)
-                }),
-                decimal(model.pieces.percent, 0)
+            Some(_) => tr("could not be read"),
+            None => fill(
+                &tr("{}/{} pieces · {} on disk · {} pending ({} %)"),
+                &[
+                    &model.pieces.count,
+                    &model.pieces.total,
+                    &gib(&model.pieces.bytes),
+                    &gib(&Memory {
+                        bytes: pending_bytes(&model.pieces),
+                    }),
+                    &decimal(model.pieces.percent, 0),
+                ],
             ),
         };
         rows.push((model.id.clone(), value));
@@ -541,23 +534,27 @@ pub fn downloads_view(status: &Status, library: Option<&Library>) -> Vec<(String
     for model in outside {
         rows.push((
             model.label.clone(),
-            format!(
-                "{} de {} ({} %)",
-                gib(&model.downloaded),
-                gib(&model.total),
-                decimal(model.percent, 0)
+            fill(
+                &tr("{} of {} ({} %)"),
+                &[
+                    &gib(&model.downloaded),
+                    &gib(&model.total),
+                    &decimal(model.percent, 0),
+                ],
             ),
         ));
     }
     let queue = &status.downloads;
     rows.push((
-        "Cola de descarga".into(),
-        format!(
-            "{}/{} ficheros · {} en disco · {} pendiente",
-            queue.done.count,
-            queue.done.total,
-            gib(&queue.done.bytes),
-            gib(&queue.queued.bytes)
+        tr("Download queue"),
+        fill(
+            &tr("{}/{} files · {} on disk · {} pending"),
+            &[
+                &queue.done.count,
+                &queue.done.total,
+                &gib(&queue.done.bytes),
+                &gib(&queue.queued.bytes),
+            ],
         ),
     ));
     rows
@@ -573,11 +570,8 @@ fn pending_bytes(progress: &Progress) -> u64 {
 /// The Credits screen, as `(name, value)`.
 pub fn credits_view(status: &Status) -> Vec<(String, String)> {
     let mut rows = vec![
-        (
-            "Créditos (estimación local)".to_string(),
-            credits_text(status),
-        ),
-        ("Fórmula".into(), status.credits.formula.clone()),
+        (tr("Credits (local estimate)"), credits_text(status)),
+        (tr("Formula"), status.credits.formula.clone()),
     ];
     rows.extend(contribution_rows(&status.contribution));
     rows
@@ -623,21 +617,19 @@ pub struct ActivityRowView {
 }
 
 /// How a kind of client reads in the window.
-pub fn kind_name(kind: &str) -> &'static str {
+pub fn kind_name(kind: &str) -> String {
     match kind {
-        "opencode" => "OpenCode",
-        "vscode" => "VS Code",
-        "iamule" => "IAMule",
-        _ => "Otro cliente",
+        "opencode" => "OpenCode".into(),
+        "vscode" => "VS Code".into(),
+        "iamule" => "IAMule".into(),
+        _ => tr("Other client"),
     }
 }
 
-/// `hace 2 min`; a moment in the future (clocks differ) is `hace 0 s`.
+/// `2 min ago`; a moment in the future (clocks differ) is `0 s ago`.
 fn ago(at: u64, now: u64) -> String {
-    format!(
-        "hace {}",
-        iamule_control::human_age(std::time::Duration::from_secs(now.saturating_sub(at)))
-    )
+    let age = iamule_control::human_age(std::time::Duration::from_secs(now.saturating_sub(at)));
+    fill(&tr("{} ago"), &[&age])
 }
 
 /// What an agent with `busy` requests in flight is doing, and how to say it.
@@ -647,20 +639,20 @@ fn busy_text(busy: Option<Busy>, now: u64) -> (String, BusyKind) {
         Some(busy) if busy.answering => {
             let minutes = now.saturating_sub(busy.since) / 60;
             let text = match minutes {
-                0 => "Trabajando <1 min".to_string(),
-                n => format!("Trabajando {n} min"),
+                0 => tr("Working <1 min"),
+                n => fill(&tr("Working {} min"), &[&n]),
             };
             (text, BusyKind::Working)
         }
-        Some(_) => ("En cola".into(), BusyKind::Queued),
+        Some(_) => (tr("Queued"), BusyKind::Queued),
     }
 }
 
 fn usage_text(requests: u64, last: Option<u64>, now: u64) -> String {
     if requests == 0 {
-        return "Sin uso".into();
+        return tr("Not used");
     }
-    let count = plural(requests as usize, "petición", "peticiones");
+    let count = tr_n("{} request", "{} requests", requests);
     match last {
         Some(last) => format!("{count} · {}", ago(last, now)),
         None => count,
@@ -676,11 +668,10 @@ pub fn agents_view(reply: &AgentsReply, now: u64) -> Vec<AgentRowView> {
             key: agent.id.clone(),
             name: agent.name.clone(),
             state: if agent.revoked {
-                "Sin acceso"
+                tr("No access")
             } else {
-                "Con acceso"
-            }
-            .into(),
+                tr("Has access")
+            },
             model: agent.model.clone().unwrap_or_else(|| "Auto".into()),
             usage: usage_text(agent.requests, agent.last, now),
             busy,
@@ -693,8 +684,8 @@ pub fn agents_view(reply: &AgentsReply, now: u64) -> Vec<AgentRowView> {
         let (busy, busy_kind) = busy_text(unknown.busy, now);
         AgentRowView {
             key: format!("?{}", unknown.kind),
-            name: format!("Desconocida ({})", kind_name(&unknown.kind)),
-            state: "Sin clave".into(),
+            name: fill(&tr("Unknown ({})"), &[&kind_name(&unknown.kind)]),
+            state: tr("No key"),
             model: String::new(),
             usage: usage_text(unknown.requests, Some(unknown.last), now),
             busy,
@@ -724,7 +715,7 @@ pub fn activity_view(entries: &[Entry], selected: &str, now: u64) -> Vec<Activit
             when: ago(entry.at, now),
             model: entry.model.clone(),
             tokens: format!("{} + {}", entry.prompt_tokens, entry.completion_tokens),
-            speed: format!("{} tok/s", decimal(entry.tokens_per_sec, 1)),
+            speed: fill(&tr("{} tok/s"), &[&decimal(entry.tokens_per_sec, 1)]),
             nodes: entry.nodes.to_string(),
             note: route_note(entry),
         })
@@ -734,22 +725,25 @@ pub fn activity_view(entries: &[Entry], selected: &str, now: u64) -> Vec<Activit
 /// What the activity says of how the model of `entry` was chosen.
 fn route_note(entry: &Entry) -> String {
     if let Some(asked) = &entry.unavailable {
-        return format!(
-            "pedido {asked}, no disponible: atendido por {}",
-            entry.model
+        return fill(
+            &tr("asked for {}, not available: served by {}"),
+            &[asked, &entry.model],
         );
     }
     let Some(route) = &entry.route else {
         return String::new();
     };
     let auto = match route.weight.as_str() {
-        "light" => "Auto (petición ligera)",
-        "heavy" => "Auto (petición pesada)",
-        _ => "Auto",
+        "light" => tr("Auto (light request)"),
+        "heavy" => tr("Auto (heavy request)"),
+        _ => "Auto".into(),
     };
     match &route.skipped {
-        Some(skipped) => format!("{auto}: {skipped} saturado, atendido por {}", entry.model),
-        None => auto.to_string(),
+        Some(skipped) => fill(
+            &tr("{}: {} saturated, served by {}"),
+            &[&auto, skipped, &entry.model],
+        ),
+        None => auto,
     }
 }
 
@@ -788,7 +782,8 @@ pub fn chats_view(chats: &[Summary], now: u64) -> Vec<ChatRowView> {
         .collect()
 }
 
-/// "Pares", "Créditos" and "GPU" of the node, as `(name, value)`; "—" for what is not known.
+/// "Peers", "Credits", "GPU" and "Network" (its version, and a newer one seen
+/// about) of the node, as `(name, value)`; "—" for what is not known.
 pub fn node_summary(status: Option<&Status>) -> Vec<(String, String)> {
     let unknown = || UNKNOWN.to_string();
     let peers = status.map_or_else(unknown, |s| s.nodes.peers.len().to_string());
@@ -799,10 +794,18 @@ pub fn node_summary(status: Option<&Status>) -> Vec<(String, String)> {
         .map(|s| s.nodes.local.device.as_str())
         .filter(|device| !device.is_empty() && *device != "unknown")
         .map_or_else(unknown, str::to_string);
+    let network = status
+        .map(|s| &s.versions)
+        .filter(|v| !v.network.is_empty())
+        .map_or_else(unknown, |v| match &v.newer_network {
+            Some(newer) => fill(&tr("{} (update: {})"), &[&v.network, newer]),
+            None => v.network.clone(),
+        });
     vec![
-        ("Pares".into(), peers),
-        ("Créditos".into(), credits),
+        (tr("Peers"), peers),
+        (tr("Credits"), credits),
         ("GPU".into(), gpu),
+        (tr("Network"), network),
     ]
 }
 
@@ -810,21 +813,59 @@ pub fn node_summary(status: Option<&Status>) -> Vec<(String, String)> {
 /// another one answered for says so.
 pub fn model_label(fixed: Option<&str>, answering: &str) -> String {
     match (fixed, answering) {
-        (None, "") => "Modelo: Auto".into(),
-        (None, answered) => format!("Modelo: Auto · {answered}"),
-        (Some(fixed), "") => format!("Modelo: {fixed}"),
-        (Some(fixed), answered) if fixed == answered => format!("Modelo: {fixed}"),
-        (Some(fixed), answered) => format!("Modelo: {fixed} · atendido por {answered}"),
+        (None, "") => tr("Model: Auto"),
+        (None, answered) => fill(&tr("Model: Auto · {}"), &[&answered]),
+        (Some(fixed), "") => fill(&tr("Model: {}"), &[&fixed]),
+        (Some(fixed), answered) if fixed == answered => fill(&tr("Model: {}"), &[&fixed]),
+        (Some(fixed), answered) => fill(&tr("Model: {} · served by {}"), &[&fixed, &answered]),
     }
+}
+
+/// The sources of a web search as a Markdown list of links, for the foldable row of the
+/// chat. `[` and `]` of a title would break its link.
+pub fn sources_markdown(search: &Search) -> String {
+    if search.sources.is_empty() {
+        return tr("No results.");
+    }
+    let links: Vec<String> = (search.sources.iter())
+        .map(|s| format!("- [{}]({})", s.title.replace(['[', ']'], ""), s.url))
+        .collect();
+    links.join("\n")
+}
+
+/// The whole chat as text, to copy: who wrote each message, then what it says (the
+/// model's with its Markdown as it wrote it). A web search is "Buscado: " and its sources.
+pub fn transcript(messages: &[Message]) -> String {
+    fn who(message: &Message) -> String {
+        match (message.role.as_str(), message.model.as_str()) {
+            ("user", _) => tr("You"),
+            (_, "") => "IAMule".into(),
+            (_, model) => model.into(),
+        }
+    }
+    let turns: Vec<String> = (messages.iter())
+        .map(|message| match &message.search {
+            Some(search) => {
+                let sources = (search.sources.iter())
+                    .map(|s| format!("\n- {}: {}", s.title, s.url))
+                    .collect::<String>();
+                fill(
+                    &tr("Searched: {}"),
+                    &[&format!("{}{sources}", search.query)],
+                )
+            }
+            None => format!("{}:\n{}", who(message), message.content),
+        })
+        .collect();
+    turns.join("\n\n")
 }
 
 /// "Contexto: 1234 tokens (800 ya en los nodos)"; empty before the first answer.
 pub fn context_text(usage: Option<&Usage>) -> String {
     usage.map_or_else(String::new, |u| {
-        format!(
-            "Contexto: {} tokens ({} ya en los nodos)",
-            u.prompt_tokens + u.completion_tokens,
-            u.cached_tokens
+        fill(
+            &tr("Context: {} tokens ({} already on the nodes)"),
+            &[&(u.prompt_tokens + u.completion_tokens), &u.cached_tokens],
         )
     })
 }
@@ -833,6 +874,7 @@ pub fn context_text(usage: Option<&Usage>) -> String {
 mod tests {
     use super::*;
     use crate::agents::Route;
+    use crate::i18n::{decimal_in, tr_in};
     use crate::status::{ModelPieces, NodeShare, Progress, Vote};
 
     const FIXTURE: &str = include_str!("../tests/fixtures/status.json");
@@ -840,6 +882,38 @@ mod tests {
     fn library_fixture() -> Library {
         serde_json::from_str(include_str!("../tests/fixtures/library.json"))
             .expect("the fixture is what the API serializes")
+    }
+
+    #[test]
+    fn a_search_is_listed_as_markdown_links_and_named_in_the_transcript() {
+        use crate::chats::Source;
+        let search = Search {
+            query: "iamule".into(),
+            sources: vec![Source {
+                title: "IA[Mule]".into(),
+                url: "https://example.org/a".into(),
+                snippet: "s".into(),
+            }],
+        };
+        assert_eq!(
+            sources_markdown(&search),
+            "- [IAMule](https://example.org/a)"
+        );
+        let none = Search {
+            query: "x".into(),
+            sources: vec![],
+        };
+        assert_eq!(sources_markdown(&none), "Sin resultados.");
+        let messages = [Message {
+            role: "search".into(),
+            search: Some(search),
+            ..Message::default()
+        }];
+        let text = transcript(&messages);
+        assert!(
+            text.contains("Buscado: iamule") && text.contains("- IA[Mule]: https://example.org/a"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -975,6 +1049,15 @@ mod tests {
             },
             error: None,
         }
+    }
+
+    #[test]
+    fn ages_and_sizes_follow_the_language() {
+        let ago = |code| fill(&tr_in(code, "{} ago"), &[&"2 min"]);
+        assert_eq!(ago("en"), "2 min ago");
+        assert_eq!(ago("es"), "hace 2 min");
+        assert_eq!(format!("{} GiB", decimal_in("en", 1.5, 1)), "1.5 GiB");
+        assert_eq!(format!("{} GiB", decimal_in("es", 1.5, 1)), "1,5 GiB");
     }
 
     fn row(rows: &[(String, String)], key: &str) -> String {
@@ -1399,12 +1482,33 @@ mod tests {
         status.credits.value = Some(12.34);
         let rows = node_summary(Some(&status));
         let names: Vec<_> = rows.iter().map(|r| r.0.as_str()).collect();
-        assert_eq!(names, ["Pares", "Créditos", "GPU"]);
-        assert_eq!(rows[0].1, status.nodes.peers.len().to_string());
+        assert_eq!(names, ["Pares", "Créditos", "GPU", "Red"]);
+        let newer = &rows[3].1;
+        assert!(
+            newer.starts_with("0.11.0") && newer.contains("0.13.0"),
+            "{newer}"
+        );
+        status.versions.newer_network = None;
+        assert_eq!(node_summary(Some(&status))[3].1, "0.11.0");
+        status.versions = Default::default();
+        assert_eq!(node_summary(Some(&status))[3].1, UNKNOWN, "an older API");
+        let peer_count = status.nodes.peers.len();
+        assert_eq!(rows[0].1, peer_count.to_string());
         assert_eq!(rows[1].1, "12,3");
         assert_eq!(rows[2].1, status.nodes.local.device);
+        let summary = network_view(&status).summary;
+        let peer_text = if peer_count == 1 {
+            "1 par".to_string()
+        } else {
+            format!("{peer_count} pares")
+        };
+        assert!(summary.contains(&peer_text), "{summary}");
+        assert!(
+            summary.contains(&tr_n("{} node", "{} nodes", (peer_count + 1) as u64)),
+            "{summary}"
+        );
         let none: Vec<_> = node_summary(None).into_iter().map(|r| r.1).collect();
-        assert_eq!(none, ["—", "—", "—"]);
+        assert_eq!(none, ["—", "—", "—", "—"]);
     }
 
     #[test]
@@ -1418,6 +1522,25 @@ mod tests {
         assert_eq!(
             model_label(Some("qwen3-14b"), "qwen3-4b"),
             "Modelo: qwen3-14b · atendido por qwen3-4b"
+        );
+    }
+
+    #[test]
+    fn the_transcript_names_who_wrote_each_message() {
+        let message = |role: &str, content: &str, model: &str| Message {
+            role: role.into(),
+            content: content.into(),
+            model: model.into(),
+            ..Message::default()
+        };
+        let messages = [
+            message("user", "hola", ""),
+            message("assistant", "**Hola**", "qwen3-4b"),
+            message("assistant", "x", ""),
+        ];
+        assert_eq!(
+            transcript(&messages),
+            "Tú:\nhola\n\nqwen3-4b:\n**Hola**\n\nIAMule:\nx"
         );
     }
 

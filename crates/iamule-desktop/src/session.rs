@@ -4,23 +4,53 @@
 //! person did and what the API said. Every answer has a generation; the events of an
 //! older one (a chat that was stopped or left) are ignored.
 
-use crate::chat::{Event, Request, visible};
-use crate::chats::{Chat, ChatStore, Message, Summary, title_of};
+use crate::chat::{self, Event, Request, visible};
+use crate::chats::{Chat, ChatStore, Message, Search, Source, Summary, title_of};
+use crate::i18n::tr;
+use crate::search;
 
-const THINKING: &str = "Pensando…";
+/// What the person sees while the node loads the model and the question is asked again.
+pub fn loading() -> String {
+    tr("The model is loading… it tries again by itself")
+}
+/// Seconds between one ask and the next while the model loads.
+pub const RETRY_EVERY: u64 = 3;
+/// Seconds the chat waits for the model to load before the refusal is final.
+pub const LOADING_PATIENCE: u64 = 180;
+/// Web searches the model may ask for per question.
+pub const MAX_SEARCHES: u32 = 2;
+/// Said when the model asks for a search that Settings do not allow, and says nothing else.
+pub fn search_off() -> String {
+    tr("The model wanted to search the internet, but search is off in Settings.")
+}
+
+/// Said when the model keeps asking for searches and never answers.
+pub fn no_answer_after_search() -> String {
+    tr("The model did not manage to answer after searching.")
+}
 
 /// What the API says while it waits, and its failures, in the person's language.
 /// Anything else goes as it came.
 fn say(text: &str) -> String {
-    match text {
-        "writing on this machine" => "Escribiendo en esta máquina…",
-        "this machine answers itself" => "Esta máquina responde sola…",
-        "the nodes are serving the layers" => "Los nodos sirven las capas…",
-        "the API did not answer" => "La API de IAMule no contestó",
-        "the answer was cut off" => "La respuesta se cortó",
-        other => other,
+    // Refusals that carry numbers are told by their start.
+    let [starting, no_memory, no_pc, no_node] = chat::STARTING;
+    if text.starts_with(starting) {
+        return tr("The node is still starting");
     }
-    .to_string()
+    if text.starts_with(no_memory) || text.starts_with(no_pc) {
+        return tr("This computer has no free memory for the conversation right now");
+    }
+    if text.starts_with(no_node) {
+        return tr("No node that serves the model is connected yet");
+    }
+    match text {
+        "writing on this machine" => tr("Writing on this machine…"),
+        "this machine answers itself" => tr("This machine answers by itself…"),
+        "the nodes are serving the layers" => tr("The nodes are serving the layers…"),
+        chat::NO_ANSWER => tr("The IAMule API did not answer"),
+        chat::CUT_OFF => tr("The answer was cut off"),
+        other => other.to_string(),
+    }
 }
 
 pub struct ChatSession {
@@ -35,6 +65,22 @@ pub struct ChatSession {
     /// The model that answered last, or is answering.
     answering: String,
     notice: String,
+    /// The system message for the chats that start now (see `set_system`).
+    system: String,
+    /// Whether the node may still be starting: a refusal for lack of room is then
+    /// waited out instead of failing.
+    warming: bool,
+    /// While the model loads: when to ask again, and since when the question waits.
+    retry_at: Option<u64>,
+    waiting_since: Option<u64>,
+    /// Whether the person lets the chat search the web now (the switch of Settings).
+    search: bool,
+    /// Searches made for the question being answered.
+    searches: u32,
+    /// The query the model asked for, until its search is done.
+    query: Option<String>,
+    /// The search of `query` has not been handed out yet (see `due_search`).
+    search_due: bool,
 }
 
 impl ChatSession {
@@ -52,6 +98,14 @@ impl ChatSession {
             raw: String::new(),
             answering: String::new(),
             notice: String::new(),
+            system: String::new(),
+            warming: false,
+            retry_at: None,
+            waiting_since: None,
+            search: false,
+            searches: 0,
+            query: None,
+            search_due: false,
         }
     }
 
@@ -77,11 +131,34 @@ impl ChatSession {
         &self.notice
     }
 
+    /// The system message for the chats that start from now on. A chat keeps the one it
+    /// started with: a different one mid-chat would throw the nodes' cache of it away.
+    pub fn set_system(&mut self, system: String) {
+        self.system = system;
+    }
+
+    /// Tells whether the person lets the chat search the web now. A chat that started
+    /// without the tool in its system message never searches, whatever this says.
+    pub fn set_search(&mut self, on: bool) {
+        self.search = on;
+    }
+
+    /// Whether this chat offered the search tool to the model when it started.
+    fn armed(&self) -> bool {
+        self.open.system.contains(search::TOOL_MARK)
+    }
+
+    /// Tells whether the node may still be loading its model (see `warming`).
+    pub fn set_warming(&mut self, warming: bool) {
+        self.warming = warming;
+    }
+
     /// The messages to draw: the saved ones plus the answer in flight, without `<think>`.
     pub fn messages(&self) -> Vec<Message> {
         let mut messages = self.open.messages.clone();
         let (text, _) = visible(&self.raw);
-        if self.busy && !text.is_empty() {
+        let call_being_written = self.armed() && search::hides(text);
+        if self.busy && !text.is_empty() && !call_being_written {
             messages.push(self.answer(text));
         }
         messages
@@ -92,6 +169,7 @@ impl ChatSession {
             role: "assistant".into(),
             content: text.to_string(),
             model: self.answering.clone(),
+            ..Message::default()
         }
     }
 
@@ -135,6 +213,8 @@ impl ChatSession {
     /// `None` is Auto. Saved with the chat.
     pub fn set_model(&mut self, model: Option<String>) {
         self.open.model = model;
+        // The system message names the model, and the cache is lost with the model anyway.
+        self.open.system = self.system.clone();
         if !self.open.messages.is_empty() {
             self.save();
         }
@@ -149,23 +229,65 @@ impl ChatSession {
         }
         if self.open.messages.is_empty() {
             self.open.title = title_of(text);
+            self.open.system = self.system.clone();
         }
         self.open.messages.push(Message {
             role: "user".into(),
             content: text.to_string(),
             model: String::new(),
+            ..Message::default()
         });
         self.open.updated = now;
         self.save();
+        Some(self.ask())
+    }
+
+    /// Asks again the last question that failed, dropping what the failed answer left
+    /// behind. `None` while answering, or if the last question did not fail.
+    pub fn retry(&mut self, now: u64) -> Option<(u64, Request)> {
+        if self.busy {
+            return None;
+        }
+        let at = self.open.messages.iter().rposition(|m| m.role == "user")?;
+        if self.open.messages[at].failed.is_empty() {
+            return None;
+        }
+        self.open.messages.truncate(at + 1);
+        self.open.messages[at].failed.clear();
+        self.open.updated = now;
+        self.save();
+        Some(self.ask())
+    }
+
+    /// The request to send again, once, when the wait for the model to load says so.
+    pub fn due_retry(&mut self, now: u64) -> Option<(u64, Request)> {
+        if !self.busy || self.retry_at? > now {
+            return None;
+        }
+        self.retry_at = None;
+        self.generation += 1;
+        Some((self.generation, self.request()))
+    }
+
+    /// Starts an answer to the conversation as it is.
+    fn ask(&mut self) -> (u64, Request) {
         self.generation += 1;
         self.busy = true;
+        self.searches = 0;
+        self.forget_search();
         self.raw.clear();
-        let request = Request {
+        self.stop_waiting();
+        (self.generation, self.request())
+    }
+
+    /// The request for the conversation as it is (it does not change while it waits).
+    fn request(&self) -> Request {
+        Request {
             model: self.open.model.clone().unwrap_or_else(|| "auto".into()),
             messages: self.open.messages.clone(),
             conversation: self.open.id,
-        };
-        Some((self.generation, request))
+            system: self.open.system.clone(),
+        }
     }
 
     /// Takes an event of the answer of `generation`. `false` if it is of an older one (ignored).
@@ -177,22 +299,108 @@ impl ChatSession {
             Event::Model(model) => self.answering = model,
             Event::Text(text) => {
                 self.raw.push_str(&text);
-                self.notice = if visible(&self.raw).1 {
-                    THINKING.into()
-                } else {
-                    String::new()
-                };
+                let (shown, thinking) = visible(&self.raw);
+                // A call being written is not an answer: the notice stays as it is.
+                if !(self.armed() && search::hides(shown)) {
+                    self.notice = if thinking {
+                        tr("Thinking…")
+                    } else {
+                        String::new()
+                    };
+                }
             }
             Event::Notice(text) if self.raw.is_empty() => self.notice = say(&text),
             Event::Notice(_) => {}
             Event::Usage(usage) => self.open.usage = Some(usage),
-            Event::Failed(why) => {
-                self.halt(now);
-                self.notice = say(&why);
-            }
-            Event::Done => self.halt(now),
+            Event::Failed(why) => self.fail(&why, now),
+            Event::Done => self.finish(now),
         }
         true
+    }
+
+    /// The answer ended. If it is a call to search the web that is allowed, the answer
+    /// goes on once the search is done; otherwise what it said is the answer.
+    fn finish(&mut self, now: u64) {
+        if self.armed() {
+            let (text, _) = visible(&self.raw);
+            if let Some(query) = search::parse_call(text) {
+                if self.search && self.searches < MAX_SEARCHES {
+                    self.notice = format!("Buscando en internet: {query}…");
+                    self.query = Some(query);
+                    self.search_due = true;
+                    self.raw.clear();
+                    return;
+                }
+                let said = search::without_call(text).trim();
+                self.raw = match (said.is_empty(), self.search) {
+                    (false, _) => said.to_string(),
+                    (true, true) => no_answer_after_search(),
+                    (true, false) => search_off(),
+                };
+            }
+        }
+        self.halt(now);
+    }
+
+    /// The search to do now, once: its generation and its query.
+    pub fn due_search(&mut self) -> Option<(u64, String)> {
+        if !std::mem::take(&mut self.search_due) {
+            return None;
+        }
+        Some((self.generation, self.query.clone()?))
+    }
+
+    /// What the search of `generation` found (`Err`: it failed, and the model is told so).
+    /// Gives the request that asks again with the results; `None` if that answer was
+    /// stopped meanwhile.
+    pub fn on_search(
+        &mut self,
+        generation: u64,
+        found: Result<Vec<Source>, String>,
+        now: u64,
+    ) -> Option<(u64, Request)> {
+        if generation != self.generation || !self.busy {
+            return None;
+        }
+        let query = self.query.take()?;
+        self.open.messages.push(Message {
+            role: "search".into(),
+            search: Some(Search {
+                query,
+                sources: found.unwrap_or_default(),
+            }),
+            ..Message::default()
+        });
+        self.open.updated = now;
+        self.searches += 1;
+        self.generation += 1;
+        self.notice.clear();
+        // After the notice is cleared: a failed save puts its reason there.
+        self.save();
+        Some((self.generation, self.request()))
+    }
+
+    fn forget_search(&mut self) {
+        self.query = None;
+        self.search_due = false;
+    }
+
+    /// The answer failed: waits and asks again if the node is only loading, else the
+    /// reason stays on the question, saved with it.
+    fn fail(&mut self, why: &str, now: u64) {
+        if self.warming && self.raw.is_empty() && chat::loading(why) {
+            let since = *self.waiting_since.get_or_insert(now);
+            if now < since + LOADING_PATIENCE {
+                self.retry_at = Some(now + RETRY_EVERY);
+                self.notice = loading();
+                return;
+            }
+        }
+        self.halt(now);
+        if let Some(question) = self.open.messages.iter_mut().rfind(|m| m.role == "user") {
+            question.failed = say(why);
+            self.save();
+        }
     }
 
     /// Stops the answer in flight, keeping what it wrote so far.
@@ -208,6 +416,8 @@ impl ChatSession {
         self.generation += 1;
         self.busy = false;
         self.notice.clear();
+        self.stop_waiting();
+        self.forget_search();
         let raw = std::mem::take(&mut self.raw);
         let text = visible(&raw).0.trim();
         if !text.is_empty() {
@@ -222,6 +432,8 @@ impl ChatSession {
     fn reset(&mut self, now_ms: u64) {
         self.generation += 1;
         self.busy = false;
+        self.stop_waiting();
+        self.forget_search();
         self.raw.clear();
         self.answering.clear();
         self.notice.clear();
@@ -229,6 +441,11 @@ impl ChatSession {
             id: now_ms,
             ..Chat::default()
         };
+    }
+
+    fn stop_waiting(&mut self) {
+        self.retry_at = None;
+        self.waiting_since = None;
     }
 
     fn save(&mut self) {
@@ -276,6 +493,150 @@ mod tests {
         ] {
             assert!(session.on_event(generation, event, 11));
         }
+    }
+
+    const CALL: &str = "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"news today\"}}\n</tool_call>";
+
+    fn armed() -> (tempfile::TempDir, ChatSession) {
+        let (dir, mut session) = session();
+        session.set_system(chat::system_prompt(None, None, true));
+        session.set_search(true);
+        (dir, session)
+    }
+
+    fn sources() -> Vec<Source> {
+        vec![Source {
+            title: "A".into(),
+            url: "https://example.org/a".into(),
+            snippet: "s".into(),
+        }]
+    }
+
+    #[test]
+    fn a_call_is_searched_once_and_asked_again_with_the_results() {
+        let (dir, mut session) = armed();
+        let (g, _) = session.send("what happened today?", 10).unwrap();
+        session.on_event(g, Event::Text(CALL.into()), 11);
+        assert_eq!(session.messages().len(), 1, "the call is not drawn");
+        session.on_event(g, Event::Done, 11);
+        assert!(session.busy());
+        assert_eq!(session.notice(), "Buscando en internet: news today…");
+        assert_eq!(session.due_search(), Some((g, "news today".into())));
+        assert_eq!(session.due_search(), None, "only once");
+        let (g2, request) = session.on_search(g, Ok(sources()), 12).unwrap();
+        assert!(g2 > g);
+        assert_eq!(request.messages[1].role, "search");
+        answer(&mut session, g2, "It rained. [A](https://example.org/a)");
+        let saved = store(&dir).load(session.open().id).unwrap();
+        let roles: Vec<&str> = saved.messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["user", "search", "assistant"]);
+        assert_eq!(
+            saved.messages[1].search.as_ref().unwrap().sources,
+            sources()
+        );
+        assert!(!session.busy());
+    }
+
+    #[test]
+    fn with_the_switch_off_a_call_is_never_searched() {
+        let (_dir, mut session) = armed();
+        session.set_search(false);
+        let (g, _) = session.send("q", 10).unwrap();
+        session.on_event(g, Event::Text(CALL.into()), 11);
+        session.on_event(g, Event::Done, 11);
+        assert_eq!(session.due_search(), None);
+        assert!(!session.busy());
+        assert_eq!(session.messages().last().unwrap().content, search_off());
+    }
+
+    #[test]
+    fn a_chat_that_never_offered_the_tool_is_left_as_it_was() {
+        let (_dir, mut session) = session();
+        session.set_search(true);
+        let (g, _) = session.send("q", 10).unwrap();
+        session.on_event(g, Event::Text(CALL.into()), 11);
+        assert_eq!(session.messages().len(), 2, "drawn as any text");
+        session.on_event(g, Event::Done, 11);
+        assert_eq!(session.due_search(), None);
+        assert_eq!(session.messages().last().unwrap().content, CALL);
+    }
+
+    #[test]
+    fn a_failed_search_still_gets_an_answer() {
+        let (_dir, mut session) = armed();
+        let (g, _) = session.send("q", 10).unwrap();
+        session.on_event(g, Event::Text(CALL.into()), 11);
+        session.on_event(g, Event::Done, 11);
+        session.due_search().unwrap();
+        let failed = Err("the search engine did not answer".into());
+        let (g2, request) = session.on_search(g, failed, 12).unwrap();
+        assert!(
+            request.messages[1]
+                .search
+                .as_ref()
+                .unwrap()
+                .sources
+                .is_empty()
+        );
+        answer(&mut session, g2, "I could not check it.");
+        assert_eq!(
+            session.messages().last().unwrap().content,
+            "I could not check it."
+        );
+        assert!(session.open().messages.iter().all(|m| m.failed.is_empty()));
+    }
+
+    #[test]
+    fn a_search_result_of_a_stopped_answer_is_ignored() {
+        let (dir, mut session) = armed();
+        let (g, _) = session.send("q", 10).unwrap();
+        session.on_event(g, Event::Text(CALL.into()), 11);
+        session.on_event(g, Event::Done, 11);
+        session.due_search().unwrap();
+        session.stop(12);
+        assert_eq!(session.on_search(g, Ok(sources()), 13), None);
+        session.new_chat(1765000000999);
+        assert_eq!(session.on_search(g, Ok(sources()), 14), None);
+        let saved = store(&dir).list();
+        assert_eq!(saved.len(), 1);
+        let chat = store(&dir).load(saved[0].id).unwrap();
+        assert!(chat.messages.iter().all(|m| m.role != "search"));
+    }
+
+    #[test]
+    fn no_more_than_two_searches_per_question() {
+        let (_dir, mut session) = armed();
+        let (mut g, _) = session.send("q", 10).unwrap();
+        for _ in 0..MAX_SEARCHES {
+            session.on_event(g, Event::Text(CALL.into()), 11);
+            session.on_event(g, Event::Done, 11);
+            session.due_search().unwrap();
+            g = session.on_search(g, Ok(sources()), 12).unwrap().0;
+        }
+        session.on_event(g, Event::Text(CALL.into()), 13);
+        session.on_event(g, Event::Done, 13);
+        assert_eq!(session.due_search(), None);
+        assert_eq!(
+            session.messages().last().unwrap().content,
+            no_answer_after_search()
+        );
+        let (g, _) = session.send("another", 20).unwrap();
+        session.on_event(g, Event::Text(CALL.into()), 21);
+        session.on_event(g, Event::Done, 21);
+        assert!(session.due_search().is_some(), "the count is per question");
+    }
+
+    #[test]
+    fn retrying_a_failed_question_drops_its_searches() {
+        let (_dir, mut session) = armed();
+        let (g, _) = session.send("q", 10).unwrap();
+        session.on_event(g, Event::Text(CALL.into()), 11);
+        session.on_event(g, Event::Done, 11);
+        session.due_search().unwrap();
+        let (g2, _) = session.on_search(g, Ok(sources()), 12).unwrap();
+        session.on_event(g2, Event::Failed("the answer was cut off".into()), 13);
+        let (_, request) = session.retry(14).unwrap();
+        assert_eq!(request.messages.len(), 1);
     }
 
     #[test]
@@ -378,12 +739,184 @@ mod tests {
         let (g, _) = session.send("q", 10).unwrap();
         session.on_event(g, Event::Failed("the API did not answer".into()), 11);
         assert!(!session.busy());
-        assert_eq!(session.notice(), "La API de IAMule no contestó");
+        assert_eq!(session.notice(), "");
+        assert_eq!(session.messages()[0].failed, "La API de IAMule no contestó");
         assert_eq!(session.messages()[0].content, "q");
         assert!(
             session.send("q again", 12).is_some(),
             "the person can retry"
         );
+    }
+
+    const NO_ROOM: &str =
+        "no-room-memory: the turn needs 9 bytes of cache and this node can free 0";
+
+    #[test]
+    fn a_startup_refusal_while_warming_waits_and_asks_again_by_itself() {
+        let (_dir, mut session) = session();
+        session.set_warming(true);
+        let (g, first) = session.send("hi", 10).unwrap();
+        session.on_event(g, Event::Failed(NO_ROOM.into()), 11);
+        assert!(session.busy(), "the question is still being answered");
+        assert_eq!(session.notice(), loading());
+        assert!(session.due_retry(12).is_none(), "not yet");
+        let (g2, again) = session.due_retry(14).unwrap();
+        assert_ne!(g, g2);
+        assert_eq!(again, first);
+        assert!(session.due_retry(15).is_none(), "asked once");
+        answer(&mut session, g2, "hello");
+        assert_eq!(session.messages().len(), 2);
+        assert_eq!(session.notice(), "");
+    }
+
+    #[test]
+    fn the_wait_for_the_model_gives_up_after_its_patience() {
+        let (_dir, mut session) = session();
+        session.set_warming(true);
+        let (mut g, _) = session.send("hi", 10).unwrap();
+        let mut now = 11;
+        while session.busy() {
+            session.on_event(g, Event::Failed(NO_ROOM.into()), now);
+            if let Some((next, _)) = session.due_retry(now + RETRY_EVERY) {
+                g = next;
+            }
+            now += RETRY_EVERY;
+            assert!(now < 11 + 2 * LOADING_PATIENCE, "it never gave up");
+        }
+        assert!(session.due_retry(now + 100).is_none());
+        let why = &session.messages()[0].failed;
+        assert!(why.starts_with("Este equipo no tiene memoria"), "{why}");
+    }
+
+    #[test]
+    fn the_same_refusal_on_a_warm_node_fails_at_once() {
+        let (_dir, mut session) = session();
+        let (g, _) = session.send("hi", 10).unwrap();
+        session.on_event(g, Event::Failed(NO_ROOM.into()), 11);
+        assert!(!session.busy());
+        assert!(session.due_retry(20).is_none());
+    }
+
+    #[test]
+    fn stopping_or_leaving_during_the_wait_cancels_the_retry() {
+        for leave in 0..3 {
+            let (_dir, mut session) = session();
+            session.set_warming(true);
+            let (g, _) = session.send("hi", 10).unwrap();
+            session.on_event(g, Event::Failed(NO_ROOM.into()), 11);
+            match leave {
+                0 => session.stop(12),
+                1 => session.new_chat(12_000),
+                _ => {
+                    let id = session.open().id;
+                    session.select(id, 12);
+                }
+            }
+            assert!(session.due_retry(20).is_none(), "way {leave}");
+            assert!(!session.busy(), "way {leave}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_after_some_text_is_a_failure_not_a_wait() {
+        let (_dir, mut session) = session();
+        session.set_warming(true);
+        let (g, _) = session.send("hi", 10).unwrap();
+        session.on_event(g, Event::Text("par".into()), 11);
+        session.on_event(g, Event::Failed(NO_ROOM.into()), 11);
+        assert!(!session.busy());
+    }
+
+    #[test]
+    fn a_failure_stays_on_its_question_and_survives_reopening() {
+        let (dir, mut session) = session();
+        let (g, _) = session.send("q", 10).unwrap();
+        session.on_event(g, Event::Failed("the answer was cut off".into()), 11);
+        assert_eq!(session.messages()[0].failed, "La respuesta se cortó");
+        let saved = store(&dir).load(session.open().id).unwrap();
+        assert_eq!(saved.messages[0].failed, "La respuesta se cortó");
+    }
+
+    #[test]
+    fn retrying_asks_the_same_question_again_without_repeating_it() {
+        let (_dir, mut session) = session();
+        let (g, first) = session.send("q", 10).unwrap();
+        session.on_event(g, Event::Text("par".into()), 11);
+        session.on_event(g, Event::Failed("the answer was cut off".into()), 11);
+        assert_eq!(session.messages().len(), 2, "the partial answer is kept");
+        let (g2, again) = session.retry(12).unwrap();
+        assert_eq!(
+            again.messages, first.messages,
+            "the partial answer is dropped"
+        );
+        assert_eq!(session.messages()[0].failed, "");
+        answer(&mut session, g2, "Paris");
+        assert_eq!(session.messages().len(), 2);
+    }
+
+    #[test]
+    fn there_is_nothing_to_retry_while_answering_or_after_a_good_answer() {
+        let (_dir, mut session) = session();
+        assert!(session.retry(9).is_none(), "empty chat");
+        let (g, _) = session.send("q", 10).unwrap();
+        assert!(session.retry(11).is_none(), "answering");
+        answer(&mut session, g, "A");
+        assert!(session.retry(12).is_none(), "answered");
+    }
+
+    #[test]
+    fn the_failure_never_goes_to_the_model() {
+        let (_dir, mut session) = session();
+        let (g, _) = session.send("q", 10).unwrap();
+        session.on_event(g, Event::Failed("the answer was cut off".into()), 11);
+        let (_, next) = session.send("again", 12).unwrap();
+        assert_eq!(
+            next.messages[0].failed, "La respuesta se cortó",
+            "history keeps it"
+        );
+        assert!(!crate::chat::body(&next).contains("failed"));
+    }
+
+    #[test]
+    fn the_system_message_is_fixed_when_the_chat_starts_and_saved_with_it() {
+        let (dir, mut session) = session();
+        session.set_system("A".into());
+        let (g, first) = session.send("hi", 10).unwrap();
+        assert_eq!(first.system, "A");
+        answer(&mut session, g, "hello");
+        session.set_system("B".into());
+        let (_, second) = session.send("again", 12).unwrap();
+        assert_eq!(
+            second.system, "A",
+            "changing it mid-chat would throw the cache away"
+        );
+        assert_eq!(store(&dir).load(session.open().id).unwrap().system, "A");
+    }
+
+    #[test]
+    fn a_chat_saved_without_a_system_message_keeps_asking_without_one() {
+        let (dir, mut session) = session();
+        let (g, _) = session.send("hi", 10).unwrap();
+        answer(&mut session, g, "hello");
+        let id = session.open().id;
+        let mut old = store(&dir).load(id).unwrap();
+        old.system.clear();
+        store(&dir).save(&old).unwrap();
+        session.new_chat(2_000_000);
+        session.set_system("A".into());
+        assert!(session.select(id, 12));
+        let (_, request) = session.send("more", 13).unwrap();
+        assert_eq!(request.system, "");
+    }
+
+    #[test]
+    fn choosing_another_model_renews_the_system_message() {
+        let (_dir, mut session) = session();
+        session.set_system("B".into());
+        session.set_model(Some("qwen3-0.6b".into()));
+        let (_, request) = session.send("hi", 10).unwrap();
+        assert_eq!(request.system, "B");
+        assert_eq!(request.model, "qwen3-0.6b");
     }
 
     #[test]

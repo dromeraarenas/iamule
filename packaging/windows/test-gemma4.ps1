@@ -27,7 +27,7 @@ $layersOf = @{ 'gemma-4-26b-a4b' = 30; 'nemotron-bolt-e4b' = 42; 'nemotron-bolt-
 $wanted = @($layersOf.Keys)
 
 function Call([string]$method, [string]$path, [string]$body = '') {
-    $req = @{ Uri = "$API$path"; Method = $method; UseBasicParsing = $true; TimeoutSec = 900; Headers = @{ Origin = $PanelOrigin } }
+    $req = @{ Uri = "$API$path"; Method = $method; UseBasicParsing = $true; TimeoutSec = 900; Headers = @{ Origin = $PanelOrigin; 'x-iamule-local' = (Get-LocalToken) } }
     if ($body) { $req.Body = $body; $req.ContentType = 'application/json' }
     try {
         $r = Invoke-WebRequest @req

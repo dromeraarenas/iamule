@@ -32,7 +32,7 @@ use crate::catalogue;
 use crate::clients;
 use crate::models_dir;
 use crate::peers;
-use crate::ui_status::{self, ConfirmedRequest, SelectionRequest, origin_ok};
+use crate::ui_status::{self, ConfirmedRequest, SelectionRequest, origin_ok, token_ok};
 
 /// Address of the panel. On loopback: the panel controls processes of this machine.
 const DEFAULT_HTTP: &str = "127.0.0.1:4666";
@@ -70,7 +70,8 @@ struct Ui {
     clients: PathBuf,
     model_file: PathBuf,
     draft_file: PathBuf,
-    origin: String,
+    /// The page's origin and the installation's local token: what an order must carry.
+    pass: Pass,
     /// The model chosen in the panel: one of the library, or empty to follow the network.
     selected: String,
     /// The small draft is chosen too; it does not change the network's model.
@@ -82,7 +83,7 @@ struct Ui {
 }
 
 impl Ui {
-    fn new(identity: PathBuf, origin: String, api_http: String) -> Self {
+    fn new(identity: PathBuf, pass: Pass, api_http: String) -> Self {
         let model_file = beside(&identity, MODEL_FILE);
         let draft_file = beside(&identity, DRAFT_FILE);
         // Only a catalogue model can be chosen: anything else reads as Auto.
@@ -101,12 +102,12 @@ impl Ui {
             supervisor: Supervisor::new(
                 identity,
                 exe,
-                origin.clone(),
+                pass.origin.clone(),
                 api_http.clone(),
                 Owner::Panel,
                 false,
             ),
-            origin,
+            pass,
             api_http,
         }
     }
@@ -123,6 +124,21 @@ impl Ui {
 }
 
 type Shared = Arc<Mutex<Ui>>;
+
+/// What the panel's page sends with every order, and the panel with every call to
+/// the API: its `Origin` (against other sites) and the local token (against local
+/// programs that only forge that header).
+#[derive(Clone)]
+struct Pass {
+    origin: String,
+    token: String,
+}
+
+impl Pass {
+    fn carried_by(&self, headers: &HeaderMap) -> bool {
+        origin_ok(headers, &self.origin) && token_ok(headers, &self.token)
+    }
+}
 
 fn lock(state: &Shared) -> MutexGuard<'_, Ui> {
     state
@@ -201,11 +217,12 @@ static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     ureq::Agent::new_with_config(config)
 });
 
-fn api_post(api_http: &str, path: &str, body: &impl Serialize, origin: &str) -> Result<ApiReply> {
+fn api_post(api_http: &str, path: &str, body: &impl Serialize, pass: &Pass) -> Result<ApiReply> {
     let url = format!("http://{api_http}{path}");
     let mut response = AGENT
         .post(&url)
-        .header("Origin", origin)
+        .header("Origin", &pass.origin)
+        .header(iamule_control::LOCAL_TOKEN_HEADER, &pass.token)
         .header("Content-Type", "application/json")
         .send(serde_json::to_string(body)?)?;
     Ok(ApiReply {
@@ -247,8 +264,32 @@ struct NodeRequest {
     confirm: bool,
 }
 
-async fn index() -> Html<&'static str> {
-    Html(include_str!("../ui/index.html"))
+/// The panel answers only to its own name: a page whose name resolves to
+/// 127.0.0.1 (DNS rebinding) reads neither the state nor the models folder.
+async fn this_machine_only(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let host = request
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok());
+    if crate::api::is_loopback_host(host) {
+        next.run(request).await
+    } else {
+        (StatusCode::FORBIDDEN, "this panel is only for this machine").into_response()
+    }
+}
+
+/// Where the page receives the local token.
+const TOKEN_PLACEHOLDER: &str = "{{IAMULE_LOCAL_TOKEN}}";
+
+/// The page, with the local token in its `iamule-local` meta. Safe to hand out: the
+/// page is only served to this machine's own name (`this_machine_only`), and another
+/// site's page cannot read it (same-origin policy) nor ask for it under a rebound name.
+async fn index(State(state): State<Shared>) -> Html<String> {
+    let token = lock(&state).pass.token.clone();
+    Html(include_str!("../ui/index.html").replace(TOKEN_PLACEHOLDER, &token))
 }
 
 async fn favicon() -> ([(axum::http::HeaderName, &'static str); 1], &'static [u8]) {
@@ -302,8 +343,14 @@ async fn models(State(state): State<Shared>) -> Json<Value> {
     }))
 }
 
-fn origin(state: &Shared) -> String {
-    lock(state).origin.clone()
+/// The pass, if `headers` carry it: an order from the panel's own page.
+fn from_page(state: &Shared, headers: &HeaderMap) -> Option<Pass> {
+    let pass = lock(state).pass.clone();
+    pass.carried_by(headers).then_some(pass)
+}
+
+fn not_the_page() -> Response {
+    refusal(StatusCode::FORBIDDEN, "origin not allowed")
 }
 
 /// Posts to the API without blocking the runtime and forwards its refusals
@@ -312,21 +359,20 @@ fn origin(state: &Shared) -> String {
 async fn forward(
     path: &'static str,
     body: impl Serialize + Send + 'static,
-    origin: String,
+    pass: Pass,
     api_http: String,
 ) -> std::result::Result<Value, Response> {
-    let reply = match tokio::task::spawn_blocking(move || api_post(&api_http, path, &body, &origin))
-        .await
-    {
-        Ok(Ok(reply)) => reply,
-        Ok(Err(e)) => {
-            return Err(refusal(
-                StatusCode::BAD_GATEWAY,
-                format!("the API does not answer: {e}"),
-            ));
-        }
-        Err(e) => return Err(refusal(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
-    };
+    let reply =
+        match tokio::task::spawn_blocking(move || api_post(&api_http, path, &body, &pass)).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(e)) => {
+                return Err(refusal(
+                    StatusCode::BAD_GATEWAY,
+                    format!("the API does not answer: {e}"),
+                ));
+            }
+            Err(e) => return Err(refusal(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        };
     if !reply.status.is_success() {
         return Err(refusal(reply.status, reply.text));
     }
@@ -342,10 +388,9 @@ async fn set_model(
     headers: HeaderMap,
     Json(request): Json<SelectionRequest>,
 ) -> Response {
-    let expected = origin(&state);
-    if !origin_ok(&headers, &expected) {
-        return refusal(StatusCode::FORBIDDEN, "origin not allowed");
-    }
+    let Some(pass) = from_page(&state, &headers) else {
+        return not_the_page();
+    };
     let id = if ui_status::is_auto(&request.id) {
         String::new()
     } else {
@@ -388,7 +433,7 @@ async fn set_model(
     if running {
         let sent = if id.is_empty() { "auto" } else { id.as_str() };
         let body = SelectionRequest { id: sent.into() };
-        if let Err(response) = forward("/api/model", body, expected, api_http).await {
+        if let Err(response) = forward("/api/model", body, pass, api_http).await {
             // The API refused: put the saved choice back.
             let _ = crate::write_atomic(&model_file, &previous);
             return response;
@@ -405,22 +450,22 @@ async fn set_model(
     Json(body).into_response()
 }
 
-/// No download without `confirm:true` and the panel's exact origin: both are
+/// No download without `confirm:true` and the panel's pass (exact origin and local
+/// token): both are
 /// refused before talking to the API, so not a byte is written.
 async fn download(
     State(state): State<Shared>,
     headers: HeaderMap,
     Json(request): Json<ConfirmedRequest>,
 ) -> Response {
-    let expected = origin(&state);
-    if !origin_ok(&headers, &expected) {
-        return refusal(StatusCode::FORBIDDEN, "origin not allowed");
-    }
+    let Some(pass) = from_page(&state, &headers) else {
+        return not_the_page();
+    };
     if !request.confirm {
         return refusal(StatusCode::FORBIDDEN, "a download needs confirm:true");
     }
     let api_http = lock(&state).api_http.clone();
-    match forward("/api/download", request, expected, api_http).await {
+    match forward("/api/download", request, pass, api_http).await {
         Ok(value) => Json(value).into_response(),
         Err(response) => response,
     }
@@ -432,15 +477,14 @@ async fn delete_model(
     headers: HeaderMap,
     Json(request): Json<ConfirmedRequest>,
 ) -> Response {
-    let expected = origin(&state);
-    if !origin_ok(&headers, &expected) {
-        return refusal(StatusCode::FORBIDDEN, "origin not allowed");
-    }
+    let Some(pass) = from_page(&state, &headers) else {
+        return not_the_page();
+    };
     if !request.confirm {
         return refusal(StatusCode::FORBIDDEN, "a deletion needs confirm:true");
     }
     let api_http = lock(&state).api_http.clone();
-    match forward("/api/delete", request, expected, api_http).await {
+    match forward("/api/delete", request, pass, api_http).await {
         Ok(value) => Json(value).into_response(),
         Err(response) => response,
     }
@@ -451,8 +495,8 @@ async fn set_mode(
     headers: HeaderMap,
     Json(request): Json<ModeRequest>,
 ) -> Response {
-    if !origin_ok(&headers, &origin(&state)) {
-        return refusal(StatusCode::FORBIDDEN, "origin not allowed");
+    if from_page(&state, &headers).is_none() {
+        return not_the_page();
     }
     let mut ui = lock(&state);
     let model = ui.model();
@@ -470,8 +514,8 @@ async fn node(
     headers: HeaderMap,
     Json(request): Json<NodeRequest>,
 ) -> Response {
-    if !origin_ok(&headers, &origin(&state)) {
-        return refusal(StatusCode::FORBIDDEN, "origin not allowed");
+    if from_page(&state, &headers).is_none() {
+        return not_the_page();
     }
     let mut ui = lock(&state);
     match request.action {
@@ -514,11 +558,12 @@ pub async fn run(args: UiArgs, identity: PathBuf) -> Result<()> {
             .with_context(|| "reading the panel's address")?
     );
     let api_http = api_addr().map_err(anyhow::Error::msg)?;
-    let state = Arc::new(Mutex::new(Ui::new(
-        identity,
-        origin.clone(),
-        api_http.to_string(),
-    )));
+    let token = iamule_control::local_token().context("reading the local token")?;
+    let pass = Pass {
+        origin: origin.clone(),
+        token,
+    };
+    let state = Arc::new(Mutex::new(Ui::new(identity, pass, api_http.to_string())));
     let app = Router::new()
         .route("/", get(index))
         .route("/favicon.ico", get(favicon))
@@ -529,6 +574,7 @@ pub async fn run(args: UiArgs, identity: PathBuf) -> Result<()> {
         .route("/ui/delete", post(delete_model))
         .route("/ui/mode", post(set_mode))
         .route("/ui/node", post(node))
+        .layer(axum::middleware::from_fn(this_machine_only))
         .with_state(state.clone());
     eprintln!("\nIAMule panel at {origin}\nPress Ctrl+C to close it.\n");
 
@@ -555,18 +601,53 @@ mod tests {
     use std::path::Path;
 
     const PANEL: &str = "http://127.0.0.1:4666";
+    /// The local token of the tests' panels: never the real one.
+    const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn test_pass(origin: &str) -> Pass {
+        Pass {
+            origin: origin.into(),
+            token: TEST_TOKEN.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_panel_answers_only_to_its_own_name() {
+        use axum::body::Body;
+        use tower::util::ServiceExt;
+        let app = Router::new()
+            .route("/ui/status", get(|| async { "state" }))
+            .layer(axum::middleware::from_fn(this_machine_only));
+        let status = |host: &'static str| {
+            let request = axum::http::Request::builder()
+                .uri("/ui/status")
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap();
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        assert_eq!(status("127.0.0.1:4666").await, StatusCode::OK);
+        assert_eq!(status("localhost:4666").await, StatusCode::OK);
+        assert_eq!(status("evil.example:4666").await, StatusCode::FORBIDDEN);
+    }
 
     fn state(dir: &Path) -> Shared {
         Arc::new(Mutex::new(Ui::new(
             dir.join("iamule-ui.key"),
-            PANEL.into(),
+            test_pass(PANEL),
             API_HTTP.into(),
         )))
     }
 
+    /// `origin` and the tests' local token, as the panel's page sends them.
     fn with_origin(origin: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(ORIGIN, origin.parse().unwrap());
+        headers.insert(
+            iamule_control::LOCAL_TOKEN_HEADER,
+            TEST_TOKEN.parse().unwrap(),
+        );
         headers
     }
 
@@ -881,7 +962,7 @@ mod tests {
         // the panel is opened again, the first start asks for it again.
         let new_session = Arc::new(Mutex::new(Ui::new(
             dir.path().join("iamule-ui.key"),
-            panel_origin(),
+            test_pass(&panel_origin()),
             API_HTTP.into(),
         )));
         let status_now = status(State(new_session.clone())).await.0;
@@ -1015,7 +1096,112 @@ mod tests {
 
     #[tokio::test]
     async fn the_page_links_its_favicon() {
-        let Html(page) = index().await;
+        let dir = tempfile::tempdir().unwrap();
+        let Html(page) = index(State(state(dir.path()))).await;
         assert!(page.contains(r#"<link rel="icon" href="/favicon.ico">"#));
+    }
+
+    #[tokio::test]
+    async fn the_page_gets_the_local_token_and_sends_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let Html(page) = index(State(state(dir.path()))).await;
+        assert!(
+            page.contains(&format!(
+                r#"<meta name="iamule-local" content="{TEST_TOKEN}">"#
+            )),
+            "the token replaces the placeholder"
+        );
+        assert!(!page.contains(TOKEN_PLACEHOLDER));
+        let source = include_str!("../ui/index.html");
+        assert!(source.contains(TOKEN_PLACEHOLDER));
+        assert!(source.contains("'X-IAMule-Local': localToken"));
+    }
+
+    #[test]
+    fn the_panel_forwards_its_origin_and_token_to_the_api() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            // The whole request, body included (`{"id":"auto"}`): closing with
+            // unread bytes would reset the connection.
+            while !seen.ends_with(b"}") {
+                let n = stream.read(&mut buf).unwrap();
+                seen.extend_from_slice(&buf[..n]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+            String::from_utf8_lossy(&seen).to_ascii_lowercase()
+        });
+        let reply = api_post(
+            &addr,
+            "/api/model",
+            &json!({ "id": "auto" }),
+            &test_pass(PANEL),
+        )
+        .unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+        let request = server.join().unwrap();
+        assert!(request.contains(&format!("origin: {PANEL}")), "{request}");
+        assert!(
+            request.contains(&format!("x-iamule-local: {TEST_TOKEN}")),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_panel_origin_without_the_local_token_orders_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let origin_only = || {
+            let mut headers = HeaderMap::new();
+            headers.insert(ORIGIN, PANEL.parse().unwrap());
+            headers
+        };
+        let mut wrong_token = origin_only();
+        wrong_token.insert(
+            iamule_control::LOCAL_TOKEN_HEADER,
+            "f".repeat(64).parse().unwrap(),
+        );
+        for headers in [origin_only(), wrong_token] {
+            let response = set_mode(
+                State(state.clone()),
+                headers.clone(),
+                mode_body(Mode::Internet, true),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let response = node(State(state.clone()), headers.clone(), node_body("stop")).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let response = set_model(
+                State(state.clone()),
+                headers.clone(),
+                Json(SelectionRequest {
+                    id: "qwen3-14b".into(),
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let response = download(
+                State(state.clone()),
+                headers,
+                Json(ConfirmedRequest {
+                    id: "qwen3-4b".into(),
+                    confirm: true,
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(
+            lock(&state).supervisor.mode(),
+            Mode::Local,
+            "nothing changed"
+        );
+        assert_eq!(lock(&state).selected, "");
     }
 }

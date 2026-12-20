@@ -46,6 +46,14 @@ function Uninstall([string[]]$more = @()) { Run-Script (Join-Path $installDir 'u
 function Raw-Path { (Get-Item -LiteralPath $envKey).GetValue('Path', '', 'DoNotExpandEnvironmentNames') }
 function Set-Raw-Path([string]$value) { Set-ItemProperty -LiteralPath $envKey -Name Path -Value $value -Type ExpandString }
 function Hold-Open([string]$file) { [IO.File]::Open($file, 'Open', 'Read', 'None') }
+function Wait-For([scriptblock]$condition, [int]$seconds) {
+    $end = (Get-Date).AddSeconds($seconds)
+    while ((Get-Date) -lt $end) {
+        if (& $condition) { return $true }
+        Start-Sleep -Milliseconds 100
+    }
+    return [bool](& $condition)
+}
 
 try {
     New-Item -ItemType Directory -Force $zip, "$home_\Local", "$home_\Roaming" | Out-Null
@@ -164,6 +172,73 @@ try {
     Check 'a_relative_models_dir_is_made_absolute_from_the_current_folder' {
         [IO.File]::ReadAllText("$configDir\models-dir.txt") -ieq (Join-Path $root 'relative models')
     }
+
+    # Update mode (what the app runs once a release is verified): it replaces the program
+    # only. Models, configuration, PATH and shortcuts stay as they are.
+    $resultFile = Join-Path $root 'update result.txt'
+    function Update([string[]]$more = @()) { Install (@('-Update', '-ResultFile', $resultFile) + $more) }
+    Set-Raw-Path 'C:\only-this'
+    Remove-Item "$startMenu\*.lnk" -Force
+    [IO.File]::WriteAllText("$configDir\models-dir.txt", 'D:\my models')
+    Set-Content "$configDir\identity.key" 'key'
+    Set-Content "$installDir\ggml\old.dll" 'old'
+    Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value '0.0.1'
+    $updated = Update
+    Check 'update_mode_replaces_the_program_and_says_ok' {
+        $version = ((& "$zip\iamule.exe" --version) -join ' ') -replace '^\s*iamule\s*', '' -replace '\s*\(.*\)\s*$', ''
+        $updated.Code -eq 0 -and [IO.File]::ReadAllText($resultFile) -eq "ok $($version.Trim())" -and
+        (Test-Path "$installDir\ggml\b.dll") -and -not (Test-Path "$installDir\ggml\old.dll") -and
+        -not (Test-Path "$installDir\ggml.old") -and
+        (Get-ItemProperty -LiteralPath $uninstallKey).DisplayVersion -eq $version.Trim()
+    }
+    Check 'update_mode_touches_no_models_config_path_or_shortcut' {
+        [IO.File]::ReadAllText("$configDir\models-dir.txt") -eq 'D:\my models' -and
+        (Get-Content "$configDir\identity.key") -eq 'key' -and (Test-Path $piece) -and
+        (Raw-Path) -eq 'C:\only-this' -and -not (Test-Path "$startMenu\IAMule.lnk")
+    }
+    # A copy that fails half way puts the installed version back as it was.
+    Copy-Item (Join-Path $env:WINDIR 'System32\hostname.exe') "$installDir\iamule-app.exe"
+    Copy-Item (Join-Path $env:WINDIR 'System32\whoami.exe') "$zip\iamule-app.exe"
+    $before = (Get-FileHash "$installDir\iamule-app.exe").Hash
+    $lock = Hold-Open "$zip\ggml\b.dll"
+    try { $broken = Update } finally { $lock.Close() }
+    Check 'a_failed_update_keeps_the_installed_version' {
+        $broken.Code -ne 0 -and [IO.File]::ReadAllText($resultFile) -like 'failed: *' -and
+        (Get-FileHash "$installDir\iamule-app.exe").Hash -eq $before -and
+        (Test-Path "$installDir\ggml\b.dll") -and (Test-Path "$installDir\iamule.exe") -and
+        @(Get-ChildItem -LiteralPath $installDir -Filter '*.old').Count -eq 0
+    }
+    # An old copy that cannot be removed stops the update before anything moves (a folder
+    # moved onto it would land inside it).
+    New-Item -ItemType Directory -Force "$installDir\ggml.old" | Out-Null
+    Set-Content "$installDir\ggml.old\held.txt" 'held'
+    $lock = Hold-Open "$installDir\ggml.old\held.txt"
+    try { $stuck = Update } finally { $lock.Close() }
+    Check 'an_old_copy_in_the_way_stops_the_update_unchanged' {
+        $stuck.Code -ne 0 -and [IO.File]::ReadAllText($resultFile) -like 'failed: *ggml.old*' -and
+        (Get-FileHash "$installDir\iamule-app.exe").Hash -eq $before -and
+        (Test-Path "$installDir\ggml\b.dll") -and -not (Test-Path "$installDir\ggml\ggml.old") -and
+        -not (Test-Path "$installDir\ggml.old\ggml")
+    }
+    Remove-Item -LiteralPath "$installDir\ggml.old" -Recurse -Force
+    # It says `running` at once, then waits for the program that started it (the app) to end.
+    Remove-Item -LiteralPath $resultFile -Force
+    $starter = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 6'
+    $quoted = @(Roots) | ForEach-Object { "`"$_`"" }
+    $installer = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList (@(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$zip\install.ps1`"", '-NoLaunch', '-Update',
+        '-ResultFile', "`"$resultFile`"", '-WaitPid', "$($starter.Id)") + $quoted)
+    $saidRunning = Wait-For { (Test-Path -LiteralPath $resultFile) -and [IO.File]::ReadAllText($resultFile) -eq 'running' } 5
+    $runningWhileWaiting = $saidRunning -and -not $starter.HasExited
+    $installer.WaitForExit()
+    Check 'update_mode_says_running_at_once_and_waits_for_the_program_that_started_it' {
+        $runningWhileWaiting -and $installer.ExitCode -eq 0 -and $starter.HasExited -and
+        [IO.File]::ReadAllText($resultFile) -like 'ok *' -and
+        (Get-FileHash "$installDir\iamule-app.exe").Hash -eq (Get-FileHash "$zip\iamule-app.exe").Hash
+    }
+    Remove-Item "$zip\iamule-app.exe", "$installDir\iamule-app.exe"
+    # Back to a normal installation (PATH and shortcuts) for the checks below.
+    $null = Install
 
     # A running IAMule stops both scripts before anything changes.
     $hash = (Get-FileHash "$installDir\iamule.exe").Hash

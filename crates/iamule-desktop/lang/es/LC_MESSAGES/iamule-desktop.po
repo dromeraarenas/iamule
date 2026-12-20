@@ -1,0 +1,1076 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: iamule-desktop\n"
+"Language: es\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Version {}"
+msgstr "Versión {}"
+
+msgid "Free software under the GNU AGPL-3.0-only license."
+msgstr "Software libre bajo la licencia GNU AGPL-3.0-only."
+
+msgid "“IAMule” and its logo identify the official project: derived versions must use another name."
+msgstr "«IAMule» y su logotipo identifican el proyecto oficial: las versiones derivadas deben usar otro nombre."
+
+msgid "Source code: github.com/dromeraarenas/iamule"
+msgstr "Código fuente: github.com/dromeraarenas/iamule"
+
+msgid "Interface built with Slint, used under the GPL-3.0 license:"
+msgstr "Interfaz hecha con Slint, usado bajo la licencia GPL-3.0:"
+
+msgid "Copy"
+msgstr "Copiar"
+
+msgid "Copy {}"
+msgstr "Copiar {}"
+
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgid "Generic"
+msgstr "Genérico"
+
+msgid "Model"
+msgstr "Modelo"
+
+msgid "Agent model"
+msgstr "Modelo del agente"
+
+msgid "Remove access"
+msgstr "Quitar acceso"
+
+msgid "Connection"
+msgstr "Conexión"
+
+msgid "Address"
+msgstr "Dirección"
+
+msgid "Key"
+msgstr "Clave"
+
+msgid "Format {}"
+msgstr "Formato {}"
+
+msgid "Copy configuration"
+msgstr "Copiar configuración"
+
+msgid "Set up OpenCode for me"
+msgstr "Configurar OpenCode por mí"
+
+msgid "Configuration"
+msgstr "Configuración"
+
+msgid "Activity"
+msgstr "Actividad"
+
+msgid "No activity yet."
+msgstr "Sin actividad todavía."
+
+msgid "{} tokens"
+msgstr "{} tokens"
+
+msgid "{n} node"
+msgid_plural "{n} nodes"
+msgstr[0] "{n} nodo"
+msgstr[1] "{n} nodos"
+
+msgid "Remove access for {}?"
+msgstr "¿Quitar el acceso a {}?"
+
+msgid "Its key will stop working. The agent stays in the list as “No access”."
+msgstr "Su clave dejará de funcionar. El agente sigue en la lista como «Sin acceso»."
+
+msgid "Confirm remove access"
+msgstr "Confirmar quitar acceso"
+
+msgid "Set up OpenCode"
+msgstr "Configurar OpenCode"
+
+msgid "{} will be written. If it already exists, a copy is kept."
+msgstr "Se escribirá {}. Si ya existe, se guarda una copia."
+
+msgid "Write"
+msgstr "Escribir"
+
+msgid "New agent"
+msgstr "Nuevo agente"
+
+msgid "Agent name"
+msgstr "Nombre del agente"
+
+msgid "Create"
+msgstr "Crear"
+
+msgid "Downloads"
+msgstr "Descargas"
+
+msgid "No data."
+msgstr "Sin datos."
+
+msgid "Credits"
+msgstr "Créditos"
+
+msgid "Connect to the internet?"
+msgstr "¿Conectar a internet?"
+
+msgid "The node will be visible outside your local network."
+msgstr "El nodo será visible fuera de tu red local."
+
+msgid "Local only"
+msgstr "Solo local"
+
+msgid "Connect"
+msgstr "Conectar"
+
+msgid "Open"
+msgstr "Abrir"
+
+msgid "Quit"
+msgstr "Salir"
+
+msgid "Chat model"
+msgstr "Modelo del chat"
+
+msgid "Copy chat"
+msgstr "Copiar chat"
+
+msgid "Delete chat"
+msgstr "Borrar chat"
+
+msgid "Welcome to IAMule"
+msgstr "Te damos la bienvenida a IAMule"
+
+msgid "Type to start. The chat stays on this computer."
+msgstr "Escribe para empezar. El chat se queda en este equipo."
+
+msgid "Searched: {}"
+msgstr "Buscado: {}"
+
+msgid "Copy code"
+msgstr "Copiar código"
+
+msgid "Code"
+msgstr "Código"
+
+msgid "Copied"
+msgstr "Copiado"
+
+msgid "Copy message"
+msgstr "Copiar mensaje"
+
+msgid "Could not answer: {}"
+msgstr "No se pudo responder: {}"
+
+msgid "Retry"
+msgstr "Reintentar"
+
+msgid "Message"
+msgstr "Mensaje"
+
+msgid "Send"
+msgstr "Enviar"
+
+msgid "Stop"
+msgstr "Detener"
+
+msgid "Delete this chat?"
+msgstr "¿Borrar este chat?"
+
+msgid "It is deleted from this computer and cannot be recovered."
+msgstr "Se borra de este equipo y no se puede recuperar."
+
+msgid "Delete"
+msgstr "Borrar"
+
+msgid "Already have models downloaded? Choose their folder"
+msgstr "¿Ya tienes modelos descargados? Elige su carpeta"
+
+msgid "Choose folder…"
+msgstr "Elegir carpeta…"
+
+msgid "Has access"
+msgstr "Con acceso"
+
+msgid "No key"
+msgstr "Sin clave"
+
+msgid "+ New chat"
+msgstr "+ Nuevo chat"
+
+msgid "Connected agents"
+msgstr "Agentes conectados"
+
+msgid "+ Agent"
+msgstr "+ Agente"
+
+msgid "No agents yet. Create one to give it its key."
+msgstr "Ningún agente todavía. Crea uno para darle su clave."
+
+msgid "Add key"
+msgstr "Añadir clave"
+
+msgid "Connect to the internet"
+msgstr "Conectar a internet"
+
+msgid "Node connection"
+msgstr "Conexión del nodo"
+
+msgid "Models"
+msgstr "Modelos"
+
+msgid "Starting…"
+msgstr "Arrancando…"
+
+msgid "Catalogue"
+msgstr "Catálogo"
+
+msgid "No catalogue data: the node is not running."
+msgstr "Sin datos del catálogo: el nodo no está en marcha."
+
+msgid "IAMule picks the model according to what the network serves."
+msgstr "IAMule elige el modelo según lo que sirva la red."
+
+msgid "Pick a model by hand or go back to Auto."
+msgstr "Elige un modelo a mano o vuelve a Auto."
+
+msgid "in use"
+msgstr "en uso"
+
+msgid "Choose"
+msgstr "Elegir"
+
+msgid "Choose {}"
+msgstr "Elegir {}"
+
+msgid "Download"
+msgstr "Descargar"
+
+msgid "Download {}"
+msgstr "Descargar {}"
+
+msgid "Delete {}"
+msgstr "Borrar {}"
+
+msgid "Takes {} · needs {} of memory"
+msgstr "Ocupa {} · pide {} de memoria"
+
+msgid "Needs the network"
+msgstr "Necesita la red"
+
+msgid "Download {}? It takes {}."
+msgstr "¿Descargar {}? Ocupa {}."
+
+msgid "Delete {} from this PC? It frees up to {}."
+msgstr "¿Borrar {} de este PC? Libera hasta {}."
+
+msgid "Confirm"
+msgstr "Confirmar"
+
+msgid "On the network"
+msgstr "En la red"
+
+msgid "Loading models…"
+msgstr "Cargando modelos…"
+
+msgid "You have no models yet"
+msgstr "Aún no tienes modelos"
+
+msgid "They will show up here when the network serves them."
+msgstr "Cuando la red los sirva aparecerán aquí."
+
+msgid "This PC"
+msgstr "Este PC"
+
+msgid "Votes"
+msgstr "Votos"
+
+msgid "Node"
+msgstr "Nodo"
+
+msgid "Memory offered"
+msgstr "Memoria ofrecida"
+
+msgid "Votes for"
+msgstr "Vota por"
+
+msgid "Accepts"
+msgstr "Acepta"
+
+msgid "Network"
+msgstr "Red"
+
+msgid "Loading the network…"
+msgstr "Cargando la red…"
+
+msgid "There are no nodes on the network yet"
+msgstr "Todavía no hay nodos en la red"
+
+msgid "Connect a node to see peers, latency and coverage."
+msgstr "Conecta un nodo para ver pares, latencia y cobertura."
+
+msgid "Peer"
+msgstr "Par"
+
+msgid "Serves"
+msgstr "Sirve"
+
+msgid "Latency"
+msgstr "Latencia"
+
+msgid "Traffic"
+msgstr "Tráfico"
+
+msgid "Section {}"
+msgstr "Sección {}"
+
+msgid "Settings"
+msgstr "Ajustes"
+
+msgid "Appearance"
+msgstr "Apariencia"
+
+msgid "Theme"
+msgstr "Tema"
+
+msgid "Dark"
+msgstr "Oscuro"
+
+msgid "Light"
+msgstr "Claro"
+
+msgid "System"
+msgstr "Del sistema"
+
+msgid "Language"
+msgstr "Idioma"
+
+msgid "Off: only nodes on your local network."
+msgstr "Apagado: solo nodos de tu red local."
+
+msgid "Only agents with a key"
+msgstr "Solo agentes con clave"
+
+msgid "Anything that arrives without a key is rejected."
+msgstr "Lo que llegue sin clave se rechaza."
+
+msgid "Start the node to change it."
+msgstr "Arranca el nodo para cambiarlo."
+
+msgid "Models and folders"
+msgstr "Modelos y carpetas"
+
+msgid "Models folder"
+msgstr "Carpeta de modelos"
+
+msgid "Fixed by the IAMULE_MODELS_DIR variable."
+msgstr "La fija la variable IAMULE_MODELS_DIR."
+
+msgid "Changing it restarts the node. Models already downloaded are not moved."
+msgstr "Cambiarla reinicia el nodo. Los modelos ya descargados no se mueven."
+
+msgid "Change folder"
+msgstr "Cambiar carpeta"
+
+msgid "Performance and GPU"
+msgstr "Rendimiento y GPU"
+
+msgid "Share my GPU and memory"
+msgstr "Compartir mi GPU y memoria"
+
+msgid "Off: this computer uses the network without serving models."
+msgstr "Apagado: este equipo usa la red sin servir modelos."
+
+msgid "Memory"
+msgstr "Memoria"
+
+msgid "RAM for IAMule"
+msgstr "RAM para IAMule"
+
+msgid "Share of the free memory (plus what IAMule already uses) the node may take."
+msgstr "Parte de la memoria libre (más la que IAMule ya usa) que puede tomar el nodo."
+
+msgid "GPU memory for IAMule"
+msgstr "Memoria de la GPU para IAMule"
+
+msgid "Saving restarts the node."
+msgstr "Al guardar se reinicia el nodo."
+
+msgid "Save memory shares"
+msgstr "Guardar el reparto de memoria"
+
+msgid "Updates"
+msgstr "Actualizaciones"
+
+msgid "Check for updates"
+msgstr "Buscar actualizaciones"
+
+msgid "Once a day the app asks GitHub for the latest release, so GitHub sees this computer's IP address. Off: no request is made."
+msgstr "Una vez al día la app pregunta a GitHub por la última versión, así que GitHub ve la dirección IP de este ordenador. Apagado: no se hace ninguna petición."
+
+msgid "Update to {}"
+msgstr "Actualizar a {}"
+
+msgid "Update IAMule to {}?"
+msgstr "¿Actualizar IAMule a {}?"
+
+msgid "The node stops and IAMule closes while the new version installs; it opens again when done. Models and settings are kept."
+msgstr "El nodo se detiene e IAMule se cierra mientras se instala la versión nueva; vuelve a abrirse al terminar. Los modelos y los ajustes se conservan."
+
+msgid "Update"
+msgstr "Actualizar"
+
+msgid "Advanced"
+msgstr "Avanzado"
+
+msgid "Keep running in the tray when closed"
+msgstr "Seguir en la bandeja al cerrar"
+
+msgid "Off: closing the window quits IAMule and stops the node."
+msgstr "Apagado: cerrar la ventana sale de IAMule y para el nodo."
+
+msgid "Tell the model this computer's hardware"
+msgstr "Decir al modelo el hardware de este equipo"
+
+msgid "The chat tells the model the system, CPU, RAM and GPU. Off by default."
+msgstr "El chat le cuenta al modelo el sistema, la CPU, la RAM y la GPU. Apagado por defecto."
+
+msgid "Search the internet from the chat"
+msgstr "Buscar en internet desde el chat"
+
+msgid "Searches go from this computer to the chosen search engine (DuckDuckGo, or your SearXNG instance). Off by default; applies to new chats."
+msgstr "Las búsquedas salen de este equipo hacia el buscador elegido (DuckDuckGo, o tu instancia SearXNG). Apagado por defecto; vale para los chats nuevos."
+
+msgid "Your own SearXNG instance (optional)"
+msgstr "Instancia SearXNG propia (opcional)"
+
+msgid "Its address, for example https://searx.example.org. Empty: DuckDuckGo."
+msgstr "Su dirección, por ejemplo https://searx.ejemplo.org. Vacío: DuckDuckGo."
+
+msgid "SearXNG instance"
+msgstr "Instancia SearXNG"
+
+msgid "Save"
+msgstr "Guardar"
+
+msgid "Save SearXNG instance"
+msgstr "Guardar instancia SearXNG"
+
+msgid "Dark theme"
+msgstr "Tema oscuro"
+
+msgid "Switch to light theme"
+msgstr "Cambiar a tema claro"
+
+msgid "Switch to dark theme"
+msgstr "Cambiar a tema oscuro"
+
+msgid "Stop node"
+msgstr "Parar nodo"
+
+msgid "Start node"
+msgstr "Iniciar nodo"
+
+msgid "Home"
+msgstr "Inicio"
+
+msgid "Models on the network"
+msgstr "Modelos en la red"
+
+msgid "About"
+msgstr "Acerca de"
+
+msgctxt "rust"
+msgid "language-name"
+msgstr "Español"
+
+msgctxt "rust"
+msgid "decimal-separator"
+msgstr ","
+
+msgctxt "rust"
+msgid "not measured"
+msgstr "sin medir"
+
+msgctxt "rust"
+msgid "This PC"
+msgstr "Este PC"
+
+msgctxt "rust"
+msgid "Direct"
+msgstr "Directa"
+
+msgctxt "rust"
+msgid "Direct (hole-punched)"
+msgstr "Directa (perforada)"
+
+msgctxt "rust"
+msgid "Via relay"
+msgstr "Por relé"
+
+msgctxt "rust"
+msgid "RAM {} ({} free)"
+msgstr "RAM {} (libre {})"
+
+msgctxt "rust"
+msgid "RAM offered {}"
+msgstr "RAM ofrecida {}"
+
+msgctxt "rust"
+msgid "{} ms/layer"
+msgstr "{} ms/capa"
+
+msgctxt "rust"
+msgid "Turns served to others"
+msgstr "Turnos atendidos a otros"
+
+msgctxt "rust"
+msgid "Layers served"
+msgstr "Capas servidas"
+
+msgctxt "rust"
+msgid "Pieces stored"
+msgstr "Piezas guardadas"
+
+msgctxt "rust"
+msgid "disk {}"
+msgstr "disco {}"
+
+msgctxt "rust"
+msgid "loading {}"
+msgstr "cargando {}"
+
+msgctxt "rust"
+msgid "nothing"
+msgstr "nada"
+
+msgctxt "rust"
+msgid "no model"
+msgstr "sin modelo"
+
+msgctxt "rust"
+msgid "model {}"
+msgstr "modelo {}"
+
+msgctxt "rust"
+msgid "Requests to this API"
+msgstr "Peticiones a esta API"
+
+msgctxt "rust"
+msgid "Bytes shared"
+msgstr "Bytes compartidos"
+
+msgctxt "rust"
+msgid "local estimate"
+msgstr "estimación local"
+
+msgctxt "rust"
+msgid "Ready"
+msgstr "Listo"
+
+msgctxt "rust"
+msgid "Loading"
+msgstr "Cargando"
+
+msgctxt "rust"
+msgid "Missing layers"
+msgstr "Faltan capas"
+
+msgctxt "rust"
+msgid "Unknown"
+msgstr "Desconocido"
+
+msgctxt "rust"
+msgid "{}/{} layers"
+msgstr "{}/{} capas"
+
+msgctxt "rust"
+msgid "{} layers"
+msgstr "{} capas"
+
+msgctxt "rust"
+msgid "≈ {} tok/s"
+msgstr "≈ {} tok/s"
+
+msgctxt "rust"
+msgid "none"
+msgstr "ninguno"
+
+msgctxt "rust"
+msgid "only its own"
+msgstr "solo el suyo"
+
+msgctxt "rust"
+msgid "Downloading {} %"
+msgstr "Descargando {} %"
+
+msgctxt "rust"
+msgid "On disk"
+msgstr "En disco"
+
+msgctxt "rust"
+msgid "Partial {} %"
+msgstr "Parcial {} %"
+
+msgctxt "rust"
+msgid "Not downloaded"
+msgstr "No descargado"
+
+msgctxt "rust"
+msgid "draft only: it does not change the network's model"
+msgstr "solo borrador: no cambia el modelo de la red"
+
+msgctxt "rust"
+msgid "outside the Auto ladder: pick it by hand"
+msgstr "fuera de la escalera de Auto: se elige a mano"
+
+msgctxt "rust"
+msgid "Needs the network"
+msgstr "Necesita la red"
+
+msgctxt "rust"
+msgid "Fits on this PC"
+msgstr "Cabe en este PC"
+
+msgctxt "rust"
+msgid "The last download failed."
+msgstr "La última descarga falló."
+
+msgctxt "rust"
+msgid "Left to download"
+msgstr "Pendiente de bajar"
+
+msgctxt "rust"
+msgid "could not be read"
+msgstr "no se pudo leer"
+
+msgctxt "rust"
+msgid "{}/{} pieces · {} on disk · {} pending ({} %)"
+msgstr "{}/{} piezas · {} en disco · {} pendiente ({} %)"
+
+msgctxt "rust"
+msgid "{} of {} ({} %)"
+msgstr "{} de {} ({} %)"
+
+msgctxt "rust"
+msgid "Download queue"
+msgstr "Cola de descarga"
+
+msgctxt "rust"
+msgid "{}/{} files · {} on disk · {} pending"
+msgstr "{}/{} ficheros · {} en disco · {} pendiente"
+
+msgctxt "rust"
+msgid "Credits (local estimate)"
+msgstr "Créditos (estimación local)"
+
+msgctxt "rust"
+msgid "Formula"
+msgstr "Fórmula"
+
+msgctxt "rust"
+msgid "Other client"
+msgstr "Otro cliente"
+
+msgctxt "rust"
+msgid "{} ago"
+msgstr "hace {}"
+
+msgctxt "rust"
+msgid "Working <1 min"
+msgstr "Trabajando <1 min"
+
+msgctxt "rust"
+msgid "Working {} min"
+msgstr "Trabajando {} min"
+
+msgctxt "rust"
+msgid "Queued"
+msgstr "En cola"
+
+msgctxt "rust"
+msgid "Not used"
+msgstr "Sin uso"
+
+msgctxt "rust"
+msgid "No access"
+msgstr "Sin acceso"
+
+msgctxt "rust"
+msgid "Has access"
+msgstr "Con acceso"
+
+msgctxt "rust"
+msgid "Unknown ({})"
+msgstr "Desconocida ({})"
+
+msgctxt "rust"
+msgid "No key"
+msgstr "Sin clave"
+
+msgctxt "rust"
+msgid "{} tok/s"
+msgstr "{} tok/s"
+
+msgctxt "rust"
+msgid "asked for {}, not available: served by {}"
+msgstr "pedido {}, no disponible: atendido por {}"
+
+msgctxt "rust"
+msgid "Auto (light request)"
+msgstr "Auto (petición ligera)"
+
+msgctxt "rust"
+msgid "Auto (heavy request)"
+msgstr "Auto (petición pesada)"
+
+msgctxt "rust"
+msgid "{}: {} saturated, served by {}"
+msgstr "{}: {} saturado, atendido por {}"
+
+msgctxt "rust"
+msgid "Peers"
+msgstr "Pares"
+
+msgctxt "rust"
+msgid "Credits"
+msgstr "Créditos"
+
+msgctxt "rust"
+msgid "Model: Auto"
+msgstr "Modelo: Auto"
+
+msgctxt "rust"
+msgid "Model: Auto · {}"
+msgstr "Modelo: Auto · {}"
+
+msgctxt "rust"
+msgid "Model: {}"
+msgstr "Modelo: {}"
+
+msgctxt "rust"
+msgid "Model: {} · served by {}"
+msgstr "Modelo: {} · atendido por {}"
+
+msgctxt "rust"
+msgid "No results."
+msgstr "Sin resultados."
+
+msgctxt "rust"
+msgid "You"
+msgstr "Tú"
+
+msgctxt "rust"
+msgid "Searched: {}"
+msgstr "Buscado: {}"
+
+msgctxt "rust"
+msgid "Context: {} tokens ({} already on the nodes)"
+msgstr "Contexto: {} tokens ({} ya en los nodos)"
+
+msgctxt "rust"
+msgid "Node stopped"
+msgstr "Nodo parado"
+
+msgctxt "rust"
+msgid "Starting the node…"
+msgstr "Arrancando el nodo…"
+
+msgctxt "rust"
+msgid "Looking for nodes on the local network…"
+msgstr "Buscando nodos en la red local…"
+
+msgctxt "rust"
+msgid "Looking on the internet (DHT)…"
+msgstr "Buscando en internet (DHT)…"
+
+msgctxt "rust"
+msgid "No peers connected"
+msgstr "Sin pares conectados"
+
+msgctxt "rust"
+msgid "There is an IAMule node open outside the app: read only."
+msgstr "Hay un nodo de IAMule abierto fuera de la app: solo lectura."
+
+msgctxt "rust"
+msgid "There is an IAMule API open outside the app: read only."
+msgstr "Hay una API de IAMule abierta fuera de la app: solo lectura."
+
+msgctxt "rust"
+msgid "iamule was not found next to the app."
+msgstr "No se encuentra iamule junto a la app."
+
+msgctxt "rust"
+msgid "The node does not start: {}"
+msgstr "El nodo no arranca: {}"
+
+msgctxt "rust"
+msgid "The API does not start: {}"
+msgstr "La API no arranca: {}"
+
+msgctxt "rust"
+msgid "The setting could not be saved: {}"
+msgstr "No se pudo guardar el ajuste: {}"
+
+msgctxt "rust"
+msgid "The node is already running."
+msgstr "El nodo ya está en marcha."
+
+msgctxt "rust"
+msgid "Connecting to the internet needs confirmation."
+msgstr "Conectar a internet necesita confirmación."
+
+msgctxt "rust"
+msgid "Type the full path of the folder (for example D:\\models)."
+msgstr "Escribe la ruta completa de la carpeta (por ejemplo D:\\modelos)."
+
+msgctxt "rust"
+msgid "That path is a file, not a folder."
+msgstr "Esa ruta es un fichero, no una carpeta."
+
+msgctxt "rust"
+msgid "The folder is fixed by the {} variable."
+msgstr "La carpeta la fija la variable {}."
+
+msgctxt "rust"
+msgid "The {} variable fixes this share: the setting is saved but not used."
+msgstr "La variable {} fija este reparto: el ajuste se guarda, pero no se usa."
+
+msgctxt "rust"
+msgid "The folder could not be saved: {}"
+msgstr "No se pudo guardar la carpeta: {}"
+
+msgctxt "rust"
+msgid "Saved. It will apply when you restart the node: connecting to the internet needs your confirmation in this session."
+msgstr "Guardado. Se aplicará cuando reinicies el nodo: conectar a internet necesita tu confirmación en esta sesión."
+
+msgctxt "rust"
+msgid "New chat"
+msgstr "Chat nuevo"
+
+msgctxt "rust"
+msgid "Starting…"
+msgstr "Arrancando…"
+
+msgctxt "rust"
+msgid "No data: the node is not running."
+msgstr "Sin datos: el nodo no está en marcha."
+
+msgctxt "rust"
+msgid "The model is loading… it tries again by itself"
+msgstr "El modelo está cargando… se reintenta solo"
+
+msgctxt "rust"
+msgid "The model wanted to search the internet, but search is off in Settings."
+msgstr "El modelo quiso buscar en internet, pero la búsqueda está apagada en Ajustes."
+
+msgctxt "rust"
+msgid "The model did not manage to answer after searching."
+msgstr "El modelo no llegó a responder después de buscar."
+
+msgctxt "rust"
+msgid "The node is still starting"
+msgstr "El nodo todavía está arrancando"
+
+msgctxt "rust"
+msgid "This computer has no free memory for the conversation right now"
+msgstr "Este equipo no tiene memoria libre para la conversación ahora"
+
+msgctxt "rust"
+msgid "No node that serves the model is connected yet"
+msgstr "Todavía no hay ningún nodo conectado que sirva el modelo"
+
+msgctxt "rust"
+msgid "Writing on this machine…"
+msgstr "Escribiendo en esta máquina…"
+
+msgctxt "rust"
+msgid "This machine answers by itself…"
+msgstr "Esta máquina responde sola…"
+
+msgctxt "rust"
+msgid "The nodes are serving the layers…"
+msgstr "Los nodos sirven las capas…"
+
+msgctxt "rust"
+msgid "The IAMule API did not answer"
+msgstr "La API de IAMule no contestó"
+
+msgctxt "rust"
+msgid "The answer was cut off"
+msgstr "La respuesta se cortó"
+
+msgctxt "rust"
+msgid "Thinking…"
+msgstr "Pensando…"
+
+msgctxt "rust"
+msgid "Could not: {}"
+msgstr "No se pudo: {}"
+
+msgctxt "rust"
+msgid "the OpenCode configuration is not plain JSON: copy it by hand"
+msgstr "la configuración de OpenCode no es JSON simple: cópiala a mano"
+
+msgctxt "rust"
+msgid "choose an agent with access first: there is no key to write"
+msgstr "elige primero un agente con acceso: no hay clave que escribir"
+
+msgctxt "rust"
+msgid "the IAMule API did not answer"
+msgstr "la API de IAMule no contestó"
+
+msgctxt "rust"
+msgid "the agent needs a name with letters or numbers, 64 characters at most"
+msgstr "el agente necesita un nombre con letras o números, de 64 caracteres como máximo"
+
+msgctxt "rust"
+msgid "an agent with this name already has access"
+msgstr "ya hay un agente con ese nombre y con acceso"
+
+msgctxt "rust"
+msgid "that agent no longer exists"
+msgstr "ese agente ya no existe"
+
+msgctxt "rust"
+msgid "the file could not be written"
+msgstr "no se pudo escribir el fichero"
+
+msgctxt "rust"
+msgid "the personal folder was not found"
+msgstr "no se encuentra la carpeta personal"
+
+msgctxt "rust"
+msgid "OpenCode configuration written to {}."
+msgstr "Configuración de OpenCode escrita en {}."
+
+msgctxt "rust"
+msgid "This system has no tray: closing the window quits IAMule."
+msgstr "Este sistema no tiene bandeja: cerrar la ventana sale de IAMule."
+
+msgctxt "rust"
+msgid "Type the full address, starting with http:// or https://."
+msgstr "Escribe la dirección completa, empezando por http:// o https://."
+
+msgctxt "rust"
+msgid "Key created for {}."
+msgstr "Clave creada para {}."
+
+msgctxt "rust"
+msgid "Total on disk"
+msgstr "En el disco"
+
+msgctxt "rust"
+msgid "System"
+msgstr "Del sistema"
+
+msgctxt "rust"
+msgid "{} node"
+msgid_plural "{} nodes"
+msgstr[0] "{} nodo"
+msgstr[1] "{} nodos"
+
+msgctxt "rust"
+msgid "{} peer"
+msgid_plural "{} peers"
+msgstr[0] "{} par"
+msgstr[1] "{} pares"
+
+msgctxt "rust"
+msgid "{} request"
+msgid_plural "{} requests"
+msgstr[0] "{} petición"
+msgstr[1] "{} peticiones"
+
+msgctxt "rust"
+msgid "{} peer connected"
+msgid_plural "{} peers connected"
+msgstr[0] "{} par conectado"
+msgstr[1] "{} pares conectados"
+
+msgctxt "rust"
+msgid "Network"
+msgstr "Red"
+
+msgctxt "rust"
+msgid "{} (update: {})"
+msgstr "{} (actualiza: {})"
+
+msgctxt "rust"
+msgid "Applies when the node restarts."
+msgstr "Se aplica al reiniciar el nodo."
+
+msgctxt "rust"
+msgid "IAMule {} is available."
+msgstr "IAMule {} está disponible."
+
+msgctxt "rust"
+msgid "IAMule {} is up to date."
+msgstr "IAMule {} está al día."
+
+msgctxt "rust"
+msgid "Downloading IAMule {}: {} %"
+msgstr "Descargando IAMule {}: {} %"
+
+msgctxt "rust"
+msgid "Downloading IAMule {}: {} MB"
+msgstr "Descargando IAMule {}: {} MB"
+
+msgctxt "rust"
+msgid "Checking the signature of the update…"
+msgstr "Comprobando la firma de la actualización…"
+
+msgctxt "rust"
+msgid "Extracting the update…"
+msgstr "Extrayendo la actualización…"
+
+msgctxt "rust"
+msgid "there is no update for this system"
+msgstr "no hay actualización para este sistema"
+
+msgctxt "rust"
+msgid "IAMule is running as administrator; open it normally to update it"
+msgstr "IAMule se está ejecutando como administrador; ábrelo de forma normal para actualizarlo"
+
+msgctxt "rust"
+msgid "the download failed"
+msgstr "la descarga ha fallado"
+
+msgctxt "rust"
+msgid "the signature of the release is not valid"
+msgstr "la firma de la versión no es válida"
+
+msgctxt "rust"
+msgid "the signed list of hashes does not include this system's archive"
+msgstr "la lista firmada de hashes no incluye el archivo de este sistema"
+
+msgctxt "rust"
+msgid "the downloaded archive is not the signed one"
+msgstr "el archivo descargado no es el firmado"
+
+msgctxt "rust"
+msgid "the archive could not be extracted"
+msgstr "no se ha podido extraer el archivo"
+
+msgctxt "rust"
+msgid "the installer could not be started"
+msgstr "no se ha podido iniciar el instalador"
+
+msgctxt "rust"
+msgid "Not updated: {}"
+msgstr "No se ha actualizado: {}"
+
+msgctxt "rust"
+msgid "IAMule was updated to {}."
+msgstr "IAMule se ha actualizado a {}."
+
+msgctxt "rust"
+msgid "The update failed and IAMule {} was kept: {}"
+msgstr "La actualización ha fallado y se conserva IAMule {}: {}"
+
+msgctxt "rust"
+msgid "Closing IAMule to install the update…"
+msgstr "Cerrando IAMule para instalar la actualización…"

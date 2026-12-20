@@ -1,6 +1,8 @@
-# Helpers shared by the end-to-end scripts (dot-sourced): the temp folder with its own
+﻿# Helpers shared by the end-to-end scripts (dot-sourced): the temp folder with its own
 # identity, the process and screenshot helpers. The caller sets $App, $Models, $OutDir
-# and $Tag (the name of its temp folder) first.
+# and $Tag (the name of its temp folder) first. $Lang is the language of the window:
+# Spanish unless the caller says another (the scripts look for the Spanish names), or 'saved' to
+# leave $env:IAMULE_LANG unset and use what the app saved.
 
 if (-not $Scale) { $Scale = 1.0 }
 
@@ -19,8 +21,16 @@ $identity = Join-Path $tmp 'identity.key'
 $children = Join-Path $tmp 'iamule-children.json'
 New-Item -ItemType Directory -Force $tmp, "$tmp\appdata", "$tmp\local" | Out-Null
 $env:APPDATA = "$tmp\appdata"; $env:LOCALAPPDATA = "$tmp\local"; $env:IAMULE_MODELS_DIR = $Models; $env:SLINT_SCALE_FACTOR = "$Scale"
+if ($Lang -eq 'saved') { Remove-Item Env:IAMULE_LANG -ErrorAction SilentlyContinue } elseif ($Lang) { $env:IAMULE_LANG = $Lang } else { $env:IAMULE_LANG = 'es' }
 Set-Location $tmp
 $failed = $false
+
+# The local token the app, the panel and the API share (created in this run's APPDATA):
+# the calls only the panel may make need it beside the panel's Origin.
+function Get-LocalToken {
+    $file = Join-Path $env:APPDATA 'iamule\local.token'
+    if (Test-Path -LiteralPath $file) { (Get-Content -Raw -LiteralPath $file).Trim() } else { '' }
+}
 
 function Get-FreePort {
     $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)

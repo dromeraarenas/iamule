@@ -234,6 +234,11 @@ pub fn stage_device() -> Result<Device> {
     Ok(DEVICE.get_or_init(|| device).clone())
 }
 
+/// The device this process already settled on (`stage_device`), if any. Never creates it.
+pub fn active_device() -> Option<&'static Device> {
+    DEVICE.get()
+}
+
 /// The first GPU, once a kernel has run on it. The driver compiles candle's kernels
 /// (PTX in the executable) on first use, and refuses when it is older than the CUDA
 /// they were built with or the GPU older than the architecture they target.

@@ -32,7 +32,7 @@ $cardName = [IO.Path]::GetFileName(([Uri]$card.url).AbsolutePath)
 $PanelOrigin = 'http://127.0.0.1:4666'
 
 function Call([string]$method, [string]$path, [string]$body = '') {
-    $req = @{ Uri = "$API$path"; Method = $method; UseBasicParsing = $true; TimeoutSec = 900; Headers = @{ Origin = $PanelOrigin } }
+    $req = @{ Uri = "$API$path"; Method = $method; UseBasicParsing = $true; TimeoutSec = 900; Headers = @{ Origin = $PanelOrigin; 'x-iamule-local' = (Get-LocalToken) } }
     if ($body) { $req.Body = $body; $req.ContentType = 'application/json' }
     try {
         $r = Invoke-WebRequest @req

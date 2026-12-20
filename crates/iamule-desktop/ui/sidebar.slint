@@ -1,4 +1,4 @@
-﻿import { Theme } from "theme.slint";
+import { Theme } from "theme.slint";
 
 export enum Page { home, network, models, downloads, credits, settings, about }
 
@@ -18,6 +18,102 @@ export component Hint inherits Rectangle {
         text: root.text;
         color: Theme.text;
         font-size: Theme.font-small;
+    }
+}
+
+// The flag of a language by its code; a globe for the system's choice or one
+// with no flag drawn yet.
+export global Flags {
+    pure public function of(code: string) -> image {
+        if (code == "es") {
+            return @image-url("icons/flag-es.svg");
+        }
+        if (code == "en") {
+            return @image-url("icons/flag-gb.svg");
+        }
+        return @image-url("icons/globe.svg");
+    }
+}
+
+// The language at hand in the sidebar: the flag of the one in use, and a list of
+// them with their flags. The same choice as Settings > Language.
+component LanguageButton inherits Rectangle {
+    in property <[string]> names;
+    in property <[string]> codes;
+    // The language the window shows now (not "system").
+    in property <string> current;
+    callback chosen(string);
+
+    width: 44px;
+    height: 44px;
+    border-radius: Theme.radius-m;
+    background: area.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: @tr("Language");
+    accessible-action-default => {
+        list.show();
+    }
+    Image {
+        source: Flags.of(root.current);
+        width: 24px;
+        height: 16px;
+        accessible-role: none;
+    }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            list.show();
+        }
+    }
+    if area.has-hover: Hint {
+        x: root.width + 6px;
+        y: (root.height - self.height) / 2;
+        text: @tr("Language");
+    }
+    list := PopupWindow {
+        x: root.width + 6px;
+        y: root.height - self.height;
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-m;
+            VerticalLayout {
+                padding: Theme.space-xs;
+                for name[i] in root.names: Rectangle {
+                    height: 32px;
+                    min-width: 150px;
+                    border-radius: Theme.radius-m;
+                    background: choice.has-hover ? Theme.hover : transparent;
+                    accessible-role: button;
+                    accessible-label: name;
+                    accessible-action-default => {
+                        root.chosen(root.codes[i]);
+                    }
+                    HorizontalLayout {
+                        padding-left: Theme.space-s;
+                        padding-right: Theme.space-s;
+                        spacing: Theme.space-s;
+                        Image {
+                            source: Flags.of(root.codes[i]);
+                            width: 24px;
+                            height: 16px;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        Text {
+                            text: name;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                    }
+                    choice := TouchArea {
+                        clicked => {
+                            root.chosen(root.codes[i]);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -83,7 +179,7 @@ component ThemeSwitch inherits Rectangle {
     accessible-role: switch;
     accessible-checkable: true;
     accessible-checked: Theme.dark;
-    accessible-label: "Tema oscuro";
+    accessible-label: @tr("Dark theme");
     // Local setting: stays usable when another node owns the app (read-only).
     accessible-enabled: true;
     accessible-action-default => {
@@ -120,7 +216,7 @@ component ThemeSwitch inherits Rectangle {
     if area.has-hover: Hint {
         x: root.width + 6px;
         y: (root.height - self.height) / 2;
-        text: Theme.dark ? "Cambiar a tema claro" : "Cambiar a tema oscuro";
+        text: Theme.dark ? @tr("Switch to light theme") : @tr("Switch to dark theme");
     }
     focus := FocusScope {
         key-pressed(event) => {
@@ -154,7 +250,7 @@ component NodeButton inherits Rectangle {
     border-width: 1px;
     border-color: (can-start || can-stop) ? Theme.accent : Theme.border;
     accessible-role: button;
-    accessible-label: root.can-stop ? "Parar nodo" : "Iniciar nodo";
+    accessible-label: root.can-stop ? @tr("Stop node") : @tr("Start node");
     accessible-enabled: root.can-start || root.can-stop;
     accessible-description: root.connection;
     accessible-action-default => {
@@ -198,6 +294,11 @@ export component Sidebar inherits Rectangle {
     callback start-clicked();
     callback stop-clicked();
     callback theme-chosen(string);
+    // The language list: the same as Settings > Language.
+    in property <[string]> language-names;
+    in property <[string]> language-codes;
+    in property <string> language-current;
+    callback language-chosen(string);
 
     width: 56px;
     background: Theme.sidebar;
@@ -208,7 +309,7 @@ export component Sidebar inherits Rectangle {
         alignment: start;
         NavButton {
             icon: @image-url("icons/home.svg");
-            label: "Inicio";
+            label: @tr("Home");
             active: root.page == Page.home;
             clicked => {
                 root.page = Page.home;
@@ -216,7 +317,7 @@ export component Sidebar inherits Rectangle {
         }
         NavButton {
             icon: @image-url("icons/network.svg");
-            label: "Red";
+            label: @tr("Network");
             active: root.page == Page.network;
             clicked => {
                 root.page = Page.network;
@@ -224,7 +325,7 @@ export component Sidebar inherits Rectangle {
         }
         NavButton {
             icon: @image-url("icons/models.svg");
-            label: "Modelos en la red";
+            label: @tr("Models on the network");
             active: root.page == Page.models;
             clicked => {
                 root.page = Page.models;
@@ -232,7 +333,7 @@ export component Sidebar inherits Rectangle {
         }
         NavButton {
             icon: @image-url("icons/downloads.svg");
-            label: "Descargas";
+            label: @tr("Downloads");
             active: root.page == Page.downloads;
             clicked => {
                 root.page = Page.downloads;
@@ -240,7 +341,7 @@ export component Sidebar inherits Rectangle {
         }
         NavButton {
             icon: @image-url("icons/credits.svg");
-            label: "Créditos";
+            label: @tr("Credits");
             active: root.page == Page.credits;
             clicked => {
                 root.page = Page.credits;
@@ -265,6 +366,14 @@ export component Sidebar inherits Rectangle {
                 root.stop-clicked();
             }
         }
+        LanguageButton {
+            names: root.language-names;
+            codes: root.language-codes;
+            current: root.language-current;
+            chosen(code) => {
+                root.language-chosen(code);
+            }
+        }
         ThemeSwitch {
             chosen(theme) => {
                 root.theme-chosen(theme);
@@ -272,7 +381,7 @@ export component Sidebar inherits Rectangle {
         }
         NavButton {
             icon: @image-url("icons/settings.svg");
-            label: "Ajustes";
+            label: @tr("Settings");
             active: root.page == Page.settings;
             clicked => {
                 root.page = Page.settings;
@@ -280,7 +389,7 @@ export component Sidebar inherits Rectangle {
         }
         NavButton {
             icon: @image-url("icons/about.svg");
-            label: "Acerca de";
+            label: @tr("About");
             active: root.page == Page.about;
             clicked => {
                 root.page = Page.about;
