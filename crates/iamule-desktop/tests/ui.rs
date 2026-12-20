@@ -63,6 +63,155 @@ fn counter() -> Rc<Cell<u32>> {
     Rc::new(Cell::new(0))
 }
 
+fn press(window: &AppWindow, key: impl Into<slint::SharedString>) {
+    let text = key.into();
+    let w = window.window();
+    w.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.clone() });
+    w.dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
+}
+
+/// Wires the callback as `main.rs` does: the chosen theme becomes the window's theme.
+fn themes_applied(window: &AppWindow) -> Rc<RefCell<Vec<String>>> {
+    let chosen = recorder();
+    window.on_theme_chosen({
+        let (chosen, weak) = (chosen.clone(), window.as_weak());
+        move |theme| {
+            chosen.borrow_mut().push(theme.to_string());
+            weak.unwrap().set_theme(theme);
+        }
+    });
+    chosen
+}
+
+#[test]
+fn the_theme_switch_is_on_every_page_and_toggles_at_once() {
+    let window = window();
+    let chosen = themes_applied(&window);
+    for page in [
+        Page::Home,
+        Page::Network,
+        Page::Models,
+        Page::Settings,
+        Page::About,
+    ] {
+        window.set_page(page);
+        find(&window, "Tema oscuro");
+    }
+    assert_eq!(
+        find(&window, "Tema oscuro").accessible_checked(),
+        Some(true)
+    );
+    click(&window, "Tema oscuro");
+    slint::platform::update_timers_and_animations();
+    assert_eq!(chosen.borrow().as_slice(), &["light"]);
+    assert!(!window.global::<Theme>().get_dark());
+    assert_eq!(
+        find(&window, "Tema oscuro").accessible_checked(),
+        Some(false)
+    );
+    click(&window, "Tema oscuro");
+    assert_eq!(chosen.borrow().as_slice(), &["light", "dark"]);
+}
+
+#[test]
+fn the_theme_switch_and_the_settings_selector_share_one_state() {
+    let window = window();
+    let _chosen = themes_applied(&window);
+    window.set_page(Page::Settings);
+    click(&window, "Tema oscuro");
+    slint::platform::update_timers_and_animations();
+    assert_eq!(
+        find(&window, "Tema").accessible_value().as_deref(),
+        Some("Claro")
+    );
+    find(&window, "Tema").set_accessible_value("Oscuro");
+    slint::platform::update_timers_and_animations();
+    assert_eq!(
+        find(&window, "Tema oscuro").accessible_checked(),
+        Some(true)
+    );
+}
+
+#[test]
+fn the_theme_switch_leaves_system_for_an_explicit_theme() {
+    let window = window();
+    let chosen = themes_applied(&window);
+    window.set_theme("system".into());
+    slint::platform::update_timers_and_animations();
+    let dark = window.global::<Theme>().get_dark();
+    assert_eq!(
+        find(&window, "Tema oscuro").accessible_checked(),
+        Some(dark)
+    );
+    click(&window, "Tema oscuro");
+    assert_eq!(
+        chosen.borrow().as_slice(),
+        &[if dark { "light" } else { "dark" }]
+    );
+}
+
+#[test]
+fn the_theme_switch_works_read_only() {
+    let window = window();
+    let chosen = themes_applied(&window);
+    window.set_read_only(true);
+    assert_eq!(
+        find(&window, "Tema oscuro").accessible_enabled(),
+        Some(true)
+    );
+    click(&window, "Tema oscuro");
+    assert_eq!(chosen.borrow().len(), 1);
+}
+
+#[test]
+fn the_theme_switch_fits_in_the_sidebar() {
+    let window = window();
+    let switch = find(&window, "Tema oscuro");
+    let (at, size) = (switch.absolute_position(), switch.size());
+    assert!(
+        at.x >= 0.0 && at.x + size.width <= 56.0,
+        "x {} width {}",
+        at.x,
+        size.width
+    );
+    let settings = find(&window, "Ajustes").absolute_position();
+    assert!(
+        at.y + size.height <= settings.y,
+        "the switch sits above the gear, apart from it"
+    );
+}
+
+#[test]
+fn the_theme_switch_is_reached_with_tab_and_toggled_with_space() {
+    let window = window();
+    let chosen = themes_applied(&window);
+    window.set_page(Page::About);
+    for _ in 0..60 {
+        press(&window, slint::platform::Key::Tab);
+        press(&window, " ");
+        if !chosen.borrow().is_empty() {
+            return;
+        }
+    }
+    panic!("Tab never reached the theme switch");
+}
+
+#[test]
+fn the_settings_button_is_reached_with_tab_and_opened_with_the_keyboard() {
+    let window = window();
+    window.set_page(Page::About);
+    // Walks the focus chain pressing Space on each stop: the sidebar entries change the
+    // page one after another until the gear opens Settings.
+    for _ in 0..60 {
+        press(&window, slint::platform::Key::Tab);
+        press(&window, " ");
+        if window.get_page() == Page::Settings {
+            return;
+        }
+    }
+    panic!("Tab never reached the Settings button");
+}
+
 #[test]
 fn the_window_opens_on_home_in_dark() {
     let window = window();
@@ -124,6 +273,23 @@ fn the_connection_hint_fits_inside_the_window() {
     assert!(
         at.y >= 0.0 && at.y + size.height <= whole.height,
         "cut vertically"
+    );
+}
+
+#[test]
+fn about_names_the_author_and_the_agpl_licence() {
+    let window = window();
+    window.set_page(Page::About);
+    find(&window, "© 2026 David Romera Arenas");
+    find(
+        &window,
+        "Software libre bajo la licencia GNU AGPL-3.0-only.",
+    );
+    find(&window, "Código fuente: github.com/dromeraarenas/iamule");
+    assert!(
+        ElementHandle::find_by_accessible_label(&window, "Licencia Apache-2.0")
+            .next()
+            .is_none()
     );
 }
 
@@ -238,11 +404,10 @@ fn read_only_disables_the_start_and_stop_buttons_and_shows_the_notice() {
 }
 
 #[test]
-fn the_global_notice_uses_the_empty_state() {
+fn the_global_notice_is_a_band_with_its_text() {
     let window = window();
     let notice = "Hay un nodo de IAMule abierto fuera de la app: solo lectura.";
     window.set_notice(notice.into());
-    find(&window, "Error");
     find(&window, notice);
 }
 

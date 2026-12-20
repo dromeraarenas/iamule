@@ -1,7 +1,6 @@
 import { Theme } from "theme.slint";
 
 export component EmptyState inherits Rectangle {
-    in property <image> art;
     in property <string> title;
     in property <string> body;
 
@@ -10,14 +9,6 @@ export component EmptyState inherits Rectangle {
         vertical-stretch: 1;
         alignment: center;
         spacing: Theme.space-m;
-
-        Image {
-            source: root.art;
-            width: 160px;
-            height: 160px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
 
         Text {
             text: root.title;

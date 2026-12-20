@@ -45,18 +45,16 @@ IAMULE_TEST_MOE=/path/to/Qwen3-30B-A3B-first4.gguf \
 
 ## Versions and releases
 
-- Releases use semver tags `vX.Y.Z`.
-- Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds CPU release archives and publishes a GitHub Release.
-- The single source of truth for the release version is `NETWORK_VERSION` in `crates/iamule-net/src/lib.rs` (also read by `release.bat` and `release.sh`). The tag must match `v` + `NETWORK_VERSION` exactly.
-
-### GPU variant
-
-The GPU variant is not built by CI yet. Building and shipping it in `.github/workflows/release.yml` requires:
-
-- `iamule-cuda12` (`iamule` compiled with `--features cuda` via `build-cuda.bat` / `build-cuda.sh`), which needs CUDA Toolkit 12.8 (`nvcc`). Three NVIDIA redistributable archives are sufficient to compile it without a full toolkit installer: `cuda_nvcc`, `cuda_cudart` and `cuda_cccl` (12.8.1).
-- The `cuda/` (cuBLAS/cuRAND) and `ggml/` (Vulkan backend and CPU variants) folders laid out by `iamule bundle --dir <folder>`.
-- On Windows, `packaging/windows/install.ps1` already guards `iamule-cuda12.exe`, `cuda/` and `ggml/` with `Test-Path`, so the CPU-only zip installs cleanly.
-- Without `IAMULE_CUDA12_SIZE`, `IAMULE_CUDA12_SHA256` and `IAMULE_RELEASE_URL` set at compile time, `crates/iamule/src/variant.rs` disables the CUDA relay and automatic GPU download cleanly.
+- Releases use semver tags `vX.Y.Z`. The version is `NETWORK_VERSION` in `crates/iamule-net/src/lib.rs`; the workspace version in `Cargo.toml` must match it (a test checks it), and the tag must be `v` + that version.
+- A tag `vX.Y.Z-rcN` publishes the same archives as a pre-release, to try the workflow before the real tag.
+- Before tagging, add the version's section to `CHANGELOG.md`: it becomes the release notes.
+- Pushing the tag triggers `.github/workflows/release.yml`: it builds the Linux x86-64 archive (CPU and Vulkan) and the experimental Linux aarch64, macOS arm64 and Windows arm64 archives (a failing one does not stop the release), and publishes the GitHub Release with the notes from `CHANGELOG.md`.
+- **Windows** is built on a Windows machine with the MSVC build tools and the CUDA Toolkit 12.8, because its GPU build (`iamule-cuda12.exe`) needs `nvcc`, which the CI runners lack:
+  ```bat
+  release.bat
+  gh release upload vX.Y.Z dist\iamule-X.Y.Z-windows-x64.zip
+  ```
+  then add the zip's line from `dist\SHA256SUMS` to the release's `SHA256SUMS` (`gh release download vX.Y.Z -p SHA256SUMS`, append, `gh release upload vX.Y.Z SHA256SUMS --clobber`). The archive carries `iamule.exe` (CPU, relays to the GPU build), `iamule-cuda12.exe`, `iamule-app.exe`, the `cuda\` and `ggml\` libraries and the installer.
 
 ## License and CLA
 

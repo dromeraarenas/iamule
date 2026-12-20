@@ -5,11 +5,16 @@ use std::rc::Rc;
 
 use i_slint_backend_testing::ElementHandle;
 use iamule_desktop::{AppWindow, Page};
+use slint::ComponentHandle;
 
 fn window() -> AppWindow {
     i_slint_backend_testing::init_no_event_loop();
     let window = AppWindow::new().expect("the window is built");
     window.set_page(Page::Settings);
+    // Tall enough for the five cards: the testing backend hides what the ScrollView clips.
+    window
+        .window()
+        .set_size(slint::PhysicalSize::new(1100, 1000));
     window
 }
 
@@ -319,4 +324,46 @@ fn the_settings_notice_is_shown_when_there_is_one() {
     assert!(missing(&window, text));
     window.set_settings_notice(text.into());
     find(&window, text);
+}
+
+const SECTIONS: [(&str, &[&str]); 5] = [
+    ("Sección Apariencia", &["Tema"]),
+    (
+        "Sección Red",
+        &["Conectar a internet", "Solo agentes con clave"],
+    ),
+    ("Sección Modelos y carpetas", &["Carpeta de modelos"]),
+    ("Sección Rendimiento y GPU", &["Compartir mi GPU y memoria"]),
+    ("Sección Avanzado", &["Seguir en la bandeja al cerrar"]),
+];
+
+#[test]
+fn the_settings_are_grouped_in_five_titled_sections_in_order() {
+    let window = window();
+    let mut previous_bottom = 0.0;
+    for (section, settings) in SECTIONS {
+        let group = find(&window, section);
+        let (top, bottom) = (
+            group.absolute_position().y,
+            group.absolute_position().y + group.size().height,
+        );
+        assert!(
+            top >= previous_bottom,
+            "{section} comes after the section before it"
+        );
+        for setting in settings {
+            let y = find(&window, setting).absolute_position().y;
+            assert!(top <= y && y < bottom, "{setting} belongs to {section}");
+        }
+        previous_bottom = bottom;
+    }
+}
+
+#[test]
+fn the_network_section_does_not_shadow_the_sidebar_entry() {
+    let window = window();
+    let named: Vec<_> = ElementHandle::find_by_accessible_label(&window, "Red").collect();
+    assert_eq!(named.len(), 1, "only the sidebar button is called Red");
+    named[0].invoke_accessible_default_action();
+    assert_eq!(window.get_page(), Page::Network);
 }

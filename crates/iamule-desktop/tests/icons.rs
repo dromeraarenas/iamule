@@ -5,11 +5,6 @@ fn asset(name: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {path}: {e}"))
 }
 
-fn illustration(name: &str) -> Vec<u8> {
-    let path = format!("{}/ui/illustrations/{}", env!("CARGO_MANIFEST_DIR"), name);
-    std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read {path}: {e}"))
-}
-
 #[test]
 fn the_svg_is_small_flat_and_self_contained() {
     let svg = String::from_utf8(asset("iamule.svg")).unwrap();
@@ -98,17 +93,40 @@ fn the_icon_files_stay_light() {
 }
 
 #[test]
-fn illustrations_are_small_pngs() {
-    for name in [
-        "empty-network.png",
-        "empty-models.png",
-        "welcome.png",
-        "error.png",
-    ] {
-        let png = illustration(name);
-        assert!(png.len() <= 64 * 1024, "{name}: {} bytes", png.len());
-        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "{name}: not a PNG");
-        let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
-        assert!(width <= 512, "{name}: {width}px wide");
+fn the_ui_uses_no_illustrations() {
+    let ui = format!("{}/ui", env!("CARGO_MANIFEST_DIR"));
+    assert!(!std::path::Path::new(&format!("{ui}/illustrations")).exists());
+    for entry in std::fs::read_dir(&ui).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "slint") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains(".png"), "{} uses a picture", path.display());
+        }
     }
+}
+
+fn ui_icon(name: &str) -> String {
+    let path = format!("{}/ui/icons/{}", env!("CARGO_MANIFEST_DIR"), name);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {path}: {e}"))
+}
+
+#[test]
+fn the_settings_icon_is_a_gear_and_the_sun_is_its_own_icon() {
+    let (gear, sun, moon) = (
+        ui_icon("settings.svg"),
+        ui_icon("sun.svg"),
+        ui_icon("moon.svg"),
+    );
+    for (name, svg) in [("settings", &gear), ("sun", &sun), ("moon", &moon)] {
+        assert!(svg.contains(r#"viewBox="0 0 24 24""#), "{name}");
+        assert!(
+            svg.contains("#ffffff"),
+            "{name}: white strokes, for colorize"
+        );
+        assert!(svg.len() <= 1024, "{name}: {} bytes", svg.len());
+    }
+    assert_ne!(gear, sun, "the gear must not be the old sun drawing");
+    // The gear has a rim besides its hub; the sun has only its disc.
+    assert_eq!(gear.matches("<circle").count(), 2);
+    assert_eq!(sun.matches("<circle").count(), 1);
 }

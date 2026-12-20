@@ -2276,6 +2276,12 @@ mod tests {
     }
 
     #[test]
+    fn the_crates_carry_the_network_version() {
+        // The release tag, the archives and the About page all show one version.
+        assert_eq!(env!("CARGO_PKG_VERSION"), NETWORK_VERSION);
+    }
+
+    #[test]
     fn the_first_announcement_is_taken_whatever_its_number() {
         let mut state = PeerState::default();
         assert!(state.accept(0, holds(0..4)));

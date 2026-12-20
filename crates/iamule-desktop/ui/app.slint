@@ -1,6 +1,5 @@
 ﻿import { Button, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { EmptyState } from "empty.slint";
 import { Sidebar, Page } from "sidebar.slint";
 import { KeyValueList, KeyValue } from "simple.slint";
 import { AboutPage } from "about.slint";
@@ -152,17 +151,30 @@ export component AppWindow inherits Window {
             width: sidebar.width;
         }
         VerticalLayout {
+            // An error is a slim band with an icon and its text, never an illustration.
             if root.notice != "": Rectangle {
-                height: 224px;
                 background: Theme.bad.with-alpha(0.12);
                 border-width: 1px;
                 border-color: Theme.bad.with-alpha(0.35);
-                VerticalLayout {
-                    padding: Theme.space-l;
-                    EmptyState {
-                        art: @image-url("illustrations/error.png");
-                        title: "Error";
-                        body: root.notice;
+                HorizontalLayout {
+                    padding-left: Theme.space-l;
+                    padding-right: Theme.space-l;
+                    padding-top: Theme.space-m;
+                    padding-bottom: Theme.space-m;
+                    spacing: Theme.space-m;
+                    Image {
+                        source: @image-url("icons/warning.svg");
+                        colorize: Theme.bad;
+                        width: 20px;
+                        height: 20px;
+                        accessible-role: none;
+                    }
+                    Text {
+                        text: root.notice;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
                     }
                 }
             }
@@ -325,6 +337,9 @@ export component AppWindow inherits Window {
         }
         stop-clicked => {
             root.stop-clicked();
+        }
+        theme-chosen(theme) => {
+            root.theme-chosen(theme);
         }
     }
 
