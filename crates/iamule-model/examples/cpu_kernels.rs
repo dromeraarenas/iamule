@@ -99,10 +99,10 @@ fn median(sorted: &[Duration]) -> Duration {
 fn cpu_name() -> String {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
-            if let Some(line) = info.lines().find(|l| l.starts_with("model name")) {
-                return line.split_once(':').unwrap().1.trim().to_string();
-            }
+        if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo")
+            && let Some(line) = info.lines().find(|l| l.starts_with("model name"))
+        {
+            return line.split_once(':').unwrap().1.trim().to_string();
         }
     }
     #[cfg(target_os = "windows")]

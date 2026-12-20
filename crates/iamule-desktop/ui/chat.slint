@@ -90,7 +90,6 @@ export component ChatPanel inherits Rectangle {
         Rectangle {
             vertical-stretch: 1;
             if root.messages.length == 0: EmptyState {
-                art: @image-url("illustrations/welcome.png");
                 title: "Te damos la bienvenida a IAMule";
                 body: "Escribe para empezar. El chat se queda en este equipo.";
             }

@@ -38,6 +38,36 @@ component SettingRow inherits HorizontalLayout {
     }
 }
 
+// One titled card of the Settings page.
+component SettingsSection inherits Rectangle {
+    in property <string> title;
+
+    drop-shadow-blur: Theme.shadow-blur;
+    drop-shadow-color: Theme.shadow-color;
+    drop-shadow-offset-y: 2px;
+    background: Theme.surface;
+    border-radius: Theme.radius-m;
+    border-width: 1px;
+    border-color: Theme.border;
+    accessible-role: groupbox;
+    accessible-label: "Sección " + root.title;
+
+    VerticalLayout {
+        padding: Theme.space-l;
+        spacing: Theme.space-m;
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: Theme.font-title;
+            font-weight: 700;
+            // The card is named by its group label; a text role here would give "Red" a second
+            // element with the sidebar entry's name.
+            accessible-role: none;
+        }
+        @children
+    }
+}
+
 export component SettingsPage inherits Rectangle {
     in property <bool> share: true;
     in property <bool> keep-in-tray: true;
@@ -91,153 +121,150 @@ export component SettingsPage inherits Rectangle {
             VerticalLayout {
                 spacing: Theme.space-m;
 
-                Rectangle {
-                    drop-shadow-blur: Theme.shadow-blur;
-                    drop-shadow-color: Theme.shadow-color;
-                    drop-shadow-offset-y: 2px;
-                    background: Theme.surface;
-                    border-radius: Theme.radius-m;
-                    border-width: 1px;
-                    border-color: Theme.border;
+                SettingsSection {
+                    title: "Apariencia";
 
+                    // Appearance: theme
+                    SettingRow {
+                        title: "Tema";
+                        ComboBox {
+                            width: 160px;
+                            accessible-label: "Tema";
+                            model: ["Oscuro", "Claro", "Del sistema"];
+                            current-index: root.theme == "light" ? 1 : root.theme == "system" ? 2 : 0;
+                            accessible-action-set-value(value) => {
+                                if (value == "Claro" || value == "1") {
+                                    self.current-index = 1;
+                                    self.selected("Claro");
+                                } else if (value == "Del sistema" || value == "2") {
+                                    self.current-index = 2;
+                                    self.selected("Del sistema");
+                                } else {
+                                    self.current-index = 0;
+                                    self.selected("Oscuro");
+                                }
+                            }
+                            selected(value) => {
+                                root.theme-chosen(self.current-index == 1 ? "light" : self.current-index == 2 ? "system" : "dark");
+                            }
+                        }
+                    }
+                }
+
+                SettingsSection {
+                    title: "Red";
+
+                    // Network: internet
+                    SettingRow {
+                        title: "Conectar a internet";
+                        hint: "Apagado: solo nodos de tu red local.";
+                        Toggle {
+                            label: "Conectar a internet";
+                            show-label: false;
+                            on: root.internet;
+                            enabled: !root.read-only;
+                            toggled(on) => {
+                                root.internet-toggled(on);
+                            }
+                        }
+                    }
+
+                    Divider {}
+
+                    // Network: key-only agents
+                    SettingRow {
+                        title: "Solo agentes con clave";
+                        hint: root.require-key-known ? "Lo que llegue sin clave se rechaza." : "Arranca el nodo para cambiarlo.";
+                        Toggle {
+                            label: "Solo agentes con clave";
+                            show-label: false;
+                            on: root.require-key;
+                            enabled: root.require-key-known && !root.read-only;
+                            toggled(on) => {
+                                root.require-key-toggled(on);
+                            }
+                        }
+                    }
+                }
+
+                SettingsSection {
+                    title: "Modelos y carpetas";
+
+                    // Models and folders: models folder
                     VerticalLayout {
-                        padding: Theme.space-l;
-                        spacing: Theme.space-l;
-
-                        // 1: Conectar a internet
-                        SettingRow {
-                            title: "Conectar a internet";
-                            hint: "Apagado: solo nodos de tu red local.";
-                            Toggle {
-                                label: "Conectar a internet";
-                                show-label: false;
-                                on: root.internet;
-                                enabled: !root.read-only;
-                                toggled(on) => {
-                                    root.internet-toggled(on);
+                        spacing: Theme.space-s;
+                        Text {
+                            text: "Carpeta de modelos";
+                            font-size: Theme.font-body;
+                            font-weight: 600;
+                            color: Theme.text;
+                            accessible-role: none;
+                        }
+                        Text {
+                            text: root.models-folder-locked ? "La fija la variable IAMULE_MODELS_DIR." : "Cambiarla reinicia el nodo. Los modelos ya descargados no se mueven.";
+                            font-size: Theme.font-body;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.space-m;
+                            Button {
+                                text: "Elegir carpeta…";
+                                enabled: !root.read-only && !root.models-folder-locked;
+                                clicked => {
+                                    root.pick-models-folder();
+                                }
+                            }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                accessible-label: "Carpeta de modelos";
+                                text <=> root.folder-text;
+                                enabled: !root.read-only && !root.models-folder-locked;
+                            }
+                            Button {
+                                text: "Cambiar carpeta";
+                                enabled: !root.read-only && !root.models-folder-locked && root.folder-text != "" && root.folder-text != root.models-folder;
+                                clicked => {
+                                    root.models-folder-chosen(root.folder-text);
                                 }
                             }
                         }
+                    }
+                }
 
-                        Divider {}
+                SettingsSection {
+                    title: "Rendimiento y GPU";
 
-                        // 2: Compartir mi GPU y memoria
-                        SettingRow {
-                            title: "Compartir mi GPU y memoria";
-                            hint: "Apagado: este equipo usa la red sin servir modelos.";
-                            Toggle {
-                                label: "Compartir mi GPU y memoria";
-                                show-label: false;
-                                on: root.share;
-                                enabled: !root.read-only;
-                                toggled(on) => {
-                                    root.share-toggled(on);
-                                }
+                    // Performance and GPU: sharing
+                    SettingRow {
+                        title: "Compartir mi GPU y memoria";
+                        hint: "Apagado: este equipo usa la red sin servir modelos.";
+                        Toggle {
+                            label: "Compartir mi GPU y memoria";
+                            show-label: false;
+                            on: root.share;
+                            enabled: !root.read-only;
+                            toggled(on) => {
+                                root.share-toggled(on);
                             }
                         }
+                    }
+                }
 
-                        Divider {}
+                SettingsSection {
+                    title: "Avanzado";
 
-                        // 3: Seguir en la bandeja al cerrar
-                        SettingRow {
-                            title: "Seguir en la bandeja al cerrar";
-                            hint: "Apagado: cerrar la ventana sale de IAMule y para el nodo.";
-                            Toggle {
-                                label: "Seguir en la bandeja al cerrar";
-                                show-label: false;
-                                on: root.keep-in-tray;
-                                enabled: true;
-                                toggled(on) => {
-                                    root.tray-toggled(on);
-                                }
-                            }
-                        }
-
-                        Divider {}
-
-                        // 4: Solo agentes con clave
-                        SettingRow {
-                            title: "Solo agentes con clave";
-                            hint: root.require-key-known ? "Lo que llegue sin clave se rechaza." : "Arranca el nodo para cambiarlo.";
-                            Toggle {
-                                label: "Solo agentes con clave";
-                                show-label: false;
-                                on: root.require-key;
-                                enabled: root.require-key-known && !root.read-only;
-                                toggled(on) => {
-                                    root.require-key-toggled(on);
-                                }
-                            }
-                        }
-
-                        Divider {}
-
-                        // 5: Tema
-                        SettingRow {
-                            title: "Tema";
-                            ComboBox {
-                                width: 160px;
-                                accessible-label: "Tema";
-                                model: ["Oscuro", "Claro", "Del sistema"];
-                                current-index: root.theme == "light" ? 1 : root.theme == "system" ? 2 : 0;
-                                accessible-action-set-value(value) => {
-                                    if (value == "Claro" || value == "1") {
-                                        self.current-index = 1;
-                                        self.selected("Claro");
-                                    } else if (value == "Del sistema" || value == "2") {
-                                        self.current-index = 2;
-                                        self.selected("Del sistema");
-                                    } else {
-                                        self.current-index = 0;
-                                        self.selected("Oscuro");
-                                    }
-                                }
-                                selected(value) => {
-                                    root.theme-chosen(self.current-index == 1 ? "light" : self.current-index == 2 ? "system" : "dark");
-                                }
-                            }
-                        }
-
-                        Divider {}
-
-                        // 6: Carpeta de modelos
-                        VerticalLayout {
-                            spacing: Theme.space-s;
-                            Text {
-                                text: "Carpeta de modelos";
-                                font-size: Theme.font-body;
-                                font-weight: 600;
-                                color: Theme.text;
-                                accessible-role: none;
-                            }
-                            Text {
-                                text: root.models-folder-locked ? "La fija la variable IAMULE_MODELS_DIR." : "Cambiarla reinicia el nodo. Los modelos ya descargados no se mueven.";
-                                font-size: Theme.font-body;
-                                color: Theme.muted;
-                                wrap: word-wrap;
-                            }
-                            HorizontalLayout {
-                                spacing: Theme.space-m;
-                                Button {
-                                    text: "Elegir carpeta…";
-                                    enabled: !root.read-only && !root.models-folder-locked;
-                                    clicked => {
-                                        root.pick-models-folder();
-                                    }
-                                }
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    accessible-label: "Carpeta de modelos";
-                                    text <=> root.folder-text;
-                                    enabled: !root.read-only && !root.models-folder-locked;
-                                }
-                                Button {
-                                    text: "Cambiar carpeta";
-                                    enabled: !root.read-only && !root.models-folder-locked && root.folder-text != "" && root.folder-text != root.models-folder;
-                                    clicked => {
-                                        root.models-folder-chosen(root.folder-text);
-                                    }
-                                }
+                    // Advanced: tray
+                    SettingRow {
+                        title: "Seguir en la bandeja al cerrar";
+                        hint: "Apagado: cerrar la ventana sale de IAMule y para el nodo.";
+                        Toggle {
+                            label: "Seguir en la bandeja al cerrar";
+                            show-label: false;
+                            on: root.keep-in-tray;
+                            enabled: true;
+                            toggled(on) => {
+                                root.tray-toggled(on);
                             }
                         }
                     }

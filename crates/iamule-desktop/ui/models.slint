@@ -341,12 +341,10 @@ export component ModelsPage inherits Rectangle {
                         }
                     }
                     if root.data-state != "" && root.data-state != "Arrancando…": EmptyState {
-                        art: @image-url("illustrations/error.png");
                         title: "Aún no tienes modelos";
                         body: root.data-state;
                     }
                     if root.data-state == "": EmptyState {
-                        art: @image-url("illustrations/empty-models.png");
                         title: "Aún no tienes modelos";
                         body: "Cuando la red los sirva aparecerán aquí.";
                     }

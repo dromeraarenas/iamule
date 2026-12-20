@@ -3431,7 +3431,7 @@ dependencies = [
 
 [[package]]
 name = "iamule"
-version = "0.1.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3463,7 +3463,7 @@ dependencies = [
 
 [[package]]
 name = "iamule-control"
-version = "0.1.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -3474,7 +3474,7 @@ dependencies = [
 
 [[package]]
 name = "iamule-desktop"
-version = "0.1.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "i-slint-backend-testing",
@@ -3491,7 +3491,7 @@ dependencies = [
 
 [[package]]
 name = "iamule-model"
-version = "0.1.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -3508,7 +3508,7 @@ dependencies = [
 
 [[package]]
 name = "iamule-net"
-version = "0.1.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "either",
@@ -3522,7 +3522,7 @@ dependencies = [
 
 [[package]]
 name = "iamule-plan"
-version = "0.1.0"
+version = "0.11.0"
 
 [[package]]
 name = "iana-time-zone"

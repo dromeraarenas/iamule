@@ -32,6 +32,8 @@ component NavButton inherits Rectangle {
     height: 44px;
     border-radius: Theme.radius-m;
     background: area.has-hover ? Theme.hover : transparent;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => {
@@ -56,6 +58,15 @@ component NavButton inherits Rectangle {
         y: (root.height - self.height) / 2;
         text: root.label;
     }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
     area := TouchArea {
         clicked => {
             root.clicked();
@@ -63,6 +74,69 @@ component NavButton inherits Rectangle {
     }
 }
 
+// The light/dark switch: shows the effective theme and asks for the other one, explicit.
+component ThemeSwitch inherits Rectangle {
+    callback chosen(string);
+
+    width: 40px;
+    height: 44px;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: Theme.dark;
+    accessible-label: "Tema oscuro";
+    // Local setting: stays usable when another node owns the app (read-only).
+    accessible-enabled: true;
+    accessible-action-default => {
+        root.flip();
+    }
+
+    function flip() {
+        root.chosen(Theme.dark ? "light" : "dark");
+    }
+
+    Rectangle {
+        width: 38px;
+        height: 20px;
+        border-radius: Theme.radius-l;
+        background: Theme.dark ? Theme.accent : Theme.border;
+        border-width: focus.has-focus ? 2px : 0px;
+        border-color: Theme.text;
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            y: 2px;
+            x: Theme.dark ? parent.width - self.width - 2px : 2px;
+            animate x { duration: 120ms; }
+            border-radius: Theme.radius-m;
+            background: Theme.surface;
+            Image {
+                width: 12px;
+                height: 12px;
+                source: Theme.dark ? @image-url("icons/moon.svg") : @image-url("icons/sun.svg");
+                colorize: Theme.text;
+            }
+        }
+    }
+    if area.has-hover: Hint {
+        x: root.width + 6px;
+        y: (root.height - self.height) / 2;
+        text: Theme.dark ? "Cambiar a tema claro" : "Cambiar a tema oscuro";
+    }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.flip();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    area := TouchArea {
+        clicked => {
+            root.flip();
+        }
+    }
+}
 
 // The state dot and the start/stop button of the node.
 component NodeButton inherits Rectangle {
@@ -123,6 +197,7 @@ export component Sidebar inherits Rectangle {
     in property <bool> connecting;
     callback start-clicked();
     callback stop-clicked();
+    callback theme-chosen(string);
 
     width: 56px;
     background: Theme.sidebar;
@@ -188,6 +263,11 @@ export component Sidebar inherits Rectangle {
             }
             stop-clicked => {
                 root.stop-clicked();
+            }
+        }
+        ThemeSwitch {
+            chosen(theme) => {
+                root.theme-chosen(theme);
             }
         }
         NavButton {

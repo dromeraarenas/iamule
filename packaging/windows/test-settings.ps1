@@ -18,6 +18,20 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $Tag = 'settings-e2e'
 . "$PSScriptRoot\e2e-common.ps1"
 
+# Settings is taller than the window and UI Automation only sees what is on screen: when a
+# control is not found, scroll the page down notch by notch and look again, then back to the top.
+$uiFindOnScreen = ${function:Ui-Find}
+function Ui-Find([string]$name) {
+    $element = & $uiFindOnScreen $name
+    if ($element) { return $element }
+    foreach ($clicks in @(-5, -5, -5, 15)) {
+        Ui-Wheel $clicks
+        $element = & $uiFindOnScreen $name
+        if ($element) { return $element }
+    }
+    $null
+}
+
 $shareFile = Join-Path $tmp 'iamule-ui-share.txt'
 $modeFile = Join-Path $tmp 'iamule-ui-mode.txt'
 $trayFile = Join-Path $tmp 'iamule-app-tray.txt'
@@ -173,6 +187,7 @@ while ($true) {
     }
     Start-Sleep -Seconds 30
 }
+
 
 Write-Host "=== Step 0: Sonda UIA ==="
 $proc = Start-App @('--start', '--page', 'settings')

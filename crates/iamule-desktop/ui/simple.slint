@@ -1,4 +1,5 @@
-﻿import { Theme } from "theme.slint";
+﻿import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
 
 // A list of `name: value` rows, for the screens that only read.
 export struct KeyValue {
@@ -24,30 +25,35 @@ export component KeyValueList inherits Rectangle {
             text: root.empty-text;
             color: Theme.muted;
         }
-        for row in root.rows: Rectangle {
-            height: 32px;
-            background: Theme.surface;
-            border-radius: Theme.radius-m;
-            HorizontalLayout {
-                padding-left: Theme.space-m;
-                padding-right: Theme.space-m;
+        // The rows scroll under a fixed title: a long list (downloads, credits) must stay reachable.
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
                 spacing: Theme.space-m;
-                Text {
-                    text: row.key;
-                    color: Theme.muted;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-                Text {
-                    text: row.value;
-                    color: Theme.text;
-                    vertical-alignment: center;
-                    horizontal-alignment: right;
+                for row in root.rows: Rectangle {
+                    height: 32px;
+                    background: Theme.surface;
+                    border-radius: Theme.radius-m;
+                    HorizontalLayout {
+                        padding-left: Theme.space-m;
+                        padding-right: Theme.space-m;
+                        spacing: Theme.space-m;
+                        Text {
+                            text: row.key;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: row.value;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                        }
+                    }
                 }
             }
-        }
-        Rectangle {
-            vertical-stretch: 1;
         }
     }
 }

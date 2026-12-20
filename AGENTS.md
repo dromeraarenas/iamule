@@ -14,6 +14,7 @@ Guía común y pública para cualquier agente de IA que trabaje en este reposito
 - `README.md`, `ARCHITECTURE.md`, `CONTRIBUTING.md`, `NOTICE`, `CLA.md`, workflows y comentarios de scripts: **inglés**.
 - Comentarios del código, nombres de test y mensajes de error en `crates/**/*.rs`: **inglés** (los únicos textos en español en Rust son etiquetas de la interfaz de escritorio y datos de prueba/vocabulario).
 - `AGENTS.md`, `docs/` y actas: **español**.
+- `README.es.md` es la traducción al español de `README.md`: cualquier cambio en uno se hace también en el otro.
 
 ## Calidad: al terminar cualquier trabajo
 

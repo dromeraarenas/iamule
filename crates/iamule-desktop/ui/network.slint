@@ -93,12 +93,10 @@ export component NetworkPage inherits Rectangle {
                 }
             }
             if root.data-state != "" && root.data-state != "Arrancando…": EmptyState {
-                art: @image-url("illustrations/error.png");
                 title: "Todavía no hay nodos en la red";
                 body: root.data-state;
             }
             if root.data-state == "": EmptyState {
-                art: @image-url("illustrations/empty-network.png");
                 title: "Todavía no hay nodos en la red";
                 body: "Conecta un nodo para ver pares, latencia y cobertura.";
             }
