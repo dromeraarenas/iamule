@@ -8,9 +8,9 @@
 //! its loop ([`Prepared::answer`]).
 
 use std::cell::OnceCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use candle_core::Device;
@@ -381,18 +381,10 @@ pub fn eos_tokens(tokenizer: &Tokenizer, model: ModelId) -> Vec<u32> {
         .collect()
 }
 
-/// A session id no other client is likely to pick, and this process never
-/// picks twice: requests start sessions at the same time, within one tick of
-/// the clock.
+/// A random session id: no other client is likely to pick it, and no peer can
+/// guess it to reach another client's cache on a node.
 pub fn new_session() -> u64 {
-    static SEED: OnceLock<u64> = OnceLock::new();
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let seed = *SEED.get_or_init(|| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64)
-    });
-    seed.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed))
+    getrandom::u64().expect("the system's random source works")
 }
 
 /// What a client is told while it waits for the nodes to cover the model.
@@ -515,6 +507,18 @@ fn pace(alone: bool, on_gpu: bool, most: usize) -> Pace {
     }
 }
 
+/// The bytes to keep for the draft's cache in a turn that drafts as `pace` says, its
+/// small model's cache taking `draft` at most: none when the draft is never called
+/// (`Pace::Fixed(0)`, as for a node's coordinator over its own whole chain on the GPU).
+fn draft_room_bytes(pace: Pace, draft: u64) -> u64 {
+    if pace == Pace::Fixed(0) { 0 } else { draft }
+}
+
+/// Keeps room for a turn's draft cache while the turn runs: called once the turn knows
+/// how it drafts, with the bytes the draft's cache may take (0 if it does not draft);
+/// what it answers keeps that room until dropped.
+pub(crate) type DraftRoom = Box<dyn FnOnce(u64) -> Box<dyn Send> + Send>;
+
 /// Whose question a conversation is, and the session it keeps on the nodes.
 /// A coordinator passes the asking PC and the id the client chose; a client
 /// answering here is its own asker and starts a session of its own.
@@ -540,9 +544,19 @@ pub struct Prepared {
     /// The model answering it: [`Prepared::model`], or the network's if the
     /// turn goes again with it (see [`ChatClient::complete`]).
     answering: Arc<Mutex<ModelId>>,
+    /// Where a coordinator keeps room for its draft's cache, if it does.
+    draft_room: Option<DraftRoom>,
 }
 
 impl Prepared {
+    /// The same, keeping room for its draft's cache with `room` while it is answered.
+    pub(crate) fn keeping_draft_room(self, room: DraftRoom) -> Self {
+        Self {
+            draft_room: Some(room),
+            ..self
+        }
+    }
+
     /// The model that answers it, as prepared.
     #[cfg(test)]
     pub fn model(&self) -> ModelId {
@@ -599,6 +613,7 @@ impl Prepared {
             moved,
             again: _,
             answering: _,
+            draft_room,
         } = self;
         // Lookups in the conversation run no model, so they go whatever drafts
         // (or nothing does: a node's coordinator on the GPU over itself). Models that
@@ -649,6 +664,8 @@ impl Prepared {
                 parts.draft.ahead(prompt.len() + max_tokens),
             )
         };
+        let draft = parts.draft_cache_bytes(prompt.len() + max_tokens);
+        let _draft_room = draft_room.map(|keep| keep(draft_room_bytes(pace, draft)));
         let tokenizer = &parts.tokenizer;
         let mut sent = 0;
         let mut sent_tokens = 0;
@@ -1243,6 +1260,7 @@ impl ModelParts {
             max_tokens,
             moved,
             again,
+            draft_room: None,
         })
     }
 
@@ -1997,6 +2015,10 @@ fn qwen4_written(messages: &[Message]) -> String {
             text.push_str("</think>");
         }
         text.push_str(m.content.trim());
+        // Its template ends a tool result with a line break of its own.
+        if m.role == "tool" {
+            text.push('\n');
+        }
         text.push_str("<|im_end|>\n");
     }
     text
@@ -2195,6 +2217,8 @@ fn header(role: &str, model: ModelId) -> &'static str {
         (ModelId::GptOss20b, role) => harmony_header(role),
         (model, "system" | "developer") if model.is_glm() => "<|system|>",
         (model, "assistant") if model.is_glm() => "<|assistant|></think>",
+        // Tool results follow `<|observation|>`, as its template writes them.
+        (model, "tool") if model.is_glm() => "<|observation|>",
         (model, _) if model.is_glm() => "<|user|>",
         (model, "system" | "developer") if model.is_gemma() => "<|turn>system\n",
         // Gemma calls the assistant `model`.
@@ -2212,6 +2236,7 @@ fn header(role: &str, model: ModelId) -> &'static str {
         (ModelId::Raon1Mini, "assistant") => "<|im_start|>assistant\n<think></think>\n\n",
         (_, "system" | "developer") => "<|im_start|>system\n",
         (ModelId::Qwen4_35bA3b, "assistant") => "<|im_start|>assistant\n<think>",
+        (ModelId::Qwen4_35bA3b, "tool") => "<|im_start|>tool\n",
         // Thinking is off: its template opens every answer, past or to come,
         // with an empty think block.
         (ModelId::NemotronLightning30bA3b, "assistant") => "<|im_start|>assistant\n<think></think>",
@@ -2306,6 +2331,18 @@ mod tests {
         assert_eq!(pace(false, false, 8), Pace::Measured(8));
         assert_eq!(pace(false, false, 2), Pace::Measured(2));
         assert_eq!(pace(false, false, 0), Pace::Measured(0));
+    }
+
+    /// Issue #182: a node's coordinator over its own whole chain on the GPU never calls
+    /// its small model, so it keeps no room for that model's cache; the nodes' caches,
+    /// on the same GPU, may take it. A turn that drafts keeps it.
+    #[test]
+    fn only_a_turn_that_drafts_keeps_room_for_the_draft_cache() {
+        let draft = 1_500_000_000;
+        assert_eq!(draft_room_bytes(pace(true, true, 8), draft), 0);
+        assert_eq!(draft_room_bytes(pace(false, true, 8), draft), draft);
+        assert_eq!(draft_room_bytes(pace(false, false, 8), draft), draft);
+        assert_eq!(draft_room_bytes(Pace::Fixed(3), draft), draft);
     }
 
     #[test]
@@ -3149,6 +3186,13 @@ mod tests {
     fn sessions_never_repeat() {
         let sessions: std::collections::HashSet<u64> = (0..10_000).map(|_| new_session()).collect();
         assert_eq!(sessions.len(), 10_000);
+    }
+
+    #[test]
+    fn the_next_session_cannot_be_guessed_from_the_last() {
+        let sessions: Vec<u64> = (0..1_000).map(|_| new_session()).collect();
+        let near = |w: &[u64]| w[1].abs_diff(w[0]) < 1 << 32;
+        assert!(!sessions.windows(2).any(near), "{sessions:?}");
     }
 
     #[test]

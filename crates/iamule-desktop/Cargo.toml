@@ -14,13 +14,21 @@ path = "src/lib.rs"
 name = "iamule-app"
 path = "src/main.rs"
 
+[features]
+# Only for packaging/windows/test-update.ps1: an app that updates from a local server with a
+# throwaway key (see iamule-update).
+update-test = ["iamule-update/update-test"]
+
 [dependencies]
 anyhow = "1.0.104"
 iamule-control = { path = "../iamule-control" }
+iamule-update = { path = "../iamule-update" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 slint = { version = "1.17.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "accessibility", "compat-1-2", "system-tray"] }
+sys-locale = "0.3.2"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 ureq = "3.5.1"
 
 [build-dependencies]

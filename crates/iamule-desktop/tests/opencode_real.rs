@@ -12,19 +12,6 @@ use iamule_desktop::agent_config::{base_url, opencode_file, write_opencode};
 /// model on a PC without a free GPU is slow.
 const PATIENCE: Duration = Duration::from_secs(30 * 60);
 
-/// Tokens OpenCode may ask for in its answer. Without a limit the node reserves the
-/// whole context of the model (6 GB of cache for the 4B), more than a 15 GB PC frees.
-const ANSWER_LIMIT: u64 = 1024;
-
-/// Adds `limit.output` to the model the app configured, as a person would in the file.
-fn cap_the_answer(file: &std::path::Path) {
-    let mut config: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
-    config["providers"]["iamule"]["models"]["auto"]["limit"] =
-        serde_json::json!({ "context": 32768, "output": ANSWER_LIMIT });
-    std::fs::write(file, serde_json::to_string_pretty(&config).unwrap()).unwrap();
-}
-
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
 }
@@ -46,7 +33,6 @@ fn opencode_configured_by_the_app_asks_the_network() {
     };
     let file = opencode_file(&var).expect("the configuration file has a place");
     write_opencode(&file, &base_url(&api), &key).unwrap();
-    cap_the_answer(&file);
 
     let under = |folder: &str| -> PathBuf { home.path().join(folder) };
     let mut child = Command::new(opencode)

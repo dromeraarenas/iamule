@@ -69,6 +69,32 @@ impl Denied {
     }
 }
 
+/// The file's text. The app may be renaming a new book into place right then
+/// (Windows refuses to share the file for that instant): a failed read is
+/// tried again before it counts as damage.
+fn read_settled(file: &Path) -> std::io::Result<String> {
+    let mut tries = 0;
+    loop {
+        match fs::read_to_string(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            read => return read,
+        }
+    }
+}
+
+/// Compares two keys in time that does not depend on where they differ, so the
+/// answer's timing does not reveal a key byte by byte.
+pub(crate) fn same_key(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |diff, (x, y)| diff | (x ^ y))
+            == 0
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum CreateError {
     BadName,
@@ -88,19 +114,39 @@ struct Book {
 pub struct Agents {
     file: PathBuf,
     book: Mutex<Book>,
+    /// The file exists but could not be read: keys are required and it is never
+    /// overwritten, so a damaged book neither opens the API nor loses its keys.
+    damaged: bool,
 }
 
 impl Agents {
-    /// Loads the book. A missing or unreadable file is an empty book and is not
-    /// written until the first change, so a file from a future version is not lost on start.
+    /// Loads the book. A missing file is an empty book, not written until the
+    /// first change. A file that exists but cannot be read fails closed: every
+    /// request needs a key, and no change is saved over it.
     pub fn load(file: PathBuf) -> Self {
-        let book = fs::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let read = match read_settled(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Book::default()),
+            Err(e) => Err(e.to_string()),
+            Ok(text) => serde_json::from_str(&text).map_err(|e| e.to_string()),
+        };
+        let (book, damaged) = match read {
+            Ok(book) => (book, false),
+            Err(why) => {
+                tracing::warn!(
+                    "the agents file {} could not be read ({why}): every request needs a key until it is fixed or removed",
+                    file.display()
+                );
+                let closed = Book {
+                    require_key: true,
+                    agents: Vec::new(),
+                };
+                (closed, true)
+            }
+        };
         Self {
             file,
             book: Mutex::new(book),
+            damaged,
         }
     }
 
@@ -114,6 +160,11 @@ impl Agents {
     /// private to the user, so the keys are never readable by others, not even briefly.
     fn save(&self, book: &Book) -> Result<()> {
         use std::io::Write;
+        anyhow::ensure!(
+            !self.damaged,
+            "the agents file {} could not be read: fix or remove it first",
+            self.file.display()
+        );
         let text = serde_json::to_string(book)?;
         if let Some(dir) = self.file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             fs::create_dir_all(dir)?;
@@ -145,7 +196,7 @@ impl Agents {
                 Ok(Caller::Unknown)
             };
         };
-        match book.agents.iter().find(|agent| agent.key == key) {
+        match book.agents.iter().find(|agent| same_key(&agent.key, key)) {
             Some(agent) if agent.revoked => Err(Denied::Revoked),
             Some(agent) => Ok(Caller::Agent {
                 id: agent.id.clone(),
@@ -281,6 +332,25 @@ mod tests {
     }
 
     #[test]
+    fn keys_compare_whole() {
+        assert!(same_key("iam-a-123", "iam-a-123"));
+        assert!(!same_key("iam-a-123", "iam-a-124"));
+        assert!(!same_key("iam-a-123", "iam-a-12"));
+        assert!(!same_key("", "x"));
+    }
+
+    #[test]
+    fn a_damaged_book_requires_a_key_and_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("identity.agents");
+        fs::write(&file, "{ not json").unwrap();
+        let agents = Agents::load(file.clone());
+        assert_eq!(agents.identify(None), Err(Denied::KeyRequired));
+        assert!(agents.create("Open Code").is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{ not json");
+    }
+
+    #[test]
     fn names_become_slugs() {
         assert_eq!(slug("OpenCode"), Some("opencode".into()));
         assert_eq!(slug("  Mi Agente/2 "), Some("mi-agente-2".into()));
@@ -401,17 +471,6 @@ mod tests {
         let again = book(&dir);
         assert!(again.require_key());
         assert_eq!(again.list(), vec![agent]);
-    }
-
-    #[test]
-    fn a_broken_file_reads_as_empty_and_is_not_overwritten_on_load() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("identity.agents");
-        std::fs::write(&file, "{ not json").unwrap();
-        let book = Agents::load(file.clone());
-        assert!(book.list().is_empty());
-        assert!(!book.require_key());
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not json");
     }
 
     #[test]

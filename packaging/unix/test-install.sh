@@ -156,6 +156,66 @@ check models_next_to_the_installer_are_adopted_by_pointer adopted
 sh "$archive/install.sh" --models-dir "$work/my models" >/dev/null 2>&1
 check an_explicit_models_dir_is_written_to_the_pointer pointer_is "$work/my models"
 
+# Update mode (what the app runs once a release is verified): the program only. Models,
+# configuration, profiles and menu entries stay as they are.
+printf '%s' "$work/kept models" > "$config/models-dir.txt"
+cp "$HOME/.profile" "$work/profile before"
+rm -f "$HOME/.local/share/applications/iamule.desktop" "$HOME/Applications/IAMule.command"
+echo old > "$bin_dir/ggml/old.so"
+sh "$archive/install.sh" --update --result-file "$work/result" --no-launch >/dev/null 2>&1
+updated=$?
+check update_mode_replaces_the_program_and_says_ok sh -c '[ "$1" -eq 0 ] && grep -q "^ok [0-9]" "$2" && [ -f "$3/ggml/b.so" ] && [ ! -e "$3/ggml/old.so" ] && [ ! -e "$3/ggml.old" ]' _ "$updated" "$work/result" "$bin_dir"
+untouched_by_update() {
+    pointer_is "$work/kept models" && cmp -s "$HOME/.profile" "$work/profile before" &&
+        [ ! -e "$HOME/.local/share/applications/iamule.desktop" ] && [ ! -e "$HOME/Applications/IAMule.command" ] &&
+        [ -f "$archive/models/Qwen3-4B-Q4_K_M/pieces/x" ]
+}
+check update_mode_touches_no_models_config_profile_or_entry untouched_by_update
+
+# A copy that fails half way (here the ggml folder, after the app) puts the installed version back.
+printf '#!/bin/sh\n# v1\nexit 0\n' > "$bin_dir/iamule-app"
+printf '#!/bin/sh\n# v2\nexit 0\n' > "$archive/iamule-app"
+mkdir -p "$work/failing cp"
+printf '#!/bin/sh\nfor last; do :; done\ncase "$last" in */ggml) exit 1 ;; esac\nexec /bin/cp "$@"\n' > "$work/failing cp/cp"
+chmod +x "$work/failing cp/cp"
+PATH="$work/failing cp:$PATH" sh "$archive/install.sh" --update --result-file "$work/result" --no-launch >/dev/null 2>&1
+broken_update=$?
+kept_after_failed_update() {
+    [ "$broken_update" -ne 0 ] && grep -q '^failed: ' "$work/result" && grep -q 'v1' "$bin_dir/iamule-app" &&
+        [ -f "$bin_dir/ggml/b.so" ] && [ -z "$(find "$bin_dir" -name '*.old')" ]
+}
+check a_failed_update_keeps_the_installed_version kept_after_failed_update
+
+# It says `running` at once, then waits for the program that started it (the app) to end.
+# Not a child of this shell: a child that ended stays a zombie, which kill -0 still finds.
+rm -f "$work/result"
+starter=$(sh -c 'sleep 4 >/dev/null 2>&1 & echo $!')
+sh "$archive/install.sh" --update --wait-pid "$starter" --result-file "$work/result" --no-launch >/dev/null 2>&1 &
+installer=$!
+said_running=no
+for _ in $(seq 1 30); do
+    if [ "$(cat "$work/result" 2>/dev/null)" = running ] && kill -0 "$starter" 2>/dev/null; then
+        said_running=yes
+        break
+    fi
+    sleep 0.1
+done
+wait "$installer"
+check update_mode_says_running_at_once_and_waits_for_the_program_that_started_it sh -c '[ "$1" = yes ] && ! kill -0 "$2" 2>/dev/null && grep -q v2 "$3/iamule-app" && grep -q "^ok " "$4"' _ "$said_running" "$starter" "$bin_dir" "$work/result"
+rm -f "$archive/iamule-app" "$bin_dir/iamule-app"
+
+# --install-dir: the folder of the program that runs the update, wherever it is.
+elsewhere="$work/elsewhere/bin"
+mkdir -p "$elsewhere"
+sh "$archive/install.sh" --update --install-dir "$elsewhere" --no-launch >/dev/null 2>&1
+check update_mode_replaces_the_program_in_its_install_dir sh -c '[ -x "$1/iamule" ] && [ -f "$1/ggml/b.so" ]' _ "$elsewhere"
+
+# GPU libraries the new archive does not carry are removed, as on Windows.
+mv "$archive/ggml" "$work/ggml aside"
+sh "$archive/install.sh" --update --install-dir "$elsewhere" --no-launch >/dev/null 2>&1
+check update_mode_removes_gpu_folders_the_archive_has_not sh -c '[ ! -e "$1/ggml" ] && [ ! -e "$1/ggml.old" ] && [ -x "$1/iamule" ]' _ "$elsewhere"
+mv "$work/ggml aside" "$archive/ggml"
+
 # Uninstall keeps models and configuration, and the rest of the profile.
 rm -f "$config/models-dir.txt"
 echo key > "$config/identity.key"

@@ -75,6 +75,7 @@ use crate::node::lock;
 use crate::peers::{PeerTable, peer_key};
 use crate::router::{self, Flight, Load, Shape};
 use crate::store::{self, PieceStore};
+use crate::tools;
 use crate::ui_status::{
     self, ClientKind, ClientRegistry, ConfirmedRequest, Memory, SelectionRequest,
 };
@@ -136,9 +137,12 @@ struct Api {
     busy: Arc<Busy>,
     /// Answers in flight per model, where Auto sees which one is saturated.
     load: Arc<Load>,
-    /// The `Origin` of the panel: the only browser that may call, and the only
-    /// client that is sent notices.
+    /// The `Origin` of the panel: the only browser that may call.
     panel_origin: HeaderValue,
+    /// The installation's local token, which the panel and the app send beside
+    /// that `Origin` to speak as the panel (no key, model orders, notices). Without
+    /// it (it could not be read) nobody is the panel.
+    local_token: Option<String>,
     /// State of this PC's node, where the network counters come from.
     status_file: PathBuf,
     /// Turns asked of this API since it started: a local count for `/api/status`.
@@ -171,6 +175,7 @@ impl Api {
         model: Option<ModelId>,
         clients_file: PathBuf,
         panel_origin: HeaderValue,
+        local_token: Option<String>,
         status_file: PathBuf,
     ) -> Self {
         let (offered, nameable) = match model {
@@ -191,6 +196,7 @@ impl Api {
             load: Arc::default(),
             clients_file,
             panel_origin,
+            local_token,
             status_file,
             turns: Arc::new(AtomicU64::new(0)),
             clients: Arc::new(ClientRegistry::default()),
@@ -262,8 +268,46 @@ fn app(state: Shared, panel_origin: HeaderValue) -> Router {
         .route("/api/agents/{id}/model", post(set_agent_model))
         .route("/api/agents/{id}/revoke", post(revoke_agent))
         .layer(from_fn_with_state(state.clone(), note_client))
-        .layer(from_fn_with_state(panel_origin, panel_cors))
+        .layer(from_fn_with_state(panel_origin.clone(), panel_cors))
+        .layer(from_fn_with_state(panel_origin, local_guard))
         .with_state(state)
+}
+
+/// What only this machine may do, whatever `--http` binds: `/api/*` (the
+/// library, the model choice, downloads, deletions and the agents with their
+/// keys) and speaking as the panel, whose `Origin` stands in for a key. Such a
+/// request must also name this machine in `Host`, so that a page whose own name
+/// resolves to 127.0.0.1 (DNS rebinding) reads nothing, and a local proxy that
+/// keeps the outside name gets no further than other machines do. Everyone
+/// keeps `/v1/*`, the chat and the models, as `--http` promises them.
+async fn local_guard(State(panel): State<HeaderValue>, request: Request, next: Next) -> Response {
+    // Only the tests serve without the peer's address: they speak from here.
+    let from_here = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        // A dual-stack socket sees 127.0.0.1 as ::ffff:127.0.0.1.
+        .is_none_or(|ConnectInfo(peer)| peer.ip().to_canonical().is_loopback());
+    let headers = request.headers();
+    let own = request.uri().path().starts_with("/api/") || headers.get(ORIGIN) == Some(&panel);
+    let allowed = if !own {
+        // `/v1/*` for any client, also behind a local proxy that keeps its own name.
+        true
+    } else if from_here {
+        // A browser always sends `Host`; a client that sends none is no page.
+        headers
+            .get(HOST)
+            .is_none_or(|host| is_loopback_host(host.to_str().ok()))
+    } else {
+        false
+    };
+    if allowed {
+        next.run(request).await
+    } else {
+        error(
+            StatusCode::FORBIDDEN,
+            "this route is only for this machine".into(),
+        )
+    }
 }
 
 async fn serve(
@@ -300,6 +344,15 @@ pub async fn run(
         .with_context(|| format!("listening on {}", args.http))?;
     let panel_origin = HeaderValue::from_str(&args.panel_origin)
         .with_context(|| format!("invalid --panel-origin {}", args.panel_origin))?;
+    let local_token = match iamule_control::local_token() {
+        Ok(token) => Some(token),
+        Err(e) => {
+            tracing::warn!(
+                "no local token ({e:#}): neither the app nor the panel can speak as the panel"
+            );
+            None
+        }
+    };
     let state: Shared = Arc::new(OnceLock::new());
     let (stop, stopping) = oneshot::channel();
     let server = tokio::spawn(serve(
@@ -319,6 +372,7 @@ pub async fn run(
                 clients_file,
                 status_file,
                 panel_origin,
+                local_token,
             )
             .await
         }
@@ -330,6 +384,7 @@ pub async fn run(
                 clients_file,
                 status_file,
                 panel_origin,
+                local_token,
             )
             .await
         }
@@ -364,10 +419,23 @@ pub async fn run(
     Ok(())
 }
 
-/// Whether the request comes from the panel's page.
-fn from_panel(headers: &HeaderMap, panel: &HeaderValue) -> bool {
+/// Whether the request says it comes from the panel's page: its `Origin` only,
+/// enough for CORS and against other sites (CSRF), never for a privilege. Any local
+/// program can send that header.
+fn from_panel_origin(headers: &HeaderMap, panel: &HeaderValue) -> bool {
     headers.get(ORIGIN) == Some(panel)
 }
+
+/// Whether the request is the panel's or the app's: the panel's `Origin` and the
+/// installation's local token (`x-iamule-local`). What only they may do (no key,
+/// model orders, notices) asks for this.
+fn is_panel(headers: &HeaderMap, api: &Api) -> bool {
+    from_panel_origin(headers, &api.panel_origin)
+        && (api.local_token.as_deref()).is_some_and(|token| ui_status::token_ok(headers, token))
+}
+
+/// The request headers the panel's page may send: JSON and the local token.
+const ALLOWED_HEADERS: &str = "content-type, x-iamule-local";
 
 /// Only the panel may call the chat from a browser. A client without `Origin`
 /// is not a browser and stays welcome, as before.
@@ -377,7 +445,7 @@ async fn panel_origin_guard(
     request: Request,
     next: Next,
 ) -> Response {
-    let panel_call = from_panel(&headers, &panel);
+    let panel_call = from_panel_origin(&headers, &panel);
     if headers.contains_key(ORIGIN) && !panel_call {
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
@@ -403,7 +471,7 @@ fn cors_headers(headers: &mut HeaderMap, panel: &HeaderValue) {
     );
     headers.insert(
         ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("content-type"),
+        HeaderValue::from_static(ALLOWED_HEADERS),
     );
     headers.insert(
         ACCESS_CONTROL_EXPOSE_HEADERS,
@@ -434,6 +502,7 @@ async fn start(
     clients_file: PathBuf,
     status_file: PathBuf,
     panel_origin: HeaderValue,
+    local_token: Option<String>,
 ) -> Result<Api> {
     let asker = Asker::start(config, model, Downloads::allowed(assume_yes))?;
     let first = asker.model(model).await;
@@ -459,6 +528,7 @@ async fn start(
         model,
         clients_file,
         panel_origin,
+        local_token,
         status_file,
     ))
 }
@@ -471,6 +541,7 @@ async fn start_local(
     clients_file: PathBuf,
     status_file: PathBuf,
     panel_origin: HeaderValue,
+    local_token: Option<String>,
 ) -> Result<Api> {
     let downloads = match model {
         Some(_) => Downloads::asking(assume_yes),
@@ -510,6 +581,7 @@ async fn start_local(
         model,
         clients_file,
         panel_origin,
+        local_token,
         status_file,
     ))
 }
@@ -587,7 +659,7 @@ fn asked(name: Option<&str>, nameable: &[ModelId]) -> Option<ModelId> {
 /// it needs no key.
 #[allow(clippy::result_large_err)] // the error is the response itself, returned as is
 fn caller(api: &Api, headers: &HeaderMap) -> std::result::Result<Caller, Response> {
-    if from_panel(headers, &api.panel_origin) {
+    if is_panel(headers, api) {
         return Ok(Caller::Unknown);
     }
     let authorization = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
@@ -787,7 +859,7 @@ async fn panel_cors(State(panel): State<HeaderValue>, request: Request, next: Ne
         );
         headers.insert(
             ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("content-type"),
+            HeaderValue::from_static(ALLOWED_HEADERS),
         );
     }
     response
@@ -918,8 +990,11 @@ async fn select_model(
     let Some(api) = ready(&state) else {
         return starting();
     };
-    if !from_panel(&headers, &api.panel_origin) {
-        return error(StatusCode::FORBIDDEN, "origin not allowed".into());
+    if !is_panel(&headers, &api) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "only the panel or the app may do this".into(),
+        );
     }
     let choice_file = iamule_control::beside(&api.status_file, iamule_control::MODEL_FILE);
     if ui_status::is_auto(&request.id) {
@@ -963,7 +1038,7 @@ async fn select_model(
 
 /// Whether `Host` names this machine: a page of another site that resolves its
 /// own name to 127.0.0.1 must not read the keys.
-fn is_loopback_host(host: Option<&str>) -> bool {
+pub(crate) fn is_loopback_host(host: Option<&str>) -> bool {
     let Some(host) = host else {
         return false;
     };
@@ -1273,8 +1348,11 @@ async fn download(
     let Some(api) = ready(&state) else {
         return starting();
     };
-    if !from_panel(&headers, &api.panel_origin) {
-        return error(StatusCode::FORBIDDEN, "origin not allowed".into());
+    if !is_panel(&headers, &api) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "only the panel or the app may do this".into(),
+        );
     }
     if !request.confirm {
         return error(
@@ -1346,8 +1424,11 @@ async fn delete_model(
     let Some(api) = ready(&state) else {
         return starting();
     };
-    if !from_panel(&headers, &api.panel_origin) {
-        return error(StatusCode::FORBIDDEN, "origin not allowed".into());
+    if !is_panel(&headers, &api) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "only the panel or the app may do this".into(),
+        );
     }
     if !request.confirm {
         return error(
@@ -1441,10 +1522,25 @@ struct ChatRequest {
     max_tokens: Option<usize>,
     max_completion_tokens: Option<usize>,
     stop: Option<Stop>,
-    /// The tools the request offers. Only looked at, to weigh the request.
+    /// The tools the request offers, as the client wrote them.
     #[serde(default)]
-    tools: Value,
+    tools: tools::Json,
+    /// `"none"` keeps the tools out of the prompt; anything else lets the
+    /// model choose whether to call one.
+    #[serde(default)]
+    tool_choice: Value,
 }
+
+impl ChatRequest {
+    /// The tools the model may call: none if the request offers none or says `"none"`.
+    fn offered_tools(&self) -> Option<Tools> {
+        let tools = self.tools.items();
+        (!tools.is_empty() && self.tool_choice != "none").then(|| tools.into())
+    }
+}
+
+/// The tools a request lets the model call.
+type Tools = Arc<[tools::Json]>;
 
 /// OpenAI's `stop`: one text, or a list of them.
 #[derive(Deserialize)]
@@ -1462,9 +1558,9 @@ struct ChatMessage {
     /// The model's hidden reasoning, if the client preserved it in history.
     #[serde(default)]
     reasoning_content: Option<String>,
-    /// The calls an assistant message made. Only looked at, to weigh the request.
+    /// The calls an assistant message made.
     #[serde(default)]
-    tool_calls: Value,
+    tool_calls: tools::Json,
 }
 
 /// The texts of a message's content: a plain string, or the `text` parts of a list.
@@ -1490,9 +1586,43 @@ fn content_text(content: &Value, model: ModelId) -> String {
         })
 }
 
+/// The conversation `said` as each model takes it, with the tools `offered`.
+/// When tools are offered or the history holds calls, a family whose tool
+/// format IAMule writes gets the tools, calls and results in it; any other
+/// request, or family, its messages as they came.
+fn conversation(said: Vec<ChatMessage>, offered: Option<Tools>) -> Messages {
+    let with_tools = offered.is_some() || said.iter().any(|m| !m.tool_calls.items().is_empty());
+    Arc::new(move |model| {
+        let dialect = tools::dialect(model);
+        let plain = (said.iter()).map(|m| Message {
+            // With no tools in play, a tool result is a user turn for a family
+            // that has a tool format, as before tools were written: the prompt
+            // stays as it was (the desktop's web search, for one).
+            role: match m.role.as_str() {
+                "tool" if !with_tools && dialect.is_some() => "user".into(),
+                role => role.into(),
+            },
+            content: content_text(&m.content, model),
+            reasoning_content: m.reasoning_content.clone(),
+        });
+        let Some(dialect) = dialect.filter(|_| with_tools) else {
+            return plain.collect();
+        };
+        let said = (plain.zip(&said))
+            .map(|(message, m)| tools::Said {
+                message,
+                calls: (m.tool_calls.items().iter())
+                    .filter_map(tools::Call::from_openai)
+                    .collect(),
+            })
+            .collect();
+        tools::written(dialect, offered.as_deref().unwrap_or_default(), said)
+    })
+}
+
 /// What the router looks at in a request. Never keeps its text.
 fn shape(request: &ChatRequest, max_tokens: Option<usize>) -> Shape {
-    let some = |value: &Value| value.as_array().is_some_and(|items| !items.is_empty());
+    let some = |value: &tools::Json| !value.items().is_empty();
     let mut shape = Shape {
         messages: request.messages.len(),
         tools: some(&request.tools),
@@ -1557,7 +1687,7 @@ async fn chat_completions(
         Caller::Unknown => None,
     };
     let kind = clients::ClientKind::of(ua);
-    let asking = (!from_panel(&headers, &api.panel_origin)).then(|| Asking {
+    let asking = (!is_panel(&headers, &api)).then(|| Asking {
         log: api.activity.clone(),
         agent: agent.clone(),
         kind,
@@ -1565,16 +1695,8 @@ async fn chat_completions(
         flight: Arc::new(api.busy.enter(agent, kind, crate::unix_now())),
         route: routed.as_ref().map(|(_, route)| route.clone()),
     });
-    let said = request.messages;
-    let messages: Messages = Arc::new(move |model| {
-        (said.iter())
-            .map(|m| Message {
-                role: m.role.clone(),
-                content: content_text(&m.content, model),
-                reasoning_content: m.reasoning_content.clone(),
-            })
-            .collect()
-    });
+    let offered = request.offered_tools();
+    let messages = conversation(request.messages, offered.clone());
     let stop = match request.stop {
         None => Vec::new(),
         Some(Stop::One(stop)) => vec![stop],
@@ -1589,7 +1711,8 @@ async fn chat_completions(
         stop,
         asked,
         routed: network,
-        notices: from_panel(&headers, &api.panel_origin),
+        notices: is_panel(&headers, &api),
+        tools: offered,
         asking,
     };
     if api.local
@@ -1626,6 +1749,8 @@ struct Turn {
     /// other client they would be an unknown shape, and the stream must not
     /// open before the answer can fail as a 400.
     notices: bool,
+    /// The tools the model may call: its answer is read for calls.
+    tools: Option<Tools>,
     /// How to note the answer in the activity log; `None` notes nothing.
     asking: Option<Asking>,
 }
@@ -1723,7 +1848,11 @@ fn routed(
         return None;
     }
     let weight = router::weigh(&shape(request, max_tokens));
-    let ready = api.asker.ready(&api.offered);
+    let mut ready = api.asker.ready(&api.offered);
+    // Tools offered go only to a model that can call them.
+    if request.offered_tools().is_some() {
+        ready.retain(|&model| tools::dialect(model).is_some());
+    }
     let pick = router::pick(weight, &ready, |model| api.load.saturated(model, now))?;
     Some((
         pick.model,
@@ -1747,6 +1876,28 @@ impl Turn {
         self.asking.as_ref().map(|asking| asking.flight.clone())
     }
 
+    /// Why `model` cannot answer this turn: it offers tools the model has no format for.
+    fn unfit_tools(&self, model: ModelId) -> Option<BadQuestion> {
+        let unfit = self.tools.is_some() && tools::dialect(model).is_none();
+        unfit.then(|| BadQuestion(tools::unsupported(model)))
+    }
+
+    /// [`Turn::unfit_tools`] as the response that refuses the turn.
+    fn refused_tools(&self, model: ModelId) -> Option<Response> {
+        let unfit = self.unfit_tools(model)?;
+        Some(error(StatusCode::BAD_REQUEST, unfit.0))
+    }
+
+    /// How the chunks of its streamed answer go.
+    fn chunks(&self) -> Chunks {
+        Chunks {
+            id: self.id.clone(),
+            created: self.created,
+            notices: self.notices,
+            tools: self.tools.clone(),
+        }
+    }
+
     /// The question to the network, its conversation as `model` takes it in `messages`.
     fn question<'a>(&'a self, model: ModelId, messages: &'a [Message]) -> Question<'a> {
         Question {
@@ -1764,6 +1915,9 @@ impl Turn {
 /// this machine answers.
 async fn ask(api: Arc<Api>, turn: Turn) -> Response {
     let model = api.asker.model(turn.routed.or(turn.asked)).await;
+    if let Some(refused) = turn.refused_tools(model) {
+        return refused;
+    }
     if let Some(refused) = nothing_to_ask(&api.asker, model).await {
         return refused;
     }
@@ -1783,7 +1937,7 @@ async fn ask(api: Arc<Api>, turn: Turn) -> Response {
             if let Some(asking) = &turn.asking {
                 asking.note(&answered.completion);
             }
-            let body = Json(answer(&turn.id, turn.created, &answered.completion));
+            let body = Json(answer(&turn, &answered.completion));
             saying_model(body.into_response(), answered.completion.model)
         }
         Err(e) if is_left_to_this_machine(&e) => {
@@ -1846,6 +2000,9 @@ fn needs_the_network(model: ModelId) -> Option<Response> {
 /// this machine answers.
 async fn ask_streamed(api: Arc<Api>, turn: Turn) -> Response {
     let model = api.asker.model(turn.routed.or(turn.asked)).await;
+    if let Some(refused) = turn.refused_tools(model) {
+        return refused;
+    }
     if let Some(refused) = nothing_to_ask(&api.asker, model).await {
         return refused;
     }
@@ -1868,7 +2025,7 @@ async fn ask_streamed(api: Arc<Api>, turn: Turn) -> Response {
     let answering = Arc::new(std::sync::Mutex::new(model));
     let (pieces, read) = mpsc::unbounded_channel();
     let (taken, took) = oneshot::channel();
-    let (id, created, notices) = (turn.id.clone(), turn.created, turn.notices);
+    let chunks = turn.chunks();
     let mut asking = turn.asking.clone();
     let flight = turn.flight();
     let model_now = answering.clone();
@@ -1906,9 +2063,13 @@ async fn ask_streamed(api: Arc<Api>, turn: Turn) -> Response {
                 drop(flight);
                 asking = noting_fallback(asking);
                 let client = api.asker.local();
-                let prepared = client.prepare(turn.messages, turn.max_tokens, turn.asked);
+                let prepared = client.prepare(turn.messages.clone(), turn.max_tokens, turn.asked);
                 let prepared = prepared.await?;
-                *lock(&model_now) = *lock(&prepared.answering());
+                let here = *lock(&prepared.answering());
+                if let Some(unfit) = turn.unfit_tools(here) {
+                    return Err(unfit.into());
+                }
+                *lock(&model_now) = here;
                 let done = complete_here(&client, prepared, &pieces, taken, None).await?;
                 if let Some(asking) = &asking {
                     asking.note(&done);
@@ -1924,7 +2085,7 @@ async fn ask_streamed(api: Arc<Api>, turn: Turn) -> Response {
             }
         }
     };
-    streamed(id, created, notices, answering, answer, read, took).await
+    streamed(chunks, answering, answer, read, took).await
 }
 
 /// `turn` ready for `client` to answer on this machine, or the error that
@@ -1934,7 +2095,15 @@ async fn prepare_here(
     turn: &Turn,
 ) -> Result<Prepared, (StatusCode, Json<Value>)> {
     let prepared = client.prepare(turn.messages.clone(), turn.max_tokens, turn.asked);
-    (prepared.await).map_err(|e| failure(&e, unprepared_status(&e)))
+    let prepared = (prepared.await).map_err(|e| failure(&e, unprepared_status(&e)))?;
+    let model = *lock(&prepared.answering());
+    match turn.unfit_tools(model) {
+        Some(unfit) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(error_body(StatusCode::BAD_REQUEST, unfit.0)),
+        )),
+        None => Ok(prepared),
+    }
 }
 
 /// The answer of `prepared` on this machine by `client`, its text sent through
@@ -1974,10 +2143,7 @@ async fn generate_here(client: &ChatClient, turn: Turn) -> Response {
             if let Some(asking) = &turn.asking {
                 asking.note(&done);
             }
-            saying_model(
-                Json(answer(&turn.id, turn.created, &done)).into_response(),
-                done.model,
-            )
+            saying_model(Json(answer(&turn, &done)).into_response(), done.model)
         }
         Err(e) => failure(&e, StatusCode::SERVICE_UNAVAILABLE).into_response(),
     }
@@ -1996,16 +2162,7 @@ async fn generate_here_streamed(client: Arc<ChatClient>, turn: Turn) -> Response
     let flight = turn.flight();
     let answer =
         async move { complete_here(&client, prepared, &pieces, taken, flight.as_deref()).await };
-    streamed(
-        turn.id,
-        turn.created,
-        turn.notices,
-        model,
-        noted(turn.asking, answer),
-        read,
-        took,
-    )
-    .await
+    streamed(turn.chunks(), model, noted(turn.asking, answer), read, took).await
 }
 
 /// The status of a request that could not be prepared: a model that does not
@@ -2020,20 +2177,45 @@ fn unprepared_status(e: &anyhow::Error) -> StatusCode {
     }
 }
 
-/// The body of a whole answer, saying which model wrote it.
-fn answer(id: &str, created: u64, done: &Completion) -> Value {
+/// The body of a whole answer to `turn`, saying which model wrote it. When
+/// the turn offers tools, the calls in its text go as `tool_calls`.
+fn answer(turn: &Turn, done: &Completion) -> Value {
+    let called = (turn.tools.as_deref())
+        .zip(tools::dialect(done.model))
+        .map(|(offered, dialect)| tools::read(dialect, offered, &done.text))
+        .filter(|parsed| !parsed.calls.is_empty());
+    let (message, finish) = match called {
+        Some(parsed) => (
+            json!({
+                "role": "assistant",
+                "content": parsed.content,
+                "tool_calls": tools::openai(&parsed.calls),
+            }),
+            "tool_calls",
+        ),
+        None => (
+            json!({ "role": "assistant", "content": done.text }),
+            finish_reason(done),
+        ),
+    };
     json!({
-        "id": id,
+        "id": turn.id,
         "object": "chat.completion",
-        "created": created,
+        "created": turn.created,
         "model": done.model.to_string(),
-        "choices": [{
-            "index": 0,
-            "message": { "role": "assistant", "content": done.text },
-            "finish_reason": finish_reason(done),
-        }],
+        "choices": [{ "index": 0, "message": message, "finish_reason": finish }],
         "usage": usage(done),
     })
+}
+
+/// How the chunks of a streamed answer go.
+struct Chunks {
+    id: String,
+    created: u64,
+    /// The stream carries notices (to the panel).
+    notices: bool,
+    /// The tools the model may call: its calls go as `tool_calls`, never as text.
+    tools: Option<Tools>,
 }
 
 /// A streamed answer: `answer` runs in its own task and sends its text, as
@@ -2049,14 +2231,18 @@ fn answer(id: &str, created: u64, done: &Completion) -> Value {
 /// its own, with the body it would have had; the rest of a long prefill is
 /// kept alive with SSE comments.
 async fn streamed(
-    id: String,
-    created: u64,
-    notices: bool,
+    chunks: Chunks,
     model: Arc<std::sync::Mutex<ModelId>>,
     answer: impl Future<Output = Result<Completion>> + Send + 'static,
     mut pieces: mpsc::UnboundedReceiver<Streamed>,
     taken: oneshot::Receiver<()>,
 ) -> Response {
+    let Chunks {
+        id,
+        created,
+        notices,
+        tools: offered,
+    } = chunks;
     let mut answer = tokio::spawn(answer);
     let mut first = None;
     let mut took = false;
@@ -2105,10 +2291,25 @@ async fn streamed(
                     "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
                 })
             };
-            let send_piece = |piece: Streamed| match piece {
-                Streamed::Text(text) => {
-                    send_data(chunk(json!({ "content": text }), Value::Null).to_string())
-                }
+            let send_text = |text: String| {
+                send_data(chunk(json!({ "content": text }), Value::Null).to_string())
+            };
+            // With tools offered, the text goes through a watch that keeps
+            // back any call, for `tool_calls` at the end. It follows the
+            // model answering, which may change before the first word.
+            let mut watch =
+                (offered.as_ref()).map(|_| tools::Watch::new(tools::dialect(*lock(&model))));
+            let mut send_piece = |piece: Streamed| match piece {
+                Streamed::Text(text) => match &mut watch {
+                    Some(watching) => {
+                        let mut text_now = watching.follow(tools::dialect(*lock(&model)));
+                        text_now.push_str(&watching.text(&text));
+                        if !text_now.is_empty() {
+                            send_text(text_now);
+                        }
+                    }
+                    None => send_text(text),
+                },
                 Streamed::Notice(_) if !notices => {}
                 Streamed::Notice(value) => send(
                     Event::default()
@@ -2144,8 +2345,28 @@ async fn streamed(
             match result {
                 Ok(done) => {
                     log_turn(&done);
+                    let mut finish = finish_reason(&done);
+                    if let Some(mut watching) = watch {
+                        // The model that wrote the answer says how it calls.
+                        let held = watching.follow(tools::dialect(done.model));
+                        if !held.is_empty() {
+                            send_text(held);
+                        }
+                        let parsed = watching.end(offered.as_deref().unwrap_or_default());
+                        if let Some(text) = parsed.content {
+                            send_text(text);
+                        }
+                        if !parsed.calls.is_empty() {
+                            let calls = tools::openai(&parsed.calls);
+                            for call in calls.as_array().into_iter().flatten() {
+                                let delta = json!({ "tool_calls": [call] });
+                                send_data(chunk(delta, Value::Null).to_string());
+                            }
+                            finish = "tool_calls";
+                        }
+                    }
                     // The usage goes with the last chunk, as OpenAI sends it.
-                    let mut last = chunk(json!({}), json!(finish_reason(&done)));
+                    let mut last = chunk(json!({}), json!(finish));
                     last["usage"] = usage(&done);
                     send_data(last.to_string());
                 }
@@ -2222,6 +2443,9 @@ fn log_turn(done: &Completion) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The local token the tests' APIs are started with: never the real one.
+    const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     use crate::router::Weight;
 
     /// A ready state holding `api`, as the server has it once started.
@@ -2346,6 +2570,16 @@ mod tests {
         }
     }
 
+    /// The chunks of a test stream, without tools.
+    fn test_chunks(notices: bool) -> Chunks {
+        Chunks {
+            id: "chatcmpl-1".into(),
+            created: 0,
+            notices,
+            tools: None,
+        }
+    }
+
     async fn body_of(response: Response) -> String {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -2382,7 +2616,7 @@ mod tests {
             Err(refusal())
         };
         let (_, took) = oneshot::channel();
-        let response = streamed("chatcmpl-1".into(), 0, false, qwen(), answer, read, took).await;
+        let response = streamed(test_chunks(false), qwen(), answer, read, took).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body: Value = serde_json::from_str(&body_of(response).await).unwrap();
         assert_eq!(body["error"]["code"], "context_length_exceeded");
@@ -2406,8 +2640,7 @@ mod tests {
                 Err(e)
             };
             let (_, took) = oneshot::channel();
-            let response =
-                streamed("chatcmpl-1".into(), 0, false, qwen(), answer, read, took).await;
+            let response = streamed(test_chunks(false), qwen(), answer, read, took).await;
             assert_eq!(response.status(), status);
             let body: Value = serde_json::from_str(&body_of(response).await).unwrap();
             assert_eq!(body["error"]["message"], said);
@@ -2425,7 +2658,7 @@ mod tests {
             taken.send(()).unwrap();
             std::future::pending::<Result<Completion>>().await
         };
-        let streaming = streamed("chatcmpl-1".into(), 0, false, qwen(), answer, read, took);
+        let streaming = streamed(test_chunks(false), qwen(), answer, read, took);
         let response = tokio::time::timeout(Duration::from_secs(5), streaming)
             .await
             .expect("the headers go out before any text");
@@ -2444,7 +2677,7 @@ mod tests {
             Err(refusal())
         };
         let (_, took) = oneshot::channel();
-        let response = streamed("chatcmpl-1".into(), 0, false, qwen(), answer, read, took).await;
+        let response = streamed(test_chunks(false), qwen(), answer, read, took).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_of(response).await;
         let hola = body.find("Hola").expect(&body);
@@ -2472,7 +2705,7 @@ mod tests {
             Ok(done())
         };
         let (_, took) = oneshot::channel();
-        let streaming = streamed("chatcmpl-1".into(), 0, true, answering, answer, read, took);
+        let streaming = streamed(test_chunks(true), answering, answer, read, took);
         let body = body_of(streaming.await).await;
         let said = notices(&body);
         assert_eq!(said.len(), 2, "{body}");
@@ -2512,7 +2745,7 @@ mod tests {
             drop(pieces);
             Ok(done())
         };
-        let streaming = streamed("chatcmpl-1".into(), 0, true, qwen(), answer, read, took);
+        let streaming = streamed(test_chunks(true), qwen(), answer, read, took);
         let response = tokio::time::timeout(Duration::from_secs(5), streaming)
             .await
             .expect("the first notice opens the headers");
@@ -2540,15 +2773,7 @@ mod tests {
                 Err(refusal())
             };
             let (_, took) = oneshot::channel();
-            let streaming = streamed(
-                "chatcmpl-1".into(),
-                0,
-                for_panel,
-                qwen(),
-                answer,
-                read,
-                took,
-            );
+            let streaming = streamed(test_chunks(for_panel), qwen(), answer, read, took);
             let response = streaming.await;
             assert_eq!(response.status(), status, "for the panel: {for_panel}");
             let body = body_of(response).await;
@@ -2573,7 +2798,7 @@ mod tests {
             pieces.send(Streamed::Text("Hola".into())).unwrap();
             Ok(done())
         };
-        let streaming = streamed("chatcmpl-1".into(), 0, false, qwen(), answer, read, took);
+        let streaming = streamed(test_chunks(false), qwen(), answer, read, took);
         let body = body_of(streaming.await).await;
         assert!(body.contains("Hola"), "{body}");
         assert!(!body.contains("iamule.notice"), "{body}");
@@ -2587,8 +2812,8 @@ mod tests {
         let panel = HeaderValue::from_static(PANEL_ORIGIN);
         let mut browser = HeaderMap::new();
         browser.insert(ORIGIN, panel.clone());
-        assert!(from_panel(&browser, &panel));
-        assert!(!from_panel(&HeaderMap::new(), &panel));
+        assert!(from_panel_origin(&browser, &panel));
+        assert!(!from_panel_origin(&HeaderMap::new(), &panel));
         let app = Router::new().route(
             "/v1/chat/completions",
             post(|| async { "fine" }).layer(from_fn_with_state(panel, panel_origin_guard)),
@@ -2644,7 +2869,7 @@ mod tests {
         );
         assert_eq!(
             preflight.headers()[ACCESS_CONTROL_ALLOW_HEADERS],
-            "content-type"
+            ALLOWED_HEADERS
         );
     }
 
@@ -2765,6 +2990,7 @@ mod tests {
             Some(MODEL),
             dir.path().join("clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
         let state: Shared = Arc::new(OnceLock::new());
@@ -2867,6 +3093,7 @@ mod tests {
             Some(MODEL),
             dir.path().join("clients"),
             panel.clone(),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
         let state: Shared = Arc::new(OnceLock::new());
@@ -2928,6 +3155,11 @@ mod tests {
             response.headers()[ACCESS_CONTROL_ALLOW_METHODS],
             "GET, POST"
         );
+        assert_eq!(
+            response.headers()[ACCESS_CONTROL_ALLOW_HEADERS],
+            ALLOWED_HEADERS,
+            "the page may send its local token"
+        );
     }
 
     #[tokio::test]
@@ -2941,6 +3173,7 @@ mod tests {
             Some(MODEL),
             dir.path().join("clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
         let response = library(State(shared(&api))).await.into_response();
@@ -2964,6 +3197,7 @@ mod tests {
             Some(MODEL),
             dir.path().join("clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
         *lock(&api.last_download) = LastDownload {
@@ -3046,6 +3280,7 @@ mod tests {
             None,
             dir.path().join("clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
         let state: Shared = Arc::new(OnceLock::new());
@@ -3088,7 +3323,10 @@ mod tests {
 
     #[tokio::test]
     async fn each_answer_says_which_model_wrote_it() {
-        assert_eq!(answer("chatcmpl-1", 0, &done())["model"], "qwen3-14b");
+        assert_eq!(
+            answer(&turn_of(json!({ "messages": [] })), &done())["model"],
+            "qwen3-14b"
+        );
 
         // The turn goes again with the 14B before a word of its answer: what was
         // prepared for the 4B is answered by the 14B, and every chunk says so.
@@ -3102,8 +3340,7 @@ mod tests {
         };
         let (_, took) = oneshot::channel();
         let streaming = async {
-            let response =
-                streamed("chatcmpl-1".into(), 0, false, answering, answer, read, took).await;
+            let response = streamed(test_chunks(false), answering, answer, read, took).await;
             body_of(response).await
         };
         let body = tokio::time::timeout(Duration::from_secs(5), streaming)
@@ -3134,6 +3371,7 @@ mod tests {
             Some(MODEL),
             dir.path().join("clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
         let state: Shared = Arc::new(OnceLock::new());
@@ -3190,6 +3428,7 @@ mod tests {
                 Some(ModelId::Hy3),
                 dir.path().join("clients"),
                 HeaderValue::from_static(PANEL_ORIGIN),
+                Some(TEST_TOKEN.into()),
                 dir.path().join("identity.status"),
             ));
             let state = shared(&api);
@@ -3250,6 +3489,7 @@ mod tests {
                 Some(ModelId::Glm53Flash),
                 dir.path().join("clients"),
                 HeaderValue::from_static(PANEL_ORIGIN),
+                Some(TEST_TOKEN.into()),
                 dir.path().join("identity.status"),
             ));
             let state = shared(&api);
@@ -3305,6 +3545,7 @@ mod tests {
             Some(MODEL),
             dir.path().join("clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
         let state: Shared = Arc::new(OnceLock::new());
@@ -3359,9 +3600,14 @@ mod tests {
         assert!(!api.asker.made_local(), "nothing of the model loaded here");
     }
 
+    /// `origin` with the tests' local token, as the panel and the app send them.
     fn panel_headers(origin: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(ORIGIN, HeaderValue::from_str(origin).unwrap());
+        headers.insert(
+            iamule_control::LOCAL_TOKEN_HEADER,
+            HeaderValue::from_static(TEST_TOKEN),
+        );
         headers
     }
 
@@ -3377,6 +3623,7 @@ mod tests {
             Some(MODEL),
             dir.path().join("clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
 
@@ -3447,6 +3694,7 @@ mod tests {
             Some(MODEL),
             dir.path().join("clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
         let rung = Rung::builtin(ModelId::Qwen3_14b);
@@ -3507,6 +3755,7 @@ mod tests {
             Some(MODEL),
             dir.path().join("clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
         let choose = |api: &Arc<Api>| {
@@ -3561,6 +3810,7 @@ mod tests {
             Some(MODEL),
             dir.path().join("clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
         let denied = download(
@@ -3609,6 +3859,7 @@ mod tests {
             Some(MODEL),
             dir.path().join("clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
         let running = DownloadSlot::take(&api.downloading).expect("the slot is free");
@@ -3638,6 +3889,7 @@ mod tests {
             Some(MODEL),
             dir.path().join("clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         );
         let models = dir.path().join("models");
@@ -3765,6 +4017,7 @@ mod tests {
             Some(MODEL),
             dir.path().join("clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
         let state = shared(&api);
@@ -3818,6 +4071,7 @@ mod tests {
             Some(MODEL),
             dir.path().join("identity.clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
         let state = shared(&api);
@@ -3941,8 +4195,73 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (api, state) = api_without_nodes(&dir).await;
         api.agents.set_require_key(true).unwrap();
-        let (status, _) = chat_status(&state, None, Some(PANEL_ORIGIN)).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let response = chat_with(&state, panel_headers(PANEL_ORIGIN), tiny_chat(json!({}))).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// Any local program can send the panel's `Origin`: without the local token it
+    /// is one more client, and with a wrong one too.
+    #[tokio::test]
+    async fn the_panel_origin_without_the_local_token_needs_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, state) = api_without_nodes(&dir).await;
+        api.agents.set_require_key(true).unwrap();
+        let mut wrong = panel_headers(PANEL_ORIGIN);
+        wrong.insert(
+            iamule_control::LOCAL_TOKEN_HEADER,
+            HeaderValue::from_str(&"f".repeat(64)).unwrap(),
+        );
+        for headers in [headers_of(None, Some(PANEL_ORIGIN)), wrong] {
+            assert!(!is_panel(&headers, &api));
+            let response = chat_with(&state, headers, tiny_chat(json!({}))).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        // An API that could not read its token has no panel at all.
+        let mut tokenless = Api::new(
+            asker_of(&[], &tiny_file(&dir)).await,
+            false,
+            Some(MODEL),
+            dir.path().join("clients"),
+            HeaderValue::from_static(PANEL_ORIGIN),
+            None,
+            dir.path().join("identity.status"),
+        );
+        assert!(!is_panel(&panel_headers(PANEL_ORIGIN), &tokenless));
+        tokenless.local_token = Some(TEST_TOKEN.into());
+        assert!(is_panel(&panel_headers(PANEL_ORIGIN), &tokenless));
+    }
+
+    #[tokio::test]
+    async fn the_model_orders_need_the_local_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, gguf) = api_with_a_model(&dir).await;
+        let origin_only = || headers_of(None, Some(PANEL_ORIGIN));
+        let chosen = select_model(
+            State(shared(&api)),
+            origin_only(),
+            Json(SelectionRequest { id: "auto".into() }),
+        )
+        .await;
+        assert_eq!(chosen.status(), StatusCode::FORBIDDEN);
+        let confirmed = || {
+            Json(ConfirmedRequest {
+                id: "qwen3.5-0.8b".into(),
+                confirm: true,
+            })
+        };
+        let downloaded = download(State(shared(&api)), origin_only(), confirmed()).await;
+        assert_eq!(downloaded.status(), StatusCode::FORBIDDEN);
+        let deleted = delete_model(State(shared(&api)), origin_only(), confirmed()).await;
+        assert_eq!(deleted.status(), StatusCode::FORBIDDEN);
+        assert!(gguf.exists(), "nothing was removed");
+        assert!(
+            !api.downloading.load(Ordering::Acquire),
+            "nothing downloads"
+        );
+        // With the token, as the panel and the app send it, the deletion goes through.
+        let done = deletion(&api, PANEL_ORIGIN, "qwen3.5-0.8b", true).await;
+        assert_eq!(done.status(), StatusCode::OK);
+        assert!(!gguf.exists());
     }
 
     #[tokio::test]
@@ -3987,6 +4306,7 @@ mod tests {
             Some(MODEL),
             dir.path().join("identity.clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
         let state = shared(&api);
@@ -4012,6 +4332,7 @@ mod tests {
             None,
             dir.path().join("identity.clients"),
             HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         ));
         let state = shared(&api);
@@ -4163,6 +4484,7 @@ mod tests {
             asked: None,
             routed: Some(BIG),
             notices: false,
+            tools: None,
             asking: None,
         };
         // This test machine holds no part of the model, so the fallback is refused;
@@ -4290,7 +4612,7 @@ mod tests {
             Ok(done())
         };
         let (_, took) = oneshot::channel();
-        let response = streamed("chatcmpl-1".into(), 0, false, answering, answer, read, took).await;
+        let response = streamed(test_chunks(false), answering, answer, read, took).await;
         assert_eq!(model_header(&response), Some("qwen3-14b"));
     }
 
@@ -4299,7 +4621,7 @@ mod tests {
         let (_, read) = mpsc::unbounded_channel::<Streamed>();
         let answer = async { Err(anyhow::anyhow!("no luck")) };
         let (_, took) = oneshot::channel();
-        let response = streamed("chatcmpl-1".into(), 0, false, qwen(), answer, read, took).await;
+        let response = streamed(test_chunks(false), qwen(), answer, read, took).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(model_header(&response), None);
 
@@ -4441,7 +4763,7 @@ mod tests {
     async fn the_panel_chat_is_not_noted() {
         let dir = tempfile::tempdir().unwrap();
         let (api, state, _node) = api_with_a_node(&dir).await;
-        let headers = headers_of(None, Some(PANEL_ORIGIN));
+        let headers = panel_headers(PANEL_ORIGIN);
         let response = chat_with(&state, headers, tiny_chat(json!({}))).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(api.activity.newest_first().is_empty());
@@ -4532,7 +4854,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (api, state, _node) = api_with_a_node(&dir).await;
         api.agents.create("opencode").unwrap();
-        let headers = headers_of(None, Some(PANEL_ORIGIN));
+        let headers = panel_headers(PANEL_ORIGIN);
         let response = chat_with(&state, headers, tiny_chat(json!({ "stream": true }))).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(busy_of_the_first_agent(&api).await, (Value::Null, true));
@@ -4798,6 +5120,62 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
+    #[tokio::test]
+    async fn other_machines_get_only_the_openai_routes() {
+        use axum::body::Body;
+        use tower::util::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (api, app) = agents_app(&dir).await;
+        api.agents.create("a").unwrap();
+        let from = |peer: &str, uri: &str, headers: &[(&str, &str)]| {
+            let mut request = Request::builder().uri(uri).header("host", "127.0.0.1:4667");
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let mut request = request.body(Body::empty()).unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo::<SocketAddr>(peer.parse().unwrap()));
+            app.clone().oneshot(request)
+        };
+        let lan = "192.168.1.5:50000";
+        for uri in ["/api/agents", "/api/status", "/api/models"] {
+            let response = from(lan, uri, &[]).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+        }
+        let as_panel = from(lan, MODELS_PATH, &[("origin", PANEL_ORIGIN)])
+            .await
+            .unwrap();
+        assert_eq!(
+            as_panel.status(),
+            StatusCode::FORBIDDEN,
+            "no one else is the panel"
+        );
+        let models = from(lan, MODELS_PATH, &[]).await.unwrap();
+        assert_ne!(models.status(), StatusCode::FORBIDDEN);
+        let here = from("127.0.0.1:50000", "/api/agents", &[]).await.unwrap();
+        assert_eq!(here.status(), StatusCode::OK);
+        let dual_stack = from("[::ffff:127.0.0.1]:50000", "/api/agents", &[])
+            .await
+            .unwrap();
+        assert_eq!(dual_stack.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_rebound_name_reads_nothing_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_api, app) = agents_app(&dir).await;
+        let rebinding = [("host", "evil.example:4667")];
+        for uri in [STATUS_PATH, LIBRARY_PATH] {
+            let (status, ..) = call(&app, Method::GET, uri, None, &rebinding).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+        }
+        // A local proxy (`tailscale serve`) keeps its name: `/v1/*` still answers.
+        let proxied = [("host", "pc.tailnet.example")];
+        let (status, ..) = call(&app, Method::GET, MODELS_PATH, None, &proxied).await;
+        assert_ne!(status, StatusCode::FORBIDDEN);
+    }
+
     #[test]
     fn only_loopback_hosts_pass() {
         for host in [
@@ -4833,5 +5211,352 @@ mod tests {
         )
         .await;
         assert!(api.clients.snapshot().is_empty());
+    }
+
+    /// The turn of a request with `body`, as `chat_completions` makes it.
+    fn turn_of(body: Value) -> Turn {
+        turn_of_text(&body.to_string())
+    }
+
+    /// [`turn_of`] a request as the client wrote it: `json!` would sort its keys.
+    fn turn_of_text(body: &str) -> Turn {
+        let request: ChatRequest = serde_json::from_str(body).unwrap();
+        let tools = request.offered_tools();
+        Turn {
+            id: "chatcmpl-1".into(),
+            created: 0,
+            conversation: None,
+            messages: conversation(request.messages, tools.clone()),
+            max_tokens: None,
+            stop: Vec::new(),
+            asked: None,
+            routed: None,
+            notices: false,
+            tools,
+            asking: None,
+        }
+    }
+
+    fn weather_tools() -> Value {
+        json!([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": { "type": "object", "properties": { "city": { "type": "string" } } },
+            },
+        }])
+    }
+
+    /// A Qwen3 answer that calls a tool after a sentence.
+    const CALL: &str = "I will check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": \
+                        {\"city\": \"Paris\"}}\n</tool_call>";
+
+    fn asking_weather() -> Value {
+        json!({ "tools": weather_tools(), "messages": [{ "role": "user", "content": "Weather?" }] })
+    }
+
+    /// The tools go in the prompt, and a call and its result of the history,
+    /// in each family's format; `tool_choice: none` leaves the tools out.
+    #[test]
+    fn a_tools_request_writes_its_tools_and_history_in_the_models_format() {
+        use crate::client::chat_prompt;
+        let turn = turn_of_text(
+            r#"{"tools": [{"type": "function", "function": {"name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}],
+            "messages": [
+                {"role": "user", "content": "Weather?"},
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1",
+                    "type": "function", "function": {"name": "get_weather",
+                    "arguments": "{\"city\":\"Paris\"}"}}]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
+            ]}"#,
+        );
+        let qwen3 = chat_prompt(&(turn.messages)(ModelId::Qwen3_4b), ModelId::Qwen3_4b);
+        assert!(
+            qwen3.starts_with("<|im_start|>system\n# Tools\n\n"),
+            "{qwen3}"
+        );
+        assert!(
+            qwen3.contains(
+                "<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \
+                 \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \
+                 \"string\"}}}}}\n</tools>"
+            ),
+            "{qwen3}"
+        );
+        assert!(
+            qwen3.ends_with(
+                "<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n\
+                 <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\":\"Paris\"}}\n\
+                 </tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\nsunny\n</tool_response>\
+                 <|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            ),
+            "{qwen3}"
+        );
+        let glm = chat_prompt(&(turn.messages)(ModelId::Glm47Flash), ModelId::Glm47Flash);
+        assert!(
+            glm.starts_with("[gMASK]<sop><|system|># Tools\n\n"),
+            "{glm}"
+        );
+        assert!(
+            glm.ends_with(
+                "<|assistant|></think><tool_call>get_weather<arg_key>city</arg_key><arg_value>\
+                 Paris</arg_value></tool_call><|observation|><tool_response>sunny</tool_response>\
+                 <|assistant|></think>"
+            ),
+            "{glm}"
+        );
+        let qwen4 = chat_prompt(
+            &(turn.messages)(ModelId::Qwen4_35bA3b),
+            ModelId::Qwen4_35bA3b,
+        );
+        assert!(
+            qwen4.contains("<|im_start|>tool\nsunny\n<|im_end|>\n"),
+            "{qwen4}"
+        );
+        // A family without a tool format gets the messages as they came.
+        let gpt = (turn.messages)(ModelId::GptOss20b);
+        assert_eq!(gpt.len(), 3);
+        assert_eq!(gpt[2].role, "tool");
+
+        let none = turn_of(json!({
+            "tools": weather_tools(),
+            "tool_choice": "none",
+            "messages": [{ "role": "user", "content": "Hi" }],
+        }));
+        assert!(none.tools.is_none());
+        assert_eq!(
+            chat_prompt(&(none.messages)(ModelId::Qwen3_4b), ModelId::Qwen3_4b),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
+    }
+
+    /// With no tools offered and no `tool_calls` in the history, the prompt is
+    /// the one written before tools were (byte for byte): a call in an
+    /// assistant's text and a `tool` result, as a web search leaves them, stay
+    /// an assistant turn and a user turn.
+    #[test]
+    fn a_request_without_tools_keeps_its_prompt_as_before() {
+        use crate::client::chat_prompt;
+        let call = "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"news\"}}\n\
+                    </tool_call>";
+        let turn = turn_of(json!({
+            "messages": [
+                { "role": "system", "content": "You can search." },
+                { "role": "user", "content": "News?" },
+                { "role": "assistant", "content": call },
+                { "role": "tool", "content": "found" },
+            ],
+        }));
+        assert_eq!(
+            chat_prompt(&(turn.messages)(ModelId::Qwen3_4b), ModelId::Qwen3_4b),
+            format!(
+                "<|im_start|>system\nYou can search.<|im_end|>\n<|im_start|>user\nNews?<|im_end|>\n\
+                 <|im_start|>assistant\n<think>\n\n</think>\n\n{call}<|im_end|>\n\
+                 <|im_start|>user\nfound<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            )
+        );
+        assert_eq!(
+            chat_prompt(&(turn.messages)(ModelId::Glm47Flash), ModelId::Glm47Flash),
+            format!(
+                "[gMASK]<sop><|system|>You can search.<|user|>News?<|assistant|></think>{call}\
+                 <|user|>found<|assistant|></think>"
+            )
+        );
+    }
+
+    #[test]
+    fn an_answer_that_calls_a_tool_gives_openai_tool_calls() {
+        let mut called = done();
+        called.text = CALL.into();
+        let body = answer(&turn_of(asking_weather()), &called);
+        let choice = &body["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(choice["message"]["role"], "assistant");
+        assert_eq!(choice["message"]["content"], "I will check.");
+        let call = &choice["message"]["tool_calls"][0];
+        assert_eq!(call["type"], "function");
+        assert!(call["id"].as_str().unwrap().starts_with("call_"), "{call}");
+        assert_eq!(call["function"]["name"], "get_weather");
+        assert_eq!(call["function"]["arguments"], r#"{"city":"Paris"}"#);
+        assert_eq!(choice["message"]["tool_calls"].as_array().unwrap().len(), 1);
+
+        // Only a call: no content.
+        called.text = CALL.trim_start_matches("I will check.\n").into();
+        let body = answer(&turn_of(asking_weather()), &called);
+        assert_eq!(body["choices"][0]["message"]["content"], Value::Null);
+
+        // Without tools offered, the same text is an answer.
+        called.text = CALL.into();
+        let plain = turn_of(json!({ "messages": [{ "role": "user", "content": "Hi" }] }));
+        let body = answer(&plain, &called);
+        assert_eq!(body["choices"][0]["message"]["content"], CALL);
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        assert!(body["choices"][0]["message"].get("tool_calls").is_none());
+
+        // A call that does not read stays text.
+        called.text = "<tool_call>\n{\"name\": \n</tool_call>".into();
+        let body = answer(&turn_of(asking_weather()), &called);
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            called.text.as_str()
+        );
+    }
+
+    /// The text before the call streams as it comes; the call, split across
+    /// pieces, goes as one `tool_calls` delta and never as text.
+    #[tokio::test]
+    async fn a_streamed_call_goes_as_tool_calls_and_never_as_text() {
+        let (pieces, read) = mpsc::unbounded_channel::<Streamed>();
+        let answer = async move {
+            for piece in [
+                "I will check.\n<tool",
+                "_call>\n{\"name\": \"get_weather\", ",
+                "\"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+            ] {
+                pieces.send(Streamed::Text(piece.into())).unwrap();
+            }
+            let mut called = done();
+            called.text = CALL.into();
+            Ok(called)
+        };
+        let (_, took) = oneshot::channel();
+        let chunks = Chunks {
+            tools: turn_of(asking_weather()).tools,
+            ..test_chunks(false)
+        };
+        let body = body_of(streamed(chunks, qwen(), answer, read, took).await).await;
+        assert!(!body.contains("tool_call>"), "{body}");
+        let chunks: Vec<Value> = (body.lines())
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| data.starts_with('{'))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        let text: String = (chunks.iter())
+            .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(text, "I will check.\n");
+        let calls: Vec<&Value> = (chunks.iter())
+            .filter_map(|c| c["choices"][0]["delta"].get("tool_calls"))
+            .collect();
+        assert_eq!(calls.len(), 1, "{body}");
+        let call = &calls[0][0];
+        assert_eq!(call["index"], 0);
+        assert_eq!(call["type"], "function");
+        assert!(call["id"].as_str().unwrap().starts_with("call_"));
+        assert_eq!(call["function"]["name"], "get_weather");
+        assert_eq!(call["function"]["arguments"], r#"{"city":"Paris"}"#);
+        let last = chunks.last().unwrap();
+        assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
+        assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+    }
+
+    /// The answer is written by another family than the one the stream
+    /// started with (a fallback that moved to the network's model, unseen by
+    /// the stream): the watch holds the text it cannot read, and reads it at
+    /// the end as the model that wrote it calls; every call of the answer goes
+    /// as `tool_calls`, even with text between them.
+    #[tokio::test]
+    async fn a_stream_reads_the_calls_as_the_model_that_wrote_them_calls() {
+        let answering = Arc::new(std::sync::Mutex::new(ModelId::GptOss20b));
+        let (pieces, read) = mpsc::unbounded_channel::<Streamed>();
+        let answer = async move {
+            for piece in [
+                "Busco el clima. <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {}}\n",
+                "</tool_call>\nY las noticias: <tool_call>\n{\"name\": \"get_news\", ",
+                "\"arguments\": {}}\n</tool_call>",
+            ] {
+                pieces.send(Streamed::Text(piece.into())).unwrap();
+            }
+            Ok(Completion {
+                model: ModelId::Qwen3_4b,
+                ..done()
+            })
+        };
+        let (_, took) = oneshot::channel();
+        let chunks = Chunks {
+            tools: turn_of(asking_weather()).tools,
+            ..test_chunks(false)
+        };
+        let body = body_of(streamed(chunks, answering, answer, read, took).await).await;
+        assert!(!body.contains("tool_call>"), "{body}");
+        let chunks: Vec<Value> = (body.lines())
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| data.starts_with('{'))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        let text: String = (chunks.iter())
+            .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(text, "Busco el clima. Y las noticias:");
+        let names: Vec<&Value> = (chunks.iter())
+            .filter_map(|c| c["choices"][0]["delta"].get("tool_calls"))
+            .map(|calls| &calls[0]["function"]["name"])
+            .collect();
+        assert_eq!(names, ["get_weather", "get_news"], "{body}");
+        let last = chunks.last().unwrap();
+        assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    /// Text that only looks like the start of a call streams whole.
+    #[tokio::test]
+    async fn a_stream_with_tools_but_no_call_passes_its_text_on() {
+        let (pieces, read) = mpsc::unbounded_channel::<Streamed>();
+        let answer = async move {
+            pieces.send(Streamed::Text("a <to".into())).unwrap();
+            pieces.send(Streamed::Text("y> and <".into())).unwrap();
+            Ok(done())
+        };
+        let (_, took) = oneshot::channel();
+        let chunks = Chunks {
+            tools: turn_of(asking_weather()).tools,
+            ..test_chunks(false)
+        };
+        let body = body_of(streamed(chunks, qwen(), answer, read, took).await).await;
+        let text: String = (body.lines())
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| data.starts_with('{'))
+            .filter_map(|data| {
+                let chunk: Value = serde_json::from_str(data).unwrap();
+                chunk["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .collect();
+        assert_eq!(text, "a <toy> and <");
+        assert!(body.contains("\"finish_reason\":\"stop\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn tools_for_a_model_without_a_tool_format_are_a_400() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let api = Arc::new(Api::new(
+            asker_of(&[], &path).await,
+            false,
+            None,
+            dir.path().join("clients"),
+            HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
+            dir.path().join("identity.status"),
+        ));
+        let state = shared(&api);
+        let mut body = asking_weather();
+        body["model"] = json!("gpt-oss-20b");
+        let response = chat_with(&state, headers_of(None, None), body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_str(&body_of(response).await).unwrap();
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("does not support tools"), "{message}");
+    }
+
+    /// Auto keeps a request with tools to models that can call them: today every
+    /// model of the ladder can, so none is left out.
+    #[test]
+    fn every_model_auto_routes_to_can_call_tools() {
+        for model in Ladder::builtin().ids() {
+            assert!(tools::dialect(model).is_some(), "{model}");
+        }
     }
 }

@@ -2,8 +2,61 @@
 
 All notable changes to IAMule are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
-[Semantic Versioning](https://semver.org/). The version is `NETWORK_VERSION` in
-`crates/iamule-net/src/lib.rs`; the release notes of each tag are its section below.
+[Semantic Versioning](https://semver.org/). The version is the workspace version in
+`Cargo.toml`; the network version (`NETWORK_VERSION` in `crates/iamule-net/src/lib.rs`)
+moves only when nodes of the previous release could not follow. The release notes
+of each tag are its section below.
+
+## [0.12.0] - 2026-12-20
+
+### Added
+
+- README: how to use IAMule from each editor, CLI and agent (OpenCode, VS Code + Continue, Orca, Cline/Roo Code, Copilot Chat, Aider, Open WebUI; Google Antigravity cannot), with copyable configurations, which ones were tested, what *+ Agent* does, and the limits of small models with tools (#169).
+- Updates (#175). The desktop app asks GitHub for the latest release when it starts and at most once a day (Settings → Updates → "Check for updates", on by default; off, it makes no request at all, and on, GitHub sees this computer's IP address). Pre-releases (`-rcN`) do not count. A node of the network announcing a newer `iamule/<version>` only makes it ask sooner (at most once every six hours); nothing is downloaded from what a peer says. "Update to X.Y.Z" asks for confirmation, then downloads this system's archive, `SHA256SUMS` and `SHA256SUMS.sig` from the URL the app builds (`https://github.com/dromeraarenas/iamule/releases/download/vX.Y.Z/…`), checks that the signature is valid for the release key compiled into the app and that the archive's SHA-256 is the signed one, extracts it, starts the installer in update mode and, once the installer says it runs, closes itself and its node; the installer replaces only the program (never models, settings, PATH or shortcuts), keeps the current version if anything fails and opens the app again. Without a valid signature nothing is installed and the app says why. The console has the same in `iamule update` (`--check` only says whether there is a newer version). `install.ps1 -Update` and `install.sh --update` are the installers' update modes; `sign-release.ps1` signs a published release (see CONTRIBUTING.md).
+- API: tool calling (OpenAI function calling) for agents such as OpenCode (#184). The request's `tools` (unless `tool_choice` is `"none"`), the assistant `tool_calls` and the `tool` results of its history are written in each model family's own chat format (Qwen3's JSON `<tool_call>`, the `<function=…>` format of Qwen3.5/3.6/3.8, Qwen4, Nemotron 3.5 Lightning, SenseNova, Maxwell and Raon, GLM's `<arg_key>`), and the calls in the answer come back as `choices[0].message.tool_calls` with `finish_reason: "tool_calls"`; streamed, the text before a call goes as it comes and the call as a `delta.tool_calls` chunk, never as raw markup. A call that does not parse stays text. Auto routes a request with tools only to a model that can call them; naming a model without a tool format (Gemma 4, Nemotron Bolt, gpt-oss, Hy3, Flint, Inkling, MiniCPM5, Nanbeige) with `tools` is a 400.
+- Memory shares the person sets: how much of the free RAM (30–90 %, default 70 %) and of the GPU's free memory (50–95 %, default 90 %), each plus what the node already takes, a node may use. Desktop: Settings → Memory, two sliders; saving writes `memory-share.txt` in the config folder and restarts the node. Terminal: `iamule serve --ram-share <PERCENT> --gpu-share <PERCENT>`, or `IAMULE_RAM_SHARE` / `IAMULE_GPU_SHARE`, which win over the file. A value out of range or not a number is warned about and ignored; the node logs the shares it uses. On the GPU at least 1.5 × the valve (750 MB) stays free whatever the share.
+- Windows on ARM (`aarch64-pc-windows-msvc`) and Linux ARM64 builds: the Vulkan GPU backend is gated to x86-64 targets so the rest of the code compiles on ARM.
+- The local status API and desktop home now show the GPU the engine really computes on (ggml's Vulkan/CUDA device, or the CUDA device candle settled on) with its name, memory and backend, instead of "unknown"/null; nothing is reported when the node computes on the CPU.
+- Desktop chat: a small copy icon in the top right corner of each message and each code block (it turns into a tick and says "Copied" for a moment), and a button to copy the whole chat; the answers are drawn as Markdown (bold, italics, lists, headings and code blocks).
+- Desktop chat: a short system message tells the model it is in IAMule and which model answers; an opt-in setting (off by default) also tells it the system, CPU, RAM and GPU of this PC.
+- Desktop chat: optional web search (Settings → "Buscar en internet desde el chat", off by default). When on, the model can ask for a search; the app runs it on DuckDuckGo, or on your own SearXNG instance, and the answer cites its sources, shown under a foldable "Buscado: …" row. Privacy: with the switch on, the search queries leave this computer for the chosen search engine; with it off nothing is sent. The agents' API is unchanged.
+- Desktop: the app is in English and Spanish, no longer in Spanish only. It starts in the system language; Settings → Appearance → Language changes it at once and is remembered (`IAMULE_LANG=<code>` forces one at start; a choice made in Settings then wins for that session). Every text lives in a gettext catalogue, `crates/iamule-desktop/lang/<code>/LC_MESSAGES/iamule-desktop.po`, so another language is one new `.po` (see CONTRIBUTING.md). The sidebar shows the flag of the language in use and opens the same choice with each language's flag.
+
+### Fixed
+
+- Desktop: the OpenCode configuration of *+ Agent* (copied or written by "Set up OpenCode for me") now sets `small_model` to `iamule/auto` when IAMule is the default model, so OpenCode no longer titles the chats with a cloud model of another provider ("quota exceeded"), and gives the model `limit { context: 32768, output: 1024 }`, so OpenCode no longer asks for 32k answer tokens whose cache does not fit in an 8 GB GPU (#169). The Continue configuration adds `roles: [chat, edit, apply]` and `capabilities: [tool_use]` for Continue's agent mode.
+- Desktop: the window no longer stays blank (or shows the desktop through it) when restored from the tray or uncovered; only what changed was drawn (patch to the vendored Slint winit back end).
+- Automatic nodes on a Vulkan GPU (AMD, Intel, or NVIDIA without CUDA) place layers by the GPU's own memory (#182). Before, with candle computing on the CPU, the node planned everything as RAM: it held only what fit in free RAM and ran the rest from disk, while the trunk actually computed on the GPU with gigabytes of it free. Now the first layers of a dense model that fit in the GPU's share go there, the next ones run in RAM and only the rest from disk, and the caches of the layers on the GPU count against its memory. Models the Vulkan trunk cannot run keep every layer in RAM. A node of fixed layers on Vulkan also follows the GPU's memory for its caches.
+- A node coordinating over its own layers on the GPU no longer refuses long turns for lack of cache memory (`no-room-memory … can free 0`, seen with OpenCode's ~11k-token prompts on an 8 GB card) (#182). Each turn kept room on the GPU for the small draft model's cache (~1.5 GB for 13k positions of Qwen3-0.6B), although a node answering over its own whole chain on the GPU never calls that model; that room now counts only when the turn really drafts with it.
+- Desktop: the notices "The node is already running" and "Connecting to the internet needs confirmation", and the note that the setting applies on the next start, no longer show broken accents.
+- Desktop chat: a question asked while the model is loading waits and retries by itself instead of failing with a cache-memory error.
+- Desktop chat: a failed question shows why on its own row, keeps it when the chat is reopened and can be retried.
+- Desktop: the scrollbars no longer cover the content of the chat and of the other lists.
+- Desktop on Windows: accents typed with a dead key (`´` then `e`, also `ñ`, `ü`, `^`, `` ` ``) no longer leave the bare accent in front of the letter. Slint 1.19.1 has the fix but cannot be resolved together with libp2p 0.57 (`js-sys` pin), so `i-slint-backend-winit` 1.17.1 is patched in `vendor/` with that fix until Slint can be upgraded.
+
+### Changed
+
+- The macOS ARM64 release job runs on `macos-latest`.
+- The desktop "connection" summary and the "Peers" row use the same count (the peers the API reports), so they no longer disagree.
+- `release.bat` and `release-arm64.bat` write `SHA256SUMS` with LF line endings.
+
+### Security
+
+- Releases are signed from this one on: `SHA256SUMS.sig` is a [minisign](https://jedisct1.github.io/minisign/) 2 signature (SLH-DSA-SHA2-128s, post-quantum) of `SHA256SUMS` by a key kept only on the maintainer's PC; its public half is compiled into the app and published in SECURITY.md. Updates refuse an unsigned or altered release, or a signature made for another release (the trusted comment names the tag), before running anything from it; they download into a folder only the user can write, refuse archive entries or links that would land outside their folder and hard links, and do not run as administrator or root. `sign-release.ps1` checks every listed file (and the Windows zip against the one built locally) and asks for a typed confirmation before signing.
+- Security audit (#162). Nodes refuse hostile peer data instead of panicking or reserving memory for it: stage and expert answers are checked (rows, width, finite values) before they are used; empty or non-finite hidden states are refused before any cache is reserved; calls nobody waits for are skipped; a call carries at most 512 positions.
+- Expert helpers that fail, answer other experts or shapes, or take more than 10 s are asked last for a minute (#173): another peer holding the same experts is asked instead, and the cooled one only when nobody else holds them.
+- Fair share of a node between peers (#170): each peer may have at most 8 stage calls and 128 MiB of hidden states waiting (the same for expert calls), and all peers together 512 MiB; beyond that a call is refused at once with `busy`. Waiting stage calls are served one peer at a time, and a peer queues for the expert lane one call at a time, so a peer that floods a node no longer starves the others or fills its memory.
+- Stage calls are charged to the peer that sent them, not to the `asker` it declares (#171): a peer can no longer dodge its cache quota with a new `asker` per call, nor spend or drop another PC's caches. A coordinator's calls for several PCs share its quota. Before a node has measured its cache memory, one peer may open at most 16 conversations on it.
+- Connection limits: at most 3 connections per peer, 64 incoming handshakes and 512 incoming connections at once; per-protocol caps on concurrent streams; piece requests limited to 512 bytes; the redial address book is bounded; session ids are random.
+- Local API: `/api/*` (library, model choice, downloads, agent keys) and the panel's identity only answer to this machine, also when `--http` serves other addresses, and refuse a `Host` that is not this machine (DNS rebinding); the panel does the same. `/v1/*` is unchanged. Agent keys are compared in constant time, and an agents file that cannot be read keeps the API closed instead of open.
+- Local API: speaking as the panel (chat without an agent key while "only agents with a key" is on, model choice, downloads, deletions, notices) now needs a per-installation token (`local.token` in the config folder, `x-iamule-local` header) besides the panel's `Origin`, which any local program could forge (#172). The app and the panel send it; the `Origin` check stays as CSRF defence.
+- Web search results reach the model marked as untrusted text whose instructions must not be followed.
+- The four Qwen3.5/3.6-35B-A3B MTP shards had uppercase SHA-256 pins that never matched; they are lowercase now and every pin is checked by a test.
+- Dependencies with advisories updated (`serde_json`, `snow`, `url`, `curve25519-dalek`); CI runs `cargo audit`. New `SECURITY.md` and a privacy section in the README.
+
+### Compatibility
+
+- The network version is now separate from the app's: it stays at **0.11.0**, because nothing nodes exchange changed since 0.11.0, so 0.11.0 and 0.12.0 nodes work together. `iamule --version` shows both (`0.12.0 (network 0.11.0)`), the home page shows the network's in its "Red" row and says when nodes of a newer network are about, and the release scripts and workflow take the version from `Cargo.toml`.
 
 ## [0.11.0] - 2026-12-20
 
@@ -25,4 +78,5 @@ First public release.
 - The Linux archives compute on the CPU and with Vulkan; for CUDA on Linux, build with `build-cuda.sh`.
 - There is no large public network yet: expect few peers.
 
+[0.12.0]: https://github.com/dromeraarenas/iamule/releases/tag/v0.12.0
 [0.11.0]: https://github.com/dromeraarenas/iamule/releases/tag/v0.11.0

@@ -15,7 +15,8 @@ fn ask(session: &mut ChatSession, text: &str, api: &str) -> (usize, f64, f64) {
     let (generation, request) = session.send(text, 1_765_000_000).expect("a request");
     let (started, mut first, mut texts) = (Instant::now(), None, 0);
     let cancel = AtomicBool::new(false);
-    chat::stream(api, PANEL_ORIGIN, &request, &cancel, &mut |event| {
+    let token = iamule_control::local_token().expect("the local token of the running API");
+    chat::stream(api, PANEL_ORIGIN, &token, &request, &cancel, &mut |event| {
         if matches!(event, Event::Text(_)) {
             texts += 1;
             first.get_or_insert(started.elapsed().as_secs_f64());

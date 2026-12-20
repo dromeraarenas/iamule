@@ -239,14 +239,14 @@ pub const QWEN35_35B_A3B_MTP_1: ModelFile = ModelFile {
     name: "Qwen3.5-35B-A3B-mtp-00013-of-00014.safetensors",
     url: "https://huggingface.co/Qwen/Qwen3.5-35B-A3B/resolve/main/model.safetensors-00013-of-00014.safetensors",
     size: 5_367_839_544,
-    sha256: "DA8CC27A2A99EEBA5674BFEF03C80B3C4F08EDFD839AD319A7702FCAEDFD874F",
+    sha256: "da8cc27a2a99eeba5674bfef03c80b3c4f08edfd839ad319a7702fcaedfd874f",
 };
 
 pub const QWEN35_35B_A3B_MTP_2: ModelFile = ModelFile {
     name: "Qwen3.5-35B-A3B-mtp-00014-of-00014.safetensors",
     url: "https://huggingface.co/Qwen/Qwen3.5-35B-A3B/resolve/main/model.safetensors-00014-of-00014.safetensors",
     size: 2_224_764_664,
-    sha256: "D5E08A7DD670D7EF8DA38E7AF29CB8CDF42ECDED5DFB2D9FCAF06CAE79DFAA41",
+    sha256: "d5e08a7dd670d7ef8da38e7af29cb8cdf42ecded5dfb2d9fcaf06cae79dfaa41",
 };
 
 /// The MTP layer of Qwen3.6-35B-A3B also spans two safetensors shards. The MTP
@@ -257,14 +257,14 @@ pub const QWEN36_35B_A3B_MTP_1: ModelFile = ModelFile {
     name: "Qwen3.6-35B-A3B-mtp-00025-of-00026.safetensors",
     url: "https://huggingface.co/Qwen/Qwen3.6-35B-A3B/resolve/main/model-00025-of-00026.safetensors",
     size: 3_832_888_256,
-    sha256: "778E7F76602F05042B69BA7F3EC91F1FDFFEF390540B16074041C258FB81D154",
+    sha256: "778e7f76602f05042b69ba7f3ec91f1fdffef390540b16074041c258fb81d154",
 };
 
 pub const QWEN36_35B_A3B_MTP_2: ModelFile = ModelFile {
     name: "Qwen3.6-35B-A3B-mtp-00026-of-00026.safetensors",
     url: "https://huggingface.co/Qwen/Qwen3.6-35B-A3B/resolve/main/model-00026-of-00026.safetensors",
     size: 2_231_416_848,
-    sha256: "1A97404220077ED3D4182E10385B152004CAB608377F50CEC9F54A6B8D28B613",
+    sha256: "1a97404220077ed3d4182e10385b152004cab608377f50cec9f54a6b8d28b613",
 };
 
 /// MiniCPM5-15B-A2.5B: 28 MoE blocks (one dense, then 27 with routed experts),
@@ -1818,6 +1818,25 @@ mod tests {
             let files = [Some(id.file()), Some(id.tokenizer()), id.draft(), id.mtp()];
             for file in files.into_iter().flatten() {
                 assert_eq!(mirrors(file.url).len(), 2, "{}", file.url);
+            }
+        }
+    }
+
+    /// Downloads compare their hash with `==` to `hex_of`, which is lowercase.
+    #[test]
+    fn every_pinned_sha256_is_lowercase_hex() {
+        use clap::ValueEnum;
+        for id in ModelId::value_variants() {
+            let files = (id.files().iter().chain(id.mtp_files()).copied())
+                .chain([id.tokenizer()])
+                .chain(id.draft());
+            for file in files {
+                assert!(
+                    crate::manifest::is_sha256_hex(file.sha256),
+                    "{}: {}",
+                    file.name,
+                    file.sha256
+                );
             }
         }
     }

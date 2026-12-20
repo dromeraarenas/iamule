@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
 use axum::http::HeaderMap;
@@ -121,6 +121,35 @@ pub struct Status {
     /// What each node offers and votes for.
     #[serde(default)]
     pub votes: Vec<Vote>,
+    /// This build's versions, and a newer network seen about.
+    #[serde(default)]
+    pub versions: Versions,
+}
+
+/// The app's version and the network's ([`iamule_net::NETWORK_VERSION`]), which
+/// moves only when nodes of the previous release could no longer follow.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Versions {
+    pub app: String,
+    pub network: String,
+    /// The newest network version of the IAMule nodes about that are not peers
+    /// because theirs is newer: this one should be updated to join them.
+    pub newer_network: Option<String>,
+    /// The newest app version a node about announces, if newer than this one: a hint
+    /// for the app to ask GitHub for an update sooner.
+    #[serde(default)]
+    pub newer_app: Option<String>,
+}
+
+impl Versions {
+    fn here(newer_network: Option<String>, newer_app: Option<String>) -> Self {
+        Self {
+            app: env!("CARGO_PKG_VERSION").into(),
+            network: iamule_net::NETWORK_VERSION.into(),
+            newer_network,
+            newer_app,
+        }
+    }
 }
 
 /// The model an `auto` request would answer with, and the ladder.
@@ -572,6 +601,15 @@ pub(crate) fn origin_ok(headers: &HeaderMap, expected: &str) -> bool {
         == Some(expected)
 }
 
+/// Whether the request carries the installation's local token (`x-iamule-local`),
+/// compared in constant time.
+pub(crate) fn token_ok(headers: &HeaderMap, token: &str) -> bool {
+    headers
+        .get(iamule_control::LOCAL_TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|sent| crate::agents::same_key(sent, token))
+}
+
 /// An empty id or `auto` means "follow the network's model".
 pub fn is_auto(id: &str) -> bool {
     id.is_empty() || id == "auto"
@@ -637,16 +675,14 @@ pub(crate) fn snapshot(
     let own_node = node_json.as_ref().and_then(own_node_id);
     let is_mine = |peer: &str| peer == me || own_node == Some(peer);
     let ram = local_ram();
-    let local_gpu = iamule_model::ggml::get().map(|gpu| {
-        let (free, total) = gpu.memory();
-        GpuStatus {
-            name: gpu.name().to_string(),
-            integrated: gpu.is_integrated(),
-            free: Memory::of(free),
-            total: Memory::of(total),
-        }
-    });
-    let local_device = device(local_gpu.as_ref());
+    // The node computes, and it says where in its status file; this process only knows
+    // for itself (`api --local`).
+    let engine = (node_json.as_ref())
+        .and_then(|json| serde_json::from_value::<EngineGpu>(json.get("gpu")?.clone()).ok())
+        .or_else(engine_gpu);
+    let requested = crate::backends::requested();
+    let local_device = device_of(engine.as_ref(), requested.as_deref());
+    let local_gpu = engine.map(|engine| engine.gpu);
 
     let mut models = Vec::new();
     let mut unique: HashMap<String, (u64, bool)> = HashMap::new();
@@ -732,7 +768,10 @@ pub(crate) fn snapshot(
         note: CREDITS_NOTE,
     };
 
+    let node_text =
+        |key: &str| (node_json.as_ref()).and_then(|json| json.get(key)?.as_str().map(String::from));
     Status {
+        versions: Versions::here(node_text("newer_network"), node_text("newer_app")),
         model: ModelState {
             chosen,
             ladder: ladder_entries(ladder),
@@ -1073,6 +1112,7 @@ pub fn model_views_at(status: &Status, selected: &str, dir: &Path) -> Vec<ModelV
 pub fn offline_status() -> Status {
     let ram = local_ram();
     Status {
+        versions: Versions::here(None, None),
         models_dir: models_dir::current().clone(),
         model: ModelState {
             chosen: None,
@@ -1081,7 +1121,7 @@ pub fn offline_status() -> Status {
         nodes: Nodes {
             local: NodeStatus {
                 peer: String::new(),
-                device: device(None),
+                device: device_of(None, crate::backends::requested().as_deref()),
                 ram,
                 gpu: None,
                 caches: None,
@@ -1120,19 +1160,63 @@ pub fn offline_status() -> Status {
     }
 }
 
-/// The device this process computes on, only as far as it is known: the
-/// graphics device ggml already loaded (always Vulkan), or the CPU if it was
-/// asked for. Nothing is loaded to find out, and nothing is assumed otherwise.
-fn device(gpu: Option<&GpuStatus>) -> String {
-    device_of(gpu, crate::backends::requested().as_deref())
+/// The GPU the engine computes on and the backend that drives it (`vulkan`, `cuda`).
+/// The node writes it into its status file; the API, a separate process in the app,
+/// reads it from there.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EngineGpu {
+    pub backend: String,
+    pub gpu: GpuStatus,
 }
 
-fn device_of(gpu: Option<&GpuStatus>, requested: Option<&str>) -> String {
-    match (gpu, requested) {
-        (Some(gpu), _) => format!("vulkan: {}", gpu.name),
-        (None, Some("cpu")) => "cpu".to_string(),
+/// The device the node computes on, only as far as it is known: the graphics device
+/// its engine loaded, or the CPU if it was asked for. Nothing is assumed otherwise.
+fn device_of(gpu: Option<&EngineGpu>, requested: Option<&str>) -> String {
+    if let Some(EngineGpu { backend, gpu }) = gpu {
+        return format!("{backend}: {}", gpu.name);
+    }
+    // Without a GPU the engine computes on, the device variable can name a backend that
+    // was not loaded, so it is not reported as active.
+    match requested {
+        Some("cpu") => "cpu".to_string(),
         _ => UNKNOWN.to_string(),
     }
+}
+
+/// The GPU this process's engine really computes on: the ggml device if one is loaded,
+/// else the CUDA device candle settled on. A GPU that is merely present (the node runs
+/// on the CPU) is not reported, and neither is one whose memory cannot be read: no
+/// figure is invented. Nothing is loaded to find out.
+pub(crate) fn engine_gpu() -> Option<EngineGpu> {
+    if let Some(gpu) = iamule_model::ggml::get() {
+        let (free, total) = gpu.memory();
+        return Some(EngineGpu {
+            backend: gpu.kind().name().to_ascii_lowercase(),
+            gpu: GpuStatus {
+                name: gpu.name().to_string(),
+                integrated: gpu.is_integrated(),
+                free: Memory::of(free),
+                total: Memory::of(total),
+            },
+        });
+    }
+    let device = iamule_model::active_device().filter(|device| device.is_cuda())?;
+    let (free, total) = iamule_model::gpu_memory(device).ok().flatten()?;
+    // `detect` loads the driver and DLLs: once, and only when candle computes on CUDA.
+    static NAME: OnceLock<Option<String>> = OnceLock::new();
+    let name = NAME.get_or_init(|| match iamule_model::cuda::detect() {
+        iamule_model::cuda::Gpu::Ready(name) => Some(name),
+        _ => None,
+    });
+    Some(EngineGpu {
+        backend: "cuda".into(),
+        gpu: GpuStatus {
+            name: name.clone()?,
+            integrated: false,
+            free: Memory::of(free),
+            total: Memory::of(total),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -1250,6 +1334,8 @@ mod tests {
         let mut value = serde_json::to_value(&status).unwrap();
         // The folder of the models is this PC's: pin a fixed path, keep the shape.
         value["models_dir"]["path"] = r"C:\Users\someone\AppData\Local\IAMule\models".into();
+        // The versions move with each release: pin them, keep the shape.
+        value["versions"] = serde_json::json!({ "app": "0.12.0", "network": "0.11.0", "newer_network": "0.13.0", "newer_app": "0.13.0" });
         let file = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../iamule-desktop/tests/fixtures/status.json"
@@ -1426,19 +1512,51 @@ mod tests {
         assert!(!json.contains("token"));
     }
 
+    fn engine(backend: &str) -> EngineGpu {
+        EngineGpu {
+            backend: backend.into(),
+            gpu: GpuStatus {
+                name: "Test GPU".into(),
+                integrated: false,
+                free: Memory::of(1 << 30),
+                total: Memory::of(8 << 30),
+            },
+        }
+    }
+
     #[test]
     fn the_device_is_only_what_is_known() {
-        let gpu = GpuStatus {
-            name: "Test GPU".into(),
-            integrated: false,
-            free: Memory::of(0),
-            total: Memory::of(0),
-        };
-        assert_eq!(device_of(Some(&gpu), None), "vulkan: Test GPU");
-        // Without a loaded GPU nothing is assumed about the backend.
+        // The prefix is the backend the engine really uses, whatever else is present.
+        assert_eq!(device_of(Some(&engine("vulkan")), None), "vulkan: Test GPU");
+        assert_eq!(
+            device_of(Some(&engine("cuda")), Some("vulkan")),
+            "cuda: Test GPU"
+        );
+        // Without a GPU the engine computes on, nothing is assumed about the backend.
         assert_eq!(device_of(None, Some("cpu")), "cpu");
         assert_eq!(device_of(None, None), "unknown");
         assert_eq!(device_of(None, Some("vulkan")), "unknown");
+    }
+
+    #[test]
+    fn the_gpu_travels_through_the_node_status_file() {
+        let json = serde_json::to_value(Some(engine("cuda"))).unwrap();
+        let read: EngineGpu = serde_json::from_value(json).unwrap();
+        assert_eq!(read.backend, "cuda");
+        assert_eq!(read.gpu.total.bytes, 8 << 30);
+        // A node on the CPU writes `null`: no GPU.
+        assert!(serde_json::from_value::<EngineGpu>(serde_json::Value::Null).is_err());
+    }
+
+    #[test]
+    fn a_process_that_loaded_no_engine_reports_no_gpu() {
+        // The test process never loads ggml nor settles on a CUDA device: a GPU that is
+        // merely present on this PC must not show up as the engine's.
+        if iamule_model::ggml::get().is_none()
+            && iamule_model::active_device().is_none_or(|d| !d.is_cuda())
+        {
+            assert!(engine_gpu().is_none());
+        }
     }
 
     #[test]
@@ -1574,6 +1692,7 @@ mod tests {
             disk_taking: Vec::new(),
         };
         Status {
+            versions: Versions::here(None, None),
             models_dir: models_dir::current().clone(),
             model: ModelState {
                 chosen: Some("qwen3-4b".into()),

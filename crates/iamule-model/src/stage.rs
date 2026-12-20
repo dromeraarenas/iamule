@@ -3013,6 +3013,28 @@ impl Stage {
         device: &Device,
         reuse: Option<&Stage>,
     ) -> Result<Self> {
+        Self::load_on(source, spec, device, reuse, true)
+    }
+
+    /// Like `load_reusing` on the CPU, but its trunk runs in candle even when the process
+    /// loaded a ggml device: the layers an automatic node keeps in RAM next to those it
+    /// puts on that device.
+    pub fn load_in_ram(
+        source: &mut dyn TensorSource,
+        spec: StageSpec,
+        reuse: Option<&Stage>,
+    ) -> Result<Self> {
+        Self::load_on(source, spec, &Device::Cpu, reuse, false)
+    }
+
+    /// `load_reusing`, the dense trunk in ggml only if `ggml` lets it.
+    fn load_on(
+        source: &mut dyn TensorSource,
+        spec: StageSpec,
+        device: &Device,
+        reuse: Option<&Stage>,
+        ggml: bool,
+    ) -> Result<Self> {
         let config = ModelConfig::from_metadata(source.metadata())?;
         // Inkling experts are read compressed to the host before the source is
         // wrapped (the wrapper would upload them one by one); `Inkling::load` then
@@ -3156,7 +3178,7 @@ impl Stage {
         // `backends::prepare_cuda`). The engine decision is internal:
         // `device()` still returns the candle device of the ends. Models with
         // experts or latent attention stay on the CPU, with one notice.
-        let gpu = crate::ggml::get();
+        let gpu = crate::ggml::get().filter(|_| ggml);
         let dense = config.fits_ggml_trunk();
         if let (Some(gpu), false) = (gpu, dense)
             && config.loop_core.is_none()
@@ -3171,11 +3193,18 @@ impl Stage {
                 source, &config, experts, device,
             )?))
         } else if let (Some(gpu), true) = (gpu, dense) {
-            Trunk::Ggml(Box::new(crate::ggml::trunk::Trunk::load(
+            // Sharing the old trunk's layers matters most here: a rebuild runs while the old
+            // stage still serves, so a second copy would need twice the VRAM of those layers.
+            let old = reuse.and_then(|old| match &old.trunk {
+                Trunk::Ggml(old) => Some(&**old),
+                _ => None,
+            });
+            Trunk::Ggml(Box::new(crate::ggml::trunk::Trunk::load_reusing(
                 source,
                 &config,
                 spec.layers.clone(),
                 gpu,
+                old,
             )?))
         } else {
             Self::check_whole_tail(&config, &spec.layers)?;
@@ -3252,6 +3281,12 @@ impl Stage {
 
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// Whether its trunk runs on a GPU: candle's (`device`) or ggml's, whose stages keep
+    /// the CPU as their device (for the ends) and their weights and caches on the GPU.
+    pub fn on_gpu(&self) -> bool {
+        !self.device.is_cpu() || matches!(self.trunk, Trunk::Ggml(_))
     }
 
     /// Bytes of cache one position takes in `layers`: only the blocks that
@@ -3825,6 +3860,32 @@ mod tests {
         crate::ggml::test_gpu();
         let ggml = say(load(&path, spec()));
         assert_eq!(candle, ggml);
+    }
+
+    /// With ggml loaded, a stage loaded as usual runs its trunk on ggml's device and one
+    /// loaded `in_ram` in candle on the CPU (an automatic node's layers past the GPU's
+    /// room, #182); both on candle's CPU device, and with the same text.
+    #[test]
+    #[ignore = "needs the ggml DLLs (IAMULE_GGML_DIR) and a dense Qwen3 GGUF (IAMULE_TEST_MODEL)"]
+    fn a_stage_in_ram_stays_off_the_ggml_device() {
+        let path = model_path();
+        let config = ModelConfig::read(&path).unwrap();
+        let gpu = crate::ggml::test_gpu();
+        let on_gpu = load(&path, StageSpec::full(&config));
+        let in_ram = Stage::load_in_ram(
+            &mut GgufFile::open(&path).unwrap(),
+            StageSpec::full(&config),
+            None,
+        )
+        .unwrap();
+        assert!(on_gpu.on_gpu(), "{}", gpu.name());
+        assert!(!in_ram.on_gpu());
+        assert!(on_gpu.device().is_cpu() && in_ram.device().is_cpu());
+        let say = |stage: Stage| {
+            let mut lm = SharedLm::new(Arc::new(stage));
+            block_on(generate(&mut lm, PROMPT, 16, &[])).unwrap().0
+        };
+        assert_eq!(say(on_gpu), say(in_ram));
     }
 
     /// The trunk's weights sit in ggml's own buffers, not in candle's, yet `gpu_memory`

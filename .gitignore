@@ -21,3 +21,7 @@ CLAUDE.local.md
 # python
 __pycache__/
 *.pyc
+
+# cargo output renamed
+/release/
+.rustc_info.json

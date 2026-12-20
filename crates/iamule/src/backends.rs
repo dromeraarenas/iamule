@@ -278,10 +278,13 @@ fn should_probe(bundled: bool, has_gpu: bool) -> bool {
 /// Whether the PC has a GPU for Vulkan to try. The CUDA build does not look (it has no
 /// `variant` module, and a PC it is relayed to has an NVIDIA GPU that CUDA takes).
 fn has_vulkan_gpu() -> bool {
-    #[cfg(not(feature = "cuda"))]
-    return crate::variant::has_vulkan_gpu();
-    #[cfg(feature = "cuda")]
-    false
+    // The same condition as `mod variant` in `main.rs`, written once here.
+    cfg_select! {
+        all(any(windows, target_os = "linux"), target_arch = "x86_64", not(feature = "cuda")) => {
+            crate::variant::has_vulkan_gpu()
+        }
+        _ => false,
+    }
 }
 
 /// What the probe child found.

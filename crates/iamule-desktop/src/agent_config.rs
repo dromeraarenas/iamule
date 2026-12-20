@@ -1,9 +1,10 @@
 //! What an agent needs to talk to IAMule: the text "Copiar configuración" copies
 //! and the OpenCode file "Configurar OpenCode por mí" writes. Plain Rust, no window.
 //!
-//! Formats checked on 2026-12-05 against https://opencode.ai/docs/providers/ and
+//! Formats checked on 2026-12-20 against https://opencode.ai/docs/providers/ and
 //! https://opencode.ai/docs/config/ (OpenCode 2.x: `providers.<id>` with `package`
-//! and `settings`) and https://docs.continue.dev/reference (`config.yaml`).
+//! and `settings`; OpenCode v2.6.6 run against it) and
+//! https://docs.continue.dev/reference (`config.yaml`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,13 @@ use serde_json::{Map, Value, json};
 pub const MODEL_NAME: &str = "iamule/auto";
 
 const OPENCODE_SCHEMA: &str = "https://opencode.ai/config.json";
+/// The context OpenCode is told the model has. The API does not advertise one;
+/// 32k is the native context of the Qwen3 models at the base of the ladder.
+const OPENCODE_CONTEXT: u32 = 32_768;
+/// The answer OpenCode may ask for. Without it OpenCode asks for 32k tokens and the
+/// node reserves their cache (6 GB for the 4B), more than an 8 GB card has free;
+/// 1024 leaves room for OpenCode's ~6000-token prompt and still writes a file.
+const OPENCODE_OUTPUT: u32 = 1024;
 const NOT_PLAIN_JSON: &str =
     "the OpenCode configuration is not plain JSON: copy the configuration by hand";
 
@@ -48,7 +56,8 @@ pub fn config_text(kind: ConfigKind, base_url: &str, key: &str) -> String {
         }
         ConfigKind::Continue => format!(
             "models:\n  - name: IAMule Auto\n    provider: openai\n    model: {MODEL_NAME}\n    \
-             apiBase: {base_url}\n    apiKey: {key}\n"
+             apiBase: {base_url}\n    apiKey: {key}\n    roles: [chat, edit, apply]\n    \
+             capabilities: [tool_use]\n"
         ),
         ConfigKind::Generic => {
             format!("Base URL: {base_url}\nAPI key:  {key}\nModel:    {MODEL_NAME}\n")
@@ -67,7 +76,9 @@ pub fn opencode_file(var: &dyn Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
 }
 
 /// `existing` (the file's text, if there is one) with IAMule added as a provider.
-/// What else the person had stays, and so does their default model.
+/// What else the person had stays, and so does their default model. When IAMule is
+/// the default model it is also the small one OpenCode titles chats with, so that
+/// a cloud model left there is not asked behind the person's back.
 pub fn merged_opencode(
     existing: Option<&str>,
     base_url: &str,
@@ -91,13 +102,21 @@ pub fn merged_opencode(
             "name": "IAMule",
             "package": "@opencode/ai/providers/openai-compatible",
             "settings": { "baseURL": base_url, "apiKey": key },
-            "models": { "auto": { "name": "IAMule Auto" } },
+            "models": { "auto": {
+                "name": "IAMule Auto",
+                "limit": { "context": OPENCODE_CONTEXT, "output": OPENCODE_OUTPUT },
+            } },
         }),
     );
     config
         .entry("$schema")
         .or_insert_with(|| OPENCODE_SCHEMA.into());
-    config.entry("model").or_insert_with(|| MODEL_NAME.into());
+    // A model reference is `provider/model`: ours start with `iamule/`.
+    let ours = |model: &Value| model.as_str().is_some_and(|m| m.starts_with("iamule/"));
+    let model = config.entry("model").or_insert_with(|| MODEL_NAME.into());
+    if ours(model) && !config.get("small_model").is_some_and(ours) {
+        config.insert("small_model".into(), MODEL_NAME.into());
+    }
     serde_json::to_string_pretty(&config).map_err(|e| e.to_string())
 }
 
@@ -154,8 +173,33 @@ mod tests {
         );
         assert_eq!(provider["settings"]["baseURL"], BASE);
         assert_eq!(provider["settings"]["apiKey"], KEY);
-        assert!(provider["models"]["auto"].is_object());
+        let limit = &provider["models"]["auto"]["limit"];
+        assert_eq!(limit["context"], OPENCODE_CONTEXT);
+        assert_eq!(limit["output"], OPENCODE_OUTPUT);
         assert_eq!(value["model"], "iamule/auto");
+        assert_eq!(value["small_model"], "iamule/auto");
+    }
+
+    #[test]
+    fn the_small_model_follows_the_default_one() {
+        let small = |existing: &str| -> Value {
+            let merged = merged_opencode(Some(existing), BASE, KEY).unwrap();
+            serde_json::from_str::<Value>(&merged).unwrap()["small_model"].clone()
+        };
+        assert_eq!(
+            small(r#"{"small_model":"cloud/mini"}"#),
+            "iamule/auto",
+            "IAMule is the default: titles must not go to the cloud"
+        );
+        assert_eq!(
+            small(r#"{"model":"iamule/auto","small_model":"iamule/qwen3-4b"}"#),
+            "iamule/qwen3-4b"
+        );
+        assert_eq!(
+            small(r#"{"model":"cloud/big","small_model":"cloud/mini"}"#),
+            "cloud/mini"
+        );
+        assert_eq!(small(r#"{"model":"cloud/big"}"#), Value::Null);
     }
 
     #[test]
@@ -168,6 +212,10 @@ mod tests {
         }
         let continue_text = config_text(ConfigKind::Continue, BASE, KEY);
         assert!(continue_text.starts_with("models:\n  - name: IAMule Auto\n"));
+        assert!(
+            continue_text.contains("capabilities: [tool_use]"),
+            "Continue's agent mode needs tool use declared for a custom model"
+        );
     }
 
     #[test]

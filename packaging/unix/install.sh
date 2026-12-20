@@ -4,22 +4,65 @@
 # if the archive has no app). Models are never moved or copied.
 #
 #   sh install.sh [--models-dir DIR]
+#
+# --update is what the app (and `iamule update`) run once a release is downloaded and its
+# signature checked: it writes `running` to --result-file at once (the app waits for that
+# word before it quits), waits for --wait-pid to end, replaces only the program in
+# --install-dir (by default the usual folder; never the models, the configuration, the
+# PATH or the menu entries), keeps the current version if anything fails, writes
+# `ok <version>` or `failed: <why>` to --result-file and opens the app again unless
+# --no-launch.
+#
+#   sh install.sh --update [--install-dir DIR] [--wait-pid PID] [--result-file FILE] [--no-launch]
 set -eu
 
+usage() {
+    echo "usage: sh install.sh [--models-dir DIR]" >&2
+    echo "       sh install.sh --update [--install-dir DIR] [--wait-pid PID] [--result-file FILE] [--no-launch]" >&2
+    exit 1
+}
 models_dir=""
+install_dir=""
+update=no
+wait_pid=""
+result_file=""
+launch=yes
 while [ $# -gt 0 ]; do
     case "$1" in
-        --models-dir)
-            [ $# -ge 2 ] || { echo "--models-dir needs a folder" >&2; exit 1; }
-            models_dir="$2"
+        --models-dir | --install-dir | --wait-pid | --result-file)
+            [ $# -ge 2 ] || usage
+            case "$1" in
+                --models-dir) models_dir="$2" ;;
+                --install-dir) install_dir="$2" ;;
+                --wait-pid) wait_pid="$2" ;;
+                --result-file) result_file="$2" ;;
+            esac
             shift 2
             ;;
-        *)
-            echo "usage: sh install.sh [--models-dir DIR]" >&2
-            exit 1
-            ;;
+        --update) update=yes; shift ;;
+        --no-launch) launch=no; shift ;;
+        *) usage ;;
     esac
 done
+
+write_result() {
+    [ -n "$result_file" ] || return 0
+    mkdir -p "$(dirname "$result_file")" && printf '%s' "$1" > "$result_file"
+}
+# The start time of a process, to tell it from a later one with the same id (empty where
+# ps cannot say it).
+started_at() {
+    ps -o lstart= -p "$1" 2>/dev/null || true
+}
+if [ "$update" = yes ]; then
+    # The program that started the update waits for `running` before it ends, so it is
+    # still alive here: its start time now is its own.
+    waited_start=""
+    if [ -n "$wait_pid" ]; then
+        waited_start=$(started_at "$wait_pid")
+    fi
+    write_result running || true
+fi
 
 here=$(cd "$(dirname "$0")" && pwd)
 
@@ -42,35 +85,108 @@ case "$system" in
         exit 1
         ;;
 esac
+# The folder of the program that runs the update, the one to replace.
+if [ -n "$install_dir" ]; then
+    bin_dir="$install_dir"
+fi
 
-if [ ! -x "$here/iamule" ] || ! "$here/iamule" --version >/dev/null 2>&1; then
+version=""
+if [ -x "$here/iamule" ] && "$here/iamule" --version >/dev/null 2>&1; then
+    version=$("$here/iamule" --version)
+fi
+
+# The program, the uninstaller and the GPU libraries (cuda, ggml, each replaced as a whole
+# so that none of an older version stays behind, and removed if the archive has none).
+# What is replaced is moved aside first (renaming works while IAMule runs) and put back if
+# anything fails.
+replaced=""
+unrestored=""
+install_program() {
+    mkdir -p "$bin_dir" || return 1
+    for name in iamule iamule-app iamule-cuda12 uninstall.sh cuda ggml; do
+        if [ ! -e "$here/$name" ]; then
+            case "$name" in
+                cuda | ggml) ;;
+                *) continue ;;
+            esac
+        fi
+        if [ -e "$bin_dir/$name" ] || [ -L "$bin_dir/$name" ]; then
+            rm -rf "${bin_dir:?}/$name.old"
+            # A folder moved onto one that is still there would land inside it.
+            if [ -e "$bin_dir/$name.old" ]; then
+                return 1
+            fi
+            mv -f "$bin_dir/$name" "$bin_dir/$name.old" || return 1
+            replaced="$replaced $name"
+        fi
+        [ -e "$here/$name" ] || continue
+        cp -R "$here/$name" "$bin_dir/$name" || return 1
+        if [ -f "$bin_dir/$name" ]; then
+            chmod +x "$bin_dir/$name" || return 1
+        fi
+        if [ "$system" = Darwin ]; then
+            xattr -dr com.apple.quarantine "$bin_dir/$name" 2>/dev/null || true
+        fi
+    done
+}
+# Puts back all that can be, each on its own (never onto what is left of the new one), and
+# names in $unrestored what could not be; it never stops the script (set -e).
+restore_program() {
+    for name in $replaced; do
+        rm -rf "${bin_dir:?}/$name" 2>/dev/null || true
+        if [ -e "$bin_dir/$name" ] || ! mv -f "$bin_dir/$name.old" "$bin_dir/$name"; then
+            unrestored="$unrestored $name"
+        fi
+    done
+}
+forget_old() {
+    for name in $replaced; do
+        rm -rf "${bin_dir:?}/$name.old"
+    done
+}
+
+if [ "$update" = yes ]; then
+    if [ -n "$wait_pid" ]; then
+        waited=0
+        while kill -0 "$wait_pid" 2>/dev/null && [ "$(started_at "$wait_pid")" = "$waited_start" ] &&
+            [ $waited -lt 120 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+    fi
+    if [ -z "$version" ]; then
+        outcome="failed: the iamule next to this installer does not run on this machine"
+    elif install_program; then
+        forget_old
+        outcome="ok $(echo "$version" | sed 's/^iamule //; s/ (.*//')"
+    else
+        restore_program
+        outcome="failed: the program could not be copied to $bin_dir"
+        if [ -n "$unrestored" ]; then
+            outcome="$outcome; these could not be put back and are beside it as .old:$unrestored"
+        fi
+    fi
+    echo "$outcome"
+    write_result "$outcome" || true
+    if [ "$launch" = yes ] && [ -x "$bin_dir/iamule-app" ]; then
+        nohup "$bin_dir/iamule-app" >/dev/null 2>&1 &
+    fi
+    case "$outcome" in
+        ok*) exit 0 ;;
+        *) exit 1 ;;
+    esac
+fi
+
+if [ -z "$version" ]; then
     echo "the iamule next to this installer does not run on this machine" >&2
     exit 1
 fi
-version=$("$here/iamule" --version)
-
-# Program and uninstaller.
-mkdir -p "$bin_dir"
-for name in iamule iamule-app iamule-cuda12 uninstall.sh; do
-    if [ -f "$here/$name" ]; then
-        # Copy beside and rename: works while IAMule runs ("Text file busy" otherwise).
-        cp "$here/$name" "$bin_dir/$name.new"
-        chmod +x "$bin_dir/$name.new"
-        mv -f "$bin_dir/$name.new" "$bin_dir/$name"
-        if [ "$system" = Darwin ]; then
-            xattr -d com.apple.quarantine "$bin_dir/$name" 2>/dev/null || true
-        fi
-    fi
-done
-
-# The GPU libraries the archive carries (cuda, ggml): replaced as a whole, so that none of an
-# older version stays behind.
-for name in cuda ggml; do
-    if [ -d "$here/$name" ]; then
-        rm -rf "${bin_dir:?}/$name"
-        cp -R "$here/$name" "$bin_dir/$name"
-    fi
-done
+if ! install_program; then
+    restore_program
+    echo "the program could not be copied to $bin_dir${unrestored:+; not put back:$unrestored}" >&2
+    exit 1
+fi
+forget_old
 
 # The command.
 mkdir -p "$HOME/.local/bin"

@@ -1,4 +1,4 @@
-﻿import { Button, Palette } from "std-widgets.slint";
+import { Button, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Sidebar, Page } from "sidebar.slint";
 import { KeyValueList, KeyValue } from "simple.slint";
@@ -6,12 +6,12 @@ import { AboutPage } from "about.slint";
 import { NetworkPage, PeerRow } from "network.slint";
 import { AgentRow, ActivityRow } from "agents.slint";
 import { HomePage, ChatRow } from "home.slint";
-import { ChatMessageRow } from "chat.slint";
+import { ChatMessageRow, ChatBlock, BlockKind } from "chat.slint";
 import { ModelsPage, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow } from "models.slint";
 import { SettingsPage } from "settings.slint";
 import { FolderHint } from "folder_hint.slint";
 
-export { Page, Theme, KeyValue, PeerRow, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow }
+export { Page, Theme, KeyValue, PeerRow, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, ChatBlock, BlockKind }
 
 export component AppWindow inherits Window {
     title: "IAMule";
@@ -25,6 +25,12 @@ export component AppWindow inherits Window {
     in-out property <Page> page: Page.home;
     // "dark", "light" or "system"
     in property <string> theme: "dark";
+    // The language selector of Settings: its choices, their codes and the one in use.
+    in property <[string]> language-names;
+    in property <[string]> language-codes;
+    in property <int> language-index;
+    // The language the window shows now: its flag goes in the sidebar.
+    in property <string> language-current;
     in property <string> version;
 
     // The node: who can do what, and what to tell the person.
@@ -76,6 +82,7 @@ export component AppWindow inherits Window {
     // Id of the open chat; empty while it is new and unsaved.
     in-out property <string> selected-chat;
     in property <[ChatMessageRow]> chat-messages;
+    in property <string> chat-transcript;
     in property <bool> chat-busy;
     in property <string> chat-notice;
     in property <[string]> chat-model-options;
@@ -88,6 +95,7 @@ export component AppWindow inherits Window {
     callback chat-delete(string);
     callback chat-send(string);
     callback chat-stop();
+    callback chat-retry();
     callback chat-model-chosen(string);
 
     // The agents of the home screen.
@@ -116,20 +124,43 @@ export component AppWindow inherits Window {
     // Settings
     in property <bool> share: true;
     in property <bool> keep-in-tray: true;
+    in property <bool> tell-hardware: false;
+    in property <bool> web-search: false;
+    in property <string> searxng-url;
+    in-out property <string> searxng-text: root.searxng-url;
     in property <bool> require-key;
     in property <bool> require-key-known;
     in property <string> models-folder;
     in property <bool> models-folder-locked;
     in property <string> settings-notice;
     in-out property <string> folder-text: root.models-folder;
+    in property <int> ram-share: 70;
+    in property <int> gpu-share: 90;
+    in property <string> ram-share-fixed;
+    in property <string> gpu-share-fixed;
+    in-out property <float> ram-draft: root.ram-share;
+    in-out property <float> gpu-draft: root.gpu-share;
+    in property <bool> check-updates: true;
+    in property <string> update-version;
+    in property <string> update-status;
+    in property <bool> update-busy;
+    in-out property <bool> confirm-update;
     in property <bool> folder-hint;
     property <bool> folder-picker-enabled: !root.read-only && !root.models-folder-locked;
     callback share-toggled(bool);
     callback tray-toggled(bool);
+    callback hardware-toggled(bool);
+    callback search-toggled(bool);
+    callback searxng-chosen(string);
     callback require-key-toggled(bool);
     callback theme-chosen(string);
+    callback language-chosen(string);
+    callback language-named(string);
     callback models-folder-chosen(string);
     callback pick-models-folder();
+    callback memory-shares-chosen(int, int);
+    callback updates-toggled(bool);
+    callback update-confirmed();
 
     function apply-theme() {
         Theme.mode = root.theme;
@@ -143,6 +174,12 @@ export component AppWindow inherits Window {
     }
     changed models-folder => {
         root.folder-text = root.models-folder;
+    }
+    changed ram-share => {
+        root.ram-draft = root.ram-share;
+    }
+    changed gpu-share => {
+        root.gpu-draft = root.gpu-share;
     }
 
     HorizontalLayout {
@@ -185,6 +222,7 @@ export component AppWindow inherits Window {
                     chats: root.chats;
                     selected-chat <=> root.selected-chat;
                     chat-messages: root.chat-messages;
+                    chat-transcript: root.chat-transcript;
                     chat-busy: root.chat-busy;
                     chat-notice: root.chat-notice;
                     chat-model-options: root.chat-model-options;
@@ -225,6 +263,9 @@ export component AppWindow inherits Window {
                     }
                     chat-stop => {
                         root.chat-stop();
+                    }
+                    chat-retry => {
+                        root.chat-retry();
                     }
                     chat-model-chosen(model) => {
                         root.chat-model-chosen(model);
@@ -285,19 +326,22 @@ export component AppWindow inherits Window {
                     }
                     KeyValueList {
                         vertical-stretch: 1;
-                        title: "Descargas";
+                        title: @tr("Downloads");
                         rows: root.downloads;
-                        empty-text: root.data-state != "" ? root.data-state : "Sin datos.";
+                        empty-text: root.data-state != "" ? root.data-state : @tr("No data.");
                     }
                 }
                 if root.page == Page.credits: KeyValueList {
-                    title: "Créditos";
+                    title: @tr("Credits");
                     rows: root.credit-rows;
-                    empty-text: root.data-state != "" ? root.data-state : "Sin datos.";
+                    empty-text: root.data-state != "" ? root.data-state : @tr("No data.");
                 }
                 if root.page == Page.settings: SettingsPage {
                     share: root.share;
                     keep-in-tray: root.keep-in-tray;
+                    tell-hardware: root.tell-hardware;
+                    web-search: root.web-search;
+                    searxng-url: root.searxng-url;
                     require-key: root.require-key;
                     require-key-known: root.require-key-known;
                     models-folder: root.models-folder;
@@ -306,11 +350,33 @@ export component AppWindow inherits Window {
                     read-only: root.read-only;
                     internet: root.internet;
                     theme: root.theme;
+                    language-names: root.language-names;
+                    language-codes: root.language-codes;
+                    language-index: root.language-index;
                     folder-text <=> root.folder-text;
+                    searxng-text <=> root.searxng-text;
+                    ram-share: root.ram-share;
+                    gpu-share: root.gpu-share;
+                    ram-share-fixed: root.ram-share-fixed;
+                    gpu-share-fixed: root.gpu-share-fixed;
+                    ram-draft <=> root.ram-draft;
+                    gpu-draft <=> root.gpu-draft;
+                    memory-shares-chosen(ram, gpu) => { root.memory-shares-chosen(ram, gpu); }
+                    check-updates: root.check-updates;
+                    update-version: root.update-version;
+                    update-status: root.update-status;
+                    update-busy: root.update-busy;
+                    updates-toggled(v) => { root.updates-toggled(v); }
+                    update-clicked => { root.confirm-update = true; }
                     share-toggled(v) => { root.share-toggled(v); }
                     tray-toggled(v) => { root.tray-toggled(v); }
+                    hardware-toggled(v) => { root.hardware-toggled(v); }
+                    search-toggled(v) => { root.search-toggled(v); }
+                    searxng-chosen(v) => { root.searxng-chosen(v); }
                     require-key-toggled(v) => { root.require-key-toggled(v); }
                     theme-chosen(v) => { root.theme-chosen(v); }
+                    language-chosen(v) => { root.language-chosen(v); }
+                    language-named(v) => { root.language-named(v); }
                     models-folder-chosen(v) => { root.models-folder-chosen(v); }
                     pick-models-folder => { root.pick-models-folder(); }
                     internet-toggled(v) => { root.internet-toggled(v); }
@@ -341,6 +407,12 @@ export component AppWindow inherits Window {
         theme-chosen(theme) => {
             root.theme-chosen(theme);
         }
+        language-names: root.language-names;
+        language-codes: root.language-codes;
+        language-current: root.language-current;
+        language-chosen(code) => {
+            root.language-chosen(code);
+        }
     }
 
     // Asks before connecting to the Internet: the node would be visible outside the local network.
@@ -358,13 +430,13 @@ export component AppWindow inherits Window {
                 padding: Theme.space-xl;
                 spacing: Theme.space-m;
                 Text {
-                    text: "¿Conectar a internet?";
+                    text: @tr("Connect to the internet?");
                     color: Theme.text;
                     font-size: Theme.font-title;
                     font-weight: 700;
                 }
                 Text {
-                    text: "El nodo será visible fuera de tu red local.";
+                    text: @tr("The node will be visible outside your local network.");
                     color: Theme.muted;
                     wrap: word-wrap;
                 }
@@ -375,25 +447,75 @@ export component AppWindow inherits Window {
                     spacing: Theme.space-m;
                     alignment: end;
                     Button {
-                        text: "Cancelar";
+                        text: @tr("Cancel");
                         clicked => {
                             root.confirm-internet = false;
                             root.internet-cancelled();
                         }
                     }
                     if root.confirm-offers-local: Button {
-                        text: "Solo local";
+                        text: @tr("Local only");
                         clicked => {
                             root.confirm-internet = false;
                             root.local-chosen();
                         }
                     }
                     Button {
-                        text: "Conectar";
+                        text: @tr("Connect");
                         primary: true;
                         clicked => {
                             root.confirm-internet = false;
                             root.internet-confirmed();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Asks before updating: the node stops and the app closes while the new version installs.
+    if root.confirm-update: Rectangle {
+        background: Theme.overlay;
+        TouchArea { }
+        Rectangle {
+            width: 440px;
+            height: 210px;
+            border-radius: Theme.radius-l;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            VerticalLayout {
+                padding: Theme.space-xl;
+                spacing: Theme.space-m;
+                Text {
+                    text: @tr("Update IAMule to {}?", root.update-version);
+                    color: Theme.text;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                }
+                Text {
+                    text: @tr("The node stops and IAMule closes while the new version installs; it opens again when done. Models and settings are kept.");
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-m;
+                    alignment: end;
+                    Button {
+                        text: @tr("Cancel");
+                        clicked => {
+                            root.confirm-update = false;
+                        }
+                    }
+                    Button {
+                        text: @tr("Update");
+                        primary: true;
+                        clicked => {
+                            root.confirm-update = false;
+                            root.update-confirmed();
                         }
                     }
                 }
@@ -413,13 +535,13 @@ export component Tray inherits SystemTrayIcon {
     }
     Menu {
         MenuItem {
-            title: "Abrir";
+            title: @tr("Open");
             activated => {
                 root.open();
             }
         }
         MenuItem {
-            title: "Salir";
+            title: @tr("Quit");
             activated => {
                 root.quit();
             }

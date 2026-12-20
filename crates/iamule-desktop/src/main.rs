@@ -2,39 +2,52 @@
 //! `iamule-app.log` beside the identity, and to the window.
 #![windows_subsystem = "windows"]
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iamule_control::{
     ControlError, Governance, MODEL_FILE, Mode, Owner, PANEL_ORIGIN, Supervisor, api_addr, beside,
-    config_dir, default_identity, read_selected, read_status_json, status_json_file, write_switch,
+    config_dir, default_identity, read_selected, read_status_json, status_json_file, write_atomic,
+    write_switch,
 };
 use iamule_desktop::agent_config;
 use iamule_desktop::agents::{Agent, AgentsReply, Entry};
 use iamule_desktop::bridge::Models;
-use iamule_desktop::chat::{self, Event};
-use iamule_desktop::chats::ChatStore;
+use iamule_desktop::chat::{self, Event, Request};
+use iamule_desktop::chats::{ChatStore, Source};
 use iamule_desktop::client::{self, Fetch, Order};
 use iamule_desktop::connection::{Connection, NodeFacts, connection};
 use iamule_desktop::control::{
-    Switch, THEME_FILE, TRAY_FILE, control_view, node_exe, page_named, parse_args, read_theme,
-    read_tray, starts_on_open, switch_internet,
+    HARDWARE_FILE, LANGUAGE_FILE, SEARCH_FILE, SEARXNG_FILE, Switch, THEME_FILE, TRAY_FILE,
+    control_view, node_exe, page_named, parse_args, read_on, read_searxng, read_theme, read_tray,
+    starts_on_open, switch_internet,
 };
+use iamule_desktop::hardware::Pc;
+use iamule_desktop::i18n::{self, fill, tr};
 use iamule_desktop::instance::{self, Command};
 use iamule_desktop::library::Library;
+use iamule_desktop::search::{self, Engine};
 use iamule_desktop::session::ChatSession;
 use iamule_desktop::settings::{
-    FolderError, folder_locked, folder_notice, models_folder, restart_notice, save_models_folder,
-    switch_share, write_theme,
+    FolderError, clean_searxng, folder_locked, folder_notice, language_options, memory_notice,
+    models_folder, read_language, read_memory_shares, restart_notice, save_memory_shares,
+    save_models_folder, shares_fixed, switch_share, write_language, write_theme,
 };
 use iamule_desktop::status::Status;
+use iamule_desktop::update::{
+    CHECKED_FILE, Checked, UPDATES_FILE, due, failure_text, offered, read_checked, result_text,
+    status_text, step_text, write_checked,
+};
 use iamule_desktop::{AppWindow, Tray};
-use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
+use iamule_update::{InstallerOptions, Step, Version};
+use slint::{
+    CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel,
+};
 
 const LOG_FILE: &str = "iamule-app.log";
 /// How often the node's API is asked.
@@ -100,6 +113,23 @@ fn stop_orphans(identity: &Path, api_http: &str) {
     }
 }
 
+/// The installation's local token, read once it can be: the app sends it beside the
+/// panel's `Origin`. Without it the API takes the app for any other client, and the
+/// next call tries to read it again.
+fn local_token() -> String {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    if let Some(token) = TOKEN.get() {
+        return token.clone();
+    }
+    match iamule_control::local_token() {
+        Ok(token) => TOKEN.get_or_init(|| token).clone(),
+        Err(e) => {
+            eprintln!("no local token ({e:#}): the API will not take the app for the panel");
+            String::new()
+        }
+    }
+}
+
 /// The supervisor of the app: its children get no window.
 fn supervisor(identity: &Path, app_exe: &Path, api_http: &str) -> Supervisor {
     Supervisor::new(
@@ -134,38 +164,48 @@ fn opencode_file() -> Option<PathBuf> {
     agent_config::opencode_file(&|name| std::env::var_os(name).map(PathBuf::from))
 }
 
+/// The failures that have a translated text: `(start of the English reason, msgid)`.
+const KNOWN_FAILURES: [(&str, &str); 7] = [
+    (
+        "the OpenCode configuration is not plain JSON",
+        "the OpenCode configuration is not plain JSON: copy it by hand",
+    ),
+    (
+        "choose an agent with access first",
+        "choose an agent with access first: there is no key to write",
+    ),
+    ("the API did not answer", "the IAMule API did not answer"),
+    (
+        "the agent needs a name",
+        "the agent needs a name with letters or numbers, 64 characters at most",
+    ),
+    (
+        "an agent with this name already has access",
+        "an agent with this name already has access",
+    ),
+    ("unknown agent", "that agent no longer exists"),
+    ("could not write", "the file could not be written"),
+];
+
 /// The notice for an order that failed. `why` is the English text of the code or the
-/// API; the known ones are said in Spanish, any other goes as it came.
+/// API; the known ones are said in the person's language, any other goes as it came.
 fn failure(why: &str) -> String {
-    const KNOWN: [(&str, &str); 7] = [
-        (
-            "the OpenCode configuration is not plain JSON",
-            "la configuración de OpenCode no es JSON simple: cópiala a mano",
-        ),
-        (
-            "choose an agent with access first",
-            "elige primero un agente con acceso: no hay clave que escribir",
-        ),
-        ("the API did not answer", "la API de IAMule no contestó"),
-        (
-            "the agent needs a name",
-            "el agente necesita un nombre con letras o números, de 64 caracteres como máximo",
-        ),
-        (
-            "an agent with this name already has access",
-            "ya hay un agente con ese nombre y con acceso",
-        ),
-        ("unknown agent", "ese agente ya no existe"),
-        ("could not write", "no se pudo escribir el fichero"),
-    ];
-    let said = KNOWN
+    let said = KNOWN_FAILURES
         .iter()
-        .find(|(english, _)| why.starts_with(english))
-        .map_or(why, |(_, spanish)| spanish);
-    format!("No se pudo: {said}")
+        .find(|(prefix, _)| why.starts_with(prefix))
+        .map_or_else(|| why.to_string(), |(_, msgid)| tr(msgid));
+    fill(&tr("Could not: {}"), &[&said])
 }
 
 /// What reaches the interface thread from the others.
+/// How the last poll of the API ended.
+#[derive(Clone, Copy)]
+enum Poll {
+    Up,
+    Starting,
+    Down,
+}
+
 enum FromApi {
     Status(Instant, Fetch),
     /// The agents and their activity; `None` if the API did not give them.
@@ -178,6 +218,17 @@ enum FromApi {
     Chat(u64, Event),
     /// The models directory as reported by `iamule models --dir`.
     Folder(Option<String>),
+    /// What the web search of a chat generation found.
+    Searched(u64, Result<Vec<Source>, String>),
+    /// GitHub's latest release; `None` if it could not be asked.
+    Latest(Option<Version>),
+    /// How the update to a release is going.
+    Updating(Version, Step),
+    /// The release is downloaded, verified and extracted, and its installer runs: it waits
+    /// for this app to quit.
+    UpdateStarted,
+    /// The update stopped, and why.
+    UpdateFailed(iamule_update::Error),
 }
 
 fn poll_folder(node_exe: PathBuf, tx: mpsc::Sender<FromApi>) {
@@ -215,6 +266,10 @@ struct State {
     /// model options), to show again when the selection changes without asking the API.
     agents: RefCell<Option<(AgentsReply, Vec<Entry>)>>,
     status: RefCell<Option<Status>>,
+    /// What the last poll said, to say it again in another language.
+    last_poll: RefCell<Option<Poll>>,
+    /// The last catalogue the API gave, drawn again when the language changes.
+    library: RefCell<Option<Library>>,
     /// An agent just created: selected as soon as the list has it.
     wanted: RefCell<Option<String>>,
     /// The open chat and the answer being written into it.
@@ -227,6 +282,26 @@ struct State {
     node_seen: Cell<Option<Instant>>,
     /// The tray icon, if any.
     tray: RefCell<Option<Tray>>,
+    /// Whether the chat tells the model about this PC, and what this PC is.
+    tell_hardware: Cell<bool>,
+    /// Whether the chat may search the web, and where.
+    search: Cell<bool>,
+    engine: RefCell<Engine>,
+    /// Read the first time a chat that tells the model about it needs it.
+    this_pc: OnceCell<Pc>,
+    /// Whether the app may ask GitHub for updates, and what it said last.
+    updates: Cell<bool>,
+    checked: Cell<Option<Checked>>,
+    /// A question to GitHub in flight.
+    checking: Cell<bool>,
+    /// The release being downloaded and verified, if any.
+    updating: Cell<Option<Version>>,
+    /// The newest version a node about announced that GitHub was asked about: each one
+    /// moves a check up once, so a node cannot make the app ask over and over.
+    hint_asked: Cell<Option<Version>>,
+    /// What the update line says over the usual one (how the last update went, why one
+    /// failed, its progress); empty for the usual one.
+    update_notice: RefCell<String>,
 }
 
 fn unix_now() -> Duration {
@@ -244,26 +319,170 @@ impl State {
             api_down_at: Cell::new(None),
             agents: RefCell::new(None),
             status: RefCell::new(None),
+            last_poll: RefCell::new(None),
+            library: RefCell::new(None),
             wanted: RefCell::new(None),
             session: RefCell::new(session),
             cancel: RefCell::default(),
             switch_pending: Cell::new(false),
             node_seen: Cell::new(None),
             tray: RefCell::new(None),
+            tell_hardware: Cell::new(false),
+            search: Cell::new(false),
+            engine: RefCell::new(Engine::DuckDuckGo),
+            this_pc: OnceCell::new(),
+            updates: Cell::new(false),
+            checked: Cell::new(None),
+            checking: Cell::new(false),
+            updating: Cell::new(None),
+            hint_asked: Cell::new(None),
+            update_notice: RefCell::default(),
         }
+    }
+
+    /// Asks GitHub for the latest release on its own thread, when it is time to (never
+    /// with the switch off). A newer version a node about announces makes it sooner.
+    fn check_updates(&self, tx: &mpsc::Sender<FromApi>) {
+        if self.checking.get() || self.updating.get().is_some() {
+            return;
+        }
+        let hint = (self.status.borrow().as_ref())
+            .and_then(|s| Version::parse(s.versions.newer_app.as_deref()?))
+            .filter(|h| self.hint_asked.get().is_none_or(|asked| *h > asked));
+        let now = unix_now().as_secs();
+        if !due(self.updates.get(), self.checked.get(), now, hint) {
+            return;
+        }
+        if hint.is_some() {
+            self.hint_asked.set(hint);
+        }
+        self.checking.set(true);
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let latest = iamule_update::latest(&iamule_update::agent()).ok();
+            let _ = tx.send(FromApi::Latest(latest));
+        });
+    }
+
+    /// GitHub answered (or not). With no answer nothing is saved: it is asked again at
+    /// the next start, a day later, or sooner if a node announces a newer version.
+    fn on_latest(&self, latest: Option<Version>, file: &Path) {
+        self.checking.set(false);
+        let now = unix_now().as_secs();
+        let checked = match latest {
+            Some(latest) => {
+                let checked = Checked {
+                    at: now,
+                    latest: Some(latest),
+                };
+                let _ = write_checked(file, checked);
+                checked
+            }
+            None => Checked {
+                at: now,
+                latest: self.checked.get().and_then(|c| c.latest),
+            },
+        };
+        self.checked.set(Some(checked));
+    }
+
+    /// Writes into the window the update switch, the release offered and its line.
+    fn show_update(&self, window: &AppWindow) {
+        let enabled = self.updates.get();
+        window.set_check_updates(enabled);
+        let offered = offered(self.checked.get()).filter(|_| enabled);
+        let shown = self.updating.get().or(offered);
+        window.set_update_version(shown.map(|v| v.to_string()).unwrap_or_default().into());
+        window.set_update_busy(self.updating.get().is_some());
+        let notice = self.update_notice.borrow();
+        let line = if notice.is_empty() {
+            status_text(enabled, self.checked.get())
+        } else {
+            notice.clone()
+        };
+        window.set_update_status(line.into());
+    }
+
+    /// The system message of a chat that starts now, for the model fixed in it (`None`
+    /// is Auto: the one the node has chosen, if any).
+    fn system_for(&self, fixed: Option<&str>) -> String {
+        let status = self.status.borrow();
+        let chosen = status.as_ref().and_then(|s| s.model.chosen.as_deref());
+        let hardware = self.tell_hardware.get().then(|| {
+            let device = status.as_ref().map(|s| s.nodes.local.device.as_str());
+            let gpu = device.filter(|d| !matches!(*d, "" | "cpu" | "unknown"));
+            self.this_pc.get_or_init(Pc::read).describe(gpu)
+        });
+        chat::system_prompt(fixed.or(chosen), hardware.as_deref(), self.search.get())
+    }
+
+    /// Gives the session the system message for the chats that start from now on.
+    fn update_system(&self) {
+        let mut session = self.session.borrow_mut();
+        let system = self.system_for(session.open().model.as_deref());
+        session.set_system(system);
+    }
+
+    /// Whether the node may still be loading its model, so that a refusal for lack of
+    /// room is waited out: the node is running and its API is not up yet, it has no
+    /// status, the status says pieces are being taken, or the node was only just seen.
+    fn warming(&self) -> bool {
+        const FRESH: Duration = Duration::from_secs(120);
+        // A stopped node is not loading anything: the refusal is final.
+        let starting = self.switch_pending.get()
+            || self.supervisor.borrow_mut().governance() != Governance::Stopped;
+        starting
+            && (!self.api_up.get()
+                || self.status.borrow().as_ref().is_none_or(Status::loading)
+                || self
+                    .node_seen
+                    .get()
+                    .is_some_and(|seen| seen.elapsed() < FRESH))
+    }
+
+    /// Reads the answer to `request` on its own thread (reading it must never block the
+    /// window); its events come back as `FromApi::Chat` of `generation`.
+    fn ask(
+        &self,
+        generation: u64,
+        request: Request,
+        events: &mpsc::Sender<FromApi>,
+        api: &'static str,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.cancel.borrow_mut() = cancel.clone();
+        let events = events.clone();
+        std::thread::spawn(move || {
+            let mut on = |event| {
+                let _ = events.send(FromApi::Chat(generation, event));
+            };
+            chat::stream(
+                api,
+                PANEL_ORIGIN,
+                &local_token(),
+                &request,
+                &cancel,
+                &mut on,
+            );
+        });
     }
 
     fn hides_on_close(&self) -> bool {
         self.tray.borrow().is_some()
     }
 
-    fn restart_children(&self) -> String {
+    /// Restarts the running children; `Ok(true)` if they were running.
+    fn restart(&self) -> Result<bool, ControlError> {
         let model = self.model();
         let restarted = self.supervisor.borrow_mut().restart(model.as_deref());
         if let Ok(true) = restarted {
             self.mark_api_down();
         }
-        restart_notice(&restarted.map(|r| Switch::Changed { restarted: r }))
+        restarted
+    }
+
+    fn restart_children(&self) -> String {
+        restart_notice(&self.restart().map(|r| Switch::Changed { restarted: r }))
     }
 
     fn share(&self, on: bool, read_only: bool) -> String {
@@ -437,7 +656,12 @@ impl State {
                     })
                     .map(|status| NodeFacts::from_json(&status))
             })
-            .flatten();
+            .flatten()
+            // The same figure as the "Pares" row, not the file's list of links.
+            .map(|facts| {
+                let api = self.status.borrow();
+                facts.counting(api.as_ref().map(|status| status.nodes.peers.len()))
+            });
         if facts.is_none() {
             self.node_seen.set(None);
         } else if self.node_seen.get().is_none() {
@@ -469,6 +693,25 @@ impl State {
         }
     }
 
+    /// The language changed: shows again, in the new one, what the window got from
+    /// Rust (the texts of Slint change by themselves).
+    fn language_changed(&self, window: &AppWindow, models: &Models) {
+        self.refresh(window);
+        self.show_chat(window, models);
+        self.show_agents(window, models);
+        let poll = *self.last_poll.borrow();
+        match (poll, self.status.borrow().as_ref()) {
+            (Some(Poll::Up), Some(status)) => {
+                models.show(window, &Fetch::Ok(Box::new(status.clone())));
+                models.show_summary(Some(status));
+            }
+            (Some(Poll::Starting), _) => models.show(window, &Fetch::Starting),
+            (Some(Poll::Down), _) => models.show(window, &Fetch::Down),
+            _ => {}
+        }
+        models.show_library(window, self.library.borrow().as_ref());
+    }
+
     /// Quits the app. Only children this app started go with it: the node of the
     /// web panel (or of someone else) keeps running.
     fn quit(&self) {
@@ -491,6 +734,9 @@ fn run(
     instance_addr: &'static str,
 ) -> anyhow::Result<()> {
     let app_exe = std::env::current_exe()?;
+    // Before anything says a word: `IAMULE_LANG` wins over the saved choice.
+    let language = read_language(&beside(identity, LANGUAGE_FILE));
+    let code = i18n::apply(&language, std::env::var("IAMULE_LANG").ok().as_deref());
     let session = ChatSession::new(ChatStore::beside(identity), unix_now().as_millis() as u64);
     let state = Rc::new(State::new(
         supervisor(identity, &app_exe, api_http),
@@ -514,6 +760,8 @@ fn run(
     // and the orders thread sets it as soon as a download was accepted.
     let downloading = Arc::new(AtomicBool::new(false));
     let poll_downloading = downloading.clone();
+    // Set by a language change: the next poll reads the catalogue again.
+    let reread_library = downloading.clone();
     std::thread::spawn(move || {
         let agent = client::agent();
         let mut round = 0u32;
@@ -551,7 +799,7 @@ fn run(
     std::thread::spawn(move || {
         let agent = client::agent();
         while let Ok(order) = orders.recv() {
-            let done = client::send(&agent, api_http, &order);
+            let done = client::send(&agent, api_http, &order, &local_token());
             let for_the_models = order.is_for_the_models();
             if done.is_ok() && matches!(order, Order::Download(_)) {
                 downloading.store(true, Ordering::Release);
@@ -570,12 +818,51 @@ fn run(
     });
 
     let window = AppWindow::new()?;
+    // Slint may pick the system language when the first window is created, over what
+    // `apply` selected: select it again.
+    i18n::select(code);
     window.set_theme(read_theme(&beside(identity, THEME_FILE)).into());
+    show_languages(&window, &language);
     window.set_keep_in_tray(read_tray(&beside(identity, TRAY_FILE)));
+    let tell_hardware = read_on(&beside(identity, HARDWARE_FILE));
+    window.set_tell_hardware(tell_hardware);
+    state.tell_hardware.set(tell_hardware);
+    let web_search = read_on(&beside(identity, SEARCH_FILE));
+    let searxng = read_searxng(&beside(identity, SEARXNG_FILE));
+    window.set_web_search(web_search);
+    let shown = searxng.clone().unwrap_or_default();
+    window.set_searxng_url(shown.clone().into());
+    window.set_searxng_text(shown.into());
+    state.search.set(web_search);
+    *state.engine.borrow_mut() = searxng.map_or(Engine::DuckDuckGo, Engine::SearxNg);
+    state.session.borrow_mut().set_search(web_search);
+    state.update_system();
+    if let Ok(dir) = config_dir() {
+        let shares = read_memory_shares(&dir);
+        window.set_ram_share(shares.ram.into());
+        window.set_gpu_share(shares.gpu.into());
+    }
+    let [ram_fixed, gpu_fixed] = shares_fixed(&|name| std::env::var(name).ok());
+    window.set_ram_share_fixed(ram_fixed.into());
+    window.set_gpu_share_fixed(gpu_fixed.into());
     window.set_models_folder_locked(folder_locked(&|name| {
         std::env::var_os(name).map(PathBuf::from)
     }));
     window.set_version(env!("CARGO_PKG_VERSION").into());
+    state.updates.set(iamule_control::read_unless_off(&beside(
+        identity,
+        UPDATES_FILE,
+    )));
+    state
+        .checked
+        .set(read_checked(&beside(identity, CHECKED_FILE)));
+    if let Some(result) = iamule_update::take_result() {
+        if let Err(why) = &result {
+            append_log(&log, &format!("the update failed: {why}"));
+        }
+        *state.update_notice.borrow_mut() = result_text(&result);
+    }
+    state.show_update(&window);
     if let Some(page) = page.and_then(page_named) {
         window.set_page(page);
     }
@@ -694,20 +981,24 @@ fn run(
     window.on_config_kind_chosen(move |_| show_again());
     window.on_chat_send({
         let (state, weak, models) = (state.clone(), weak.clone(), models.clone());
+        let chat_tx = chat_tx.clone();
         move |text| {
             let Some(window) = weak.upgrade() else { return };
             let sent = state.session.borrow_mut().send(&text, unix_now().as_secs());
             if let Some((generation, request)) = sent {
-                let cancel = Arc::new(AtomicBool::new(false));
-                *state.cancel.borrow_mut() = cancel.clone();
-                // One thread per answer: reading it must never block the window.
-                let events = chat_tx.clone();
-                std::thread::spawn(move || {
-                    let mut on = |event| {
-                        let _ = events.send(FromApi::Chat(generation, event));
-                    };
-                    chat::stream(api_http, PANEL_ORIGIN, &request, &cancel, &mut on);
-                });
+                state.ask(generation, request, &chat_tx, api_http);
+            }
+            state.show_chat(&window, &models);
+        }
+    });
+    window.on_chat_retry({
+        let (state, weak, models, chat_tx) =
+            (state.clone(), weak.clone(), models.clone(), chat_tx.clone());
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let again = state.session.borrow_mut().retry(unix_now().as_secs());
+            if let Some((generation, request)) = again {
+                state.ask(generation, request, &chat_tx, api_http);
             }
             state.show_chat(&window, &models);
         }
@@ -763,7 +1054,11 @@ fn run(
         move |model| {
             // The selector says "Auto"; no fixed model is `None`.
             let fixed = (model != "Auto").then(|| model.to_string());
-            state.session.borrow_mut().set_model(fixed);
+            let system = state.system_for(fixed.as_deref());
+            let mut session = state.session.borrow_mut();
+            session.set_system(system);
+            session.set_model(fixed);
+            drop(session);
             if let Some(window) = weak.upgrade() {
                 state.chat_changed(&window, &models);
             }
@@ -812,10 +1107,13 @@ fn run(
             let file = opencode_file();
             let base_url = agent_config::base_url(api_http);
             let done = file
-                .ok_or_else(|| "no se encuentra la carpeta personal".to_string())
+                .ok_or_else(|| tr("the personal folder was not found"))
                 .and_then(|file| {
                     agent_config::write_opencode(&file, &base_url, &key).map(|()| {
-                        format!("Configuración de OpenCode escrita en {}.", file.display())
+                        fill(
+                            &tr("OpenCode configuration written to {}."),
+                            &[&file.display()],
+                        )
                     })
                 });
             window.set_agents_notice(
@@ -856,8 +1154,7 @@ fn run(
                         window.set_settings_notice("".into());
                     } else {
                         window.set_settings_notice(
-                            "Este sistema no tiene bandeja: cerrar la ventana sale de IAMule."
-                                .into(),
+                            tr("This system has no tray: closing the window quits IAMule.").into(),
                         );
                     }
                 }
@@ -865,6 +1162,119 @@ fn run(
                 state.tray.borrow_mut().take();
                 window.set_settings_notice("".into());
             }
+        }
+    });
+
+    window.on_hardware_toggled({
+        let (state, weak) = (state.clone(), weak.clone());
+        let identity = identity.to_path_buf();
+        move |on| {
+            let Some(window) = weak.upgrade() else { return };
+            if let Err(e) = write_switch(&beside(&identity, HARDWARE_FILE), on) {
+                window.set_settings_notice(failure(&format!("could not write: {e:#}")).into());
+                return;
+            }
+            window.set_tell_hardware(on);
+            state.tell_hardware.set(on);
+            state.update_system();
+            window.set_settings_notice("".into());
+        }
+    });
+
+    window.on_updates_toggled({
+        let (state, weak) = (state.clone(), weak.clone());
+        let identity = identity.to_path_buf();
+        move |on| {
+            let Some(window) = weak.upgrade() else { return };
+            if let Err(e) = write_switch(&beside(&identity, UPDATES_FILE), on) {
+                window.set_settings_notice(failure(&format!("could not write: {e:#}")).into());
+                return;
+            }
+            state.updates.set(on);
+            state.update_notice.borrow_mut().clear();
+            state.show_update(&window);
+            window.set_settings_notice("".into());
+        }
+    });
+
+    window.on_update_confirmed({
+        let (state, weak) = (state.clone(), weak.clone());
+        let tx = from_api_tx.clone();
+        // The installer of an update replaces the program in this folder.
+        let app_dir = app_exe.parent().map(Path::to_path_buf).unwrap_or_default();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let offered = offered(state.checked.get()).filter(|_| state.updates.get());
+            let Some(version) = offered.filter(|_| state.updating.get().is_none()) else {
+                return;
+            };
+            state.updating.set(Some(version));
+            *state.update_notice.borrow_mut() = step_text(version, Step::Downloading(0, None));
+            state.show_update(&window);
+            let tx = tx.clone();
+            let options = InstallerOptions {
+                install_dir: app_dir.clone(),
+                wait_pid: Some(std::process::id()),
+                reopen: true,
+                visible: false,
+            };
+            std::thread::spawn(move || {
+                let agent = iamule_update::agent();
+                let mut progress = |step| {
+                    let _ = tx.send(FromApi::Updating(version, step));
+                };
+                // Signed, checked and extracted, then its installer started; the app quits
+                // only once the installer says it runs.
+                let done = iamule_update::prepare(&agent, version, &mut progress)
+                    .and_then(|prepared| iamule_update::start_installer(&prepared, &options));
+                let _ = tx.send(match done {
+                    Ok(_) => FromApi::UpdateStarted,
+                    Err(e) => FromApi::UpdateFailed(e),
+                });
+            });
+        }
+    });
+
+    window.on_search_toggled({
+        let (state, weak) = (state.clone(), weak.clone());
+        let identity = identity.to_path_buf();
+        move |on| {
+            let Some(window) = weak.upgrade() else { return };
+            if let Err(e) = write_switch(&beside(&identity, SEARCH_FILE), on) {
+                window.set_settings_notice(failure(&format!("could not write: {e:#}")).into());
+                return;
+            }
+            window.set_web_search(on);
+            state.search.set(on);
+            state.session.borrow_mut().set_search(on);
+            state.update_system();
+            window.set_settings_notice("".into());
+        }
+    });
+
+    window.on_searxng_chosen({
+        let (state, weak) = (state.clone(), weak.clone());
+        let identity = identity.to_path_buf();
+        move |text| {
+            let Some(window) = weak.upgrade() else { return };
+            let url = match clean_searxng(&text) {
+                Ok(url) => url,
+                Err(_) => {
+                    window.set_settings_notice(
+                        tr("Type the full address, starting with http:// or https://.").into(),
+                    );
+                    return;
+                }
+            };
+            let shown = url.clone().unwrap_or_default();
+            if let Err(e) = write_atomic(&beside(&identity, SEARXNG_FILE), &shown) {
+                window.set_settings_notice(failure(&format!("could not write: {e:#}")).into());
+                return;
+            }
+            window.set_searxng_url(shown.clone().into());
+            window.set_searxng_text(shown.into());
+            *state.engine.borrow_mut() = url.map_or(Engine::DuckDuckGo, Engine::SearxNg);
+            window.set_settings_notice("".into());
         }
     });
 
@@ -880,6 +1290,44 @@ fn run(
             } else {
                 window.set_settings_notice("".into());
             }
+        }
+    });
+
+    let choose_language = Rc::new({
+        let (state, weak, models) = (state.clone(), weak.clone(), models.clone());
+        let identity = identity.to_path_buf();
+        let reread_library = reread_library.clone();
+        move |code: &str| {
+            let Some(window) = weak.upgrade() else { return };
+            if let Err(e) = write_language(&beside(&identity, LANGUAGE_FILE), code) {
+                window.set_settings_notice(failure(&format!("could not write: {e:#}")).into());
+                return;
+            }
+            // `IAMULE_LANG` forces the language at start only: a choice made here wins.
+            i18n::select(i18n::resolve(
+                code,
+                None,
+                i18n::system_language().as_deref(),
+            ));
+            show_languages(&window, code);
+            // What Rust wrote in the old language is written again; the next poll
+            // does the status and, forced, the catalogue.
+            window.set_settings_notice("".into());
+            reread_library.store(true, Ordering::Release);
+            state.language_changed(&window, &models);
+        }
+    });
+    window.on_language_chosen({
+        let choose_language = choose_language.clone();
+        move |code| choose_language(&code)
+    });
+    // The selector set by its name (accessibility): look up its code.
+    window.on_language_named(move |name| {
+        if let Some((code, _)) = language_options()
+            .into_iter()
+            .find(|(_, n)| n.as_str() == name.as_str())
+        {
+            choose_language(&code);
         }
     });
 
@@ -926,6 +1374,30 @@ fn run(
             }
         }
     });
+    window.on_memory_shares_chosen({
+        let (state, weak) = (state.clone(), weak.clone());
+        move |ram, gpu| {
+            let Some(window) = weak.upgrade() else { return };
+            if window.get_read_only() {
+                return;
+            }
+            let saved = config_dir().and_then(|dir| save_memory_shares(&dir, ram, gpu));
+            match saved {
+                Err(e) => {
+                    window.set_settings_notice(failure(&format!("could not write: {e:#}")).into());
+                }
+                Ok(shares) => {
+                    window.set_ram_share(shares.ram.into());
+                    window.set_gpu_share(shares.gpu.into());
+                    // A value clamped into range shows what was saved.
+                    window.set_ram_draft(shares.ram.into());
+                    window.set_gpu_draft(shares.gpu.into());
+                    window.set_settings_notice(memory_notice(state.restart()).into());
+                    state.refresh(&window);
+                }
+            }
+        }
+    });
     // The dialog has no parent window and runs a nested message loop, so clicks made while it
     // is open reach this callback again: `picking` keeps it to one dialog.
     let picking = Rc::new(Cell::new(false));
@@ -961,7 +1433,8 @@ fn run(
     let timer = Timer::default();
     let mut last_refresh = Instant::now() - Duration::from_secs(1);
     timer.start(TimerMode::Repeated, Duration::from_millis(250), {
-        let (state, weak) = (state.clone(), weak.clone());
+        let (state, weak, chat_tx) = (state.clone(), weak.clone(), chat_tx.clone());
+        let (identity, log, update_tx) = (identity.to_path_buf(), log.clone(), from_api_tx.clone());
         move || {
             let Some(window) = weak.upgrade() else { return };
             while let Ok(command) = commands.try_recv() {
@@ -974,14 +1447,21 @@ fn run(
             }
             let mut changed = false;
             let mut chat_changed = false;
+            state.session.borrow_mut().set_warming(state.warming());
             while let Ok(message) = from_api.try_recv() {
                 match message {
                     FromApi::Status(asked, fetch) => {
                         if state.on_status(asked, &fetch, &window) {
+                            *state.last_poll.borrow_mut() = Some(match fetch {
+                                Fetch::Ok(_) => Poll::Up,
+                                Fetch::Starting => Poll::Starting,
+                                Fetch::Down => Poll::Down,
+                            });
                             models.show(&window, &fetch);
                             if let Fetch::Ok(status) = fetch {
                                 models.show_summary(Some(&status));
                                 *state.status.borrow_mut() = Some(*status);
+                                state.update_system();
                                 // The model selector depends on what the network serves.
                                 chat_changed = true;
                             }
@@ -993,11 +1473,22 @@ fn run(
                     }
                     FromApi::Library(library) => {
                         models.show_library(&window, library.as_ref());
+                        if library.is_some() {
+                            *state.library.borrow_mut() = library;
+                        }
                     }
                     FromApi::Chat(generation, event) => {
                         let now = unix_now().as_secs();
                         let taken = state.session.borrow_mut().on_event(generation, event, now);
                         chat_changed |= taken;
+                    }
+                    FromApi::Searched(generation, found) => {
+                        let now = unix_now().as_secs();
+                        let asked = state.session.borrow_mut().on_search(generation, found, now);
+                        if let Some((generation, request)) = asked {
+                            state.ask(generation, request, &chat_tx, api_http);
+                        }
+                        chat_changed = true;
                     }
                     FromApi::Ordered(done, order) => match order {
                         ref model_order if model_order.is_for_the_models() => {
@@ -1019,7 +1510,7 @@ fn run(
                                 match (done, other_order) {
                                     (Ok(agent), Order::Create(_)) => {
                                         *state.wanted.borrow_mut() = Some(agent.id);
-                                        format!("Clave creada para {}.", agent.name)
+                                        fill(&tr("Key created for {}."), &[&agent.name])
                                     }
                                     (Ok(_), _) => String::new(),
                                     (Err(why), _) => failure(&why),
@@ -1034,13 +1525,56 @@ fn run(
                             window.set_folder_text(folder.into());
                         }
                     }
+                    FromApi::Latest(latest) => {
+                        state.on_latest(latest, &beside(&identity, CHECKED_FILE));
+                        state.show_update(&window);
+                    }
+                    FromApi::Updating(version, step) => {
+                        // A tick of progress can arrive after the update failed.
+                        if state.updating.get() == Some(version) {
+                            *state.update_notice.borrow_mut() = step_text(version, step);
+                            state.show_update(&window);
+                        }
+                    }
+                    FromApi::UpdateStarted => {
+                        // Its installer waits for this app to quit (and stop its node),
+                        // replaces the program and opens it again.
+                        *state.update_notice.borrow_mut() =
+                            tr("Closing IAMule to install the update…");
+                        state.show_update(&window);
+                        state.quit();
+                    }
+                    FromApi::UpdateFailed(error) => {
+                        append_log(&log, &format!("the update failed: {error}"));
+                        state.updating.set(None);
+                        *state.update_notice.borrow_mut() = failure_text(&error);
+                        state.show_update(&window);
+                    }
                 }
+            }
+            let searching = state.session.borrow_mut().due_search();
+            if let Some((generation, query)) = searching {
+                // The only place that searches the web, and never on this thread.
+                let engine = state.engine.borrow().clone();
+                let tx = chat_tx.clone();
+                std::thread::spawn(move || {
+                    // A panic must not leave the chat waiting for a search that never ends.
+                    let found = std::panic::catch_unwind(|| search::run(&engine, &query))
+                        .unwrap_or_else(|_| Err("the search failed".into()));
+                    let _ = tx.send(FromApi::Searched(generation, found));
+                });
+            }
+            let due = state.session.borrow_mut().due_retry(unix_now().as_secs());
+            if let Some((generation, request)) = due {
+                state.ask(generation, request, &chat_tx, api_http);
             }
             if chat_changed {
                 state.show_chat(&window, &models);
             }
             if changed || last_refresh.elapsed() >= Duration::from_secs(1) {
                 state.refresh(&window);
+                state.check_updates(&update_tx);
+                state.show_update(&window);
                 last_refresh = Instant::now();
             }
         }
@@ -1057,6 +1591,23 @@ fn run(
     slint::run_event_loop_until_quit()?;
     state.tray.borrow_mut().take();
     Ok(())
+}
+
+/// Fills the language selector and points it at the saved choice.
+fn show_languages(window: &AppWindow, saved: &str) {
+    let options = language_options();
+    let index = options
+        .iter()
+        .position(|(code, _)| code == saved)
+        .unwrap_or(0);
+    let (codes, names): (Vec<SharedString>, Vec<SharedString>) = options
+        .into_iter()
+        .map(|(code, name)| (code.into(), name.into()))
+        .unzip();
+    window.set_language_codes(ModelRc::new(VecModel::from(codes)));
+    window.set_language_names(ModelRc::new(VecModel::from(names)));
+    window.set_language_index(index as i32);
+    window.set_language_current(crate::i18n::current().into());
 }
 
 /// Shows the tray icon and stores it in `state.tray`. Returns true if successful.
@@ -1096,8 +1647,26 @@ fn tray(state: &Rc<State>, window: &slint::Weak<AppWindow>) -> anyhow::Result<Tr
 mod tests {
     use super::*;
 
+    /// The strings these tests look for are Spanish.
+    fn spanish() {
+        iamule_desktop::i18n::select("es");
+    }
+
+    #[test]
+    fn every_known_failure_is_translated_in_every_language() {
+        for (code, _) in iamule_desktop::i18n::CATALOGUES {
+            for (_, msgid) in KNOWN_FAILURES {
+                assert!(
+                    iamule_desktop::i18n::has_message(code, msgid),
+                    "{code}: no translation of {msgid:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn known_failures_are_said_in_spanish() {
+        spanish();
         assert_eq!(
             failure("the API did not answer"),
             "No se pudo: la API de IAMule no contestó"
@@ -1131,6 +1700,7 @@ mod tests {
 
     #[test]
     fn a_status_left_by_an_earlier_node_reads_as_starting() {
+        spanish();
         let dir = tempfile::tempdir().unwrap();
         let state = state_in(&dir);
         let now = SystemTime::now()
@@ -1149,7 +1719,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_node_is_not_warming() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(&dir);
+        assert_eq!(
+            state.supervisor.borrow_mut().governance(),
+            Governance::Stopped
+        );
+        assert!(!state.warming());
+        state.switch_pending.set(true);
+        assert!(state.warming());
+    }
+
+    #[test]
     fn a_stopped_node_leaves_no_clock_for_the_next_start() {
+        spanish();
         let dir = tempfile::tempdir().unwrap();
         let state = state_in(&dir);
         let now = SystemTime::now()
@@ -1177,6 +1761,7 @@ mod tests {
 
     #[test]
     fn a_stopped_node_reads_as_stopped() {
+        spanish();
         let dir = tempfile::tempdir().unwrap();
         let state = state_in(&dir);
         i_slint_backend_testing::init_no_event_loop();
@@ -1206,6 +1791,7 @@ mod tests {
 
     #[test]
     fn an_unknown_chat_failure_is_said_as_it_came() {
+        spanish();
         assert_eq!(
             failure("the answer was cut off"),
             "No se pudo: the answer was cut off"
@@ -1232,6 +1818,7 @@ mod tests {
 
     #[test]
     fn the_failure_of_the_key_order_is_said_in_spanish() {
+        spanish();
         assert_eq!(
             failure("the API did not answer"),
             "No se pudo: la API de IAMule no contestó"

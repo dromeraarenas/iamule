@@ -1,4 +1,4 @@
-﻿import { ListView, Spinner } from "std-widgets.slint";
+import { ListView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { KeyValue } from "simple.slint";
 import { EmptyState } from "empty.slint";
@@ -57,7 +57,7 @@ export component NetworkPage inherits Rectangle {
         HorizontalLayout {
             spacing: Theme.space-m;
             Text {
-                text: "Red";
+                text: @tr("Network");
                 color: Theme.text;
                 font-size: Theme.font-hero;
                 font-weight: 700;
@@ -70,13 +70,13 @@ export component NetworkPage inherits Rectangle {
             }
             Text {
                 text: root.data-state;
-                color: root.data-state == "Arrancando…" ? Theme.muted : Theme.bad;
+                color: root.data-state == @tr("Starting…") ? Theme.muted : Theme.bad;
                 vertical-alignment: center;
             }
         }
         if root.peers.length == 0: Rectangle {
             vertical-stretch: 1;
-            if root.data-state == "Arrancando…": VerticalLayout {
+            if root.data-state == @tr("Starting…"): VerticalLayout {
                 alignment: center;
                 spacing: Theme.space-m;
                 Rectangle {
@@ -87,18 +87,18 @@ export component NetworkPage inherits Rectangle {
                     }
                 }
                 Text {
-                    text: "Cargando la red…";
+                    text: @tr("Loading the network…");
                     color: Theme.muted;
                     horizontal-alignment: center;
                 }
             }
-            if root.data-state != "" && root.data-state != "Arrancando…": EmptyState {
-                title: "Todavía no hay nodos en la red";
+            if root.data-state != "" && root.data-state != @tr("Starting…"): EmptyState {
+                title: @tr("There are no nodes on the network yet");
                 body: root.data-state;
             }
             if root.data-state == "": EmptyState {
-                title: "Todavía no hay nodos en la red";
-                body: "Conecta un nodo para ver pares, latencia y cobertura.";
+                title: @tr("There are no nodes on the network yet");
+                body: @tr("Connect a node to see peers, latency and coverage.");
             }
         }
         if root.peers.length > 0: Rectangle {
@@ -112,11 +112,11 @@ export component NetworkPage inherits Rectangle {
                         padding-left: Theme.space-m;
                         padding-right: Theme.space-m;
                         spacing: Theme.space-m;
-                        Text { text: "Par"; color: Theme.muted; width: 110px; vertical-alignment: center; }
+                        Text { text: @tr("Peer"); color: Theme.muted; width: 110px; vertical-alignment: center; }
                         Text { text: "Hardware"; color: Theme.muted; horizontal-stretch: 2; vertical-alignment: center; }
-                        Text { text: "Sirve"; color: Theme.muted; horizontal-stretch: 2; vertical-alignment: center; }
-                        Text { text: "Latencia"; color: Theme.muted; width: 70px; vertical-alignment: center; }
-                        Text { text: "Conexión"; color: Theme.muted; width: 140px; vertical-alignment: center; }
+                        Text { text: @tr("Serves"); color: Theme.muted; horizontal-stretch: 2; vertical-alignment: center; }
+                        Text { text: @tr("Latency"); color: Theme.muted; width: 70px; vertical-alignment: center; }
+                        Text { text: @tr("Connection"); color: Theme.muted; width: 140px; vertical-alignment: center; }
                     }
                 }
                 ListView {
@@ -124,9 +124,9 @@ export component NetworkPage inherits Rectangle {
                         height: 34px;
                         HorizontalLayout {
                             padding-left: Theme.space-m;
-                            padding-right: Theme.space-m;
+                            padding-right: Theme.space-m + Theme.scrollbar;
                             spacing: Theme.space-m;
-                            Cell { text: peer.local ? "Este PC" : peer.short; width: 110px; font-weight: peer.local ? 700 : 400; }
+                            Cell { text: peer.local ? @tr("This PC") : peer.short; width: 110px; font-weight: peer.local ? 700 : 400; }
                             Cell { text: peer.hardware; horizontal-stretch: 2; }
                             Cell { text: peer.serving; horizontal-stretch: 2; }
                             Cell { text: peer.latency; width: 70px; }
@@ -140,14 +140,14 @@ export component NetworkPage inherits Rectangle {
             spacing: Theme.space-m;
             height: 150px;
             Card {
-                title: "Tráfico";
+                title: @tr("Traffic");
                 for row in root.traffic: HorizontalLayout {
                     Text { text: row.key; color: Theme.text; horizontal-stretch: 1; }
                     Text { text: row.value; color: Theme.text; horizontal-alignment: right; }
                 }
             }
             Card {
-                title: "Créditos";
+                title: @tr("Credits");
                 Text {
                     text: root.credits;
                     color: Theme.text;

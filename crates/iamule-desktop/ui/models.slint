@@ -1,4 +1,4 @@
-﻿import { ScrollView, Spinner } from "std-widgets.slint";
+import { ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { EmptyState } from "empty.slint";
 
@@ -150,7 +150,7 @@ export component ModelsPage inherits Rectangle {
         HorizontalLayout {
             spacing: Theme.space-m;
             Text {
-                text: "Modelos";
+                text: @tr("Models");
                 color: Theme.text;
                 font-size: Theme.font-hero;
                 font-weight: 700;
@@ -158,17 +158,19 @@ export component ModelsPage inherits Rectangle {
             }
             Text {
                 text: root.data-state;
-                color: root.data-state == "Arrancando…" ? Theme.muted : Theme.bad;
+                color: root.data-state == @tr("Starting…") ? Theme.muted : Theme.bad;
                 vertical-alignment: center;
             }
         }
         ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
+                // Room for the scrollbar, so it never covers the content.
+                padding-right: Theme.scrollbar;
                 spacing: Theme.space-s;
                 alignment: start;
                 Text {
-                    text: "Catálogo";
+                    text: @tr("Catalogue");
                     color: Theme.text;
                     font-size: Theme.font-title;
                     font-weight: 700;
@@ -179,7 +181,7 @@ export component ModelsPage inherits Rectangle {
                     wrap: word-wrap;
                 }
                 if !root.catalogue-fresh: Text {
-                    text: "Sin datos del catálogo: el nodo no está en marcha.";
+                    text: @tr("No catalogue data: the node is not running.");
                     color: Theme.muted;
                 }
                 HorizontalLayout {
@@ -195,7 +197,7 @@ export component ModelsPage inherits Rectangle {
                         }
                     }
                     Text {
-                        text: root.auto-chosen ? "IAMule elige el modelo según lo que sirva la red." : "Elige un modelo a mano o vuelve a Auto.";
+                        text: root.auto-chosen ? @tr("IAMule picks the model according to what the network serves.") : @tr("Pick a model by hand or go back to Auto.");
                         color: Theme.muted;
                         font-size: Theme.font-small;
                         vertical-alignment: center;
@@ -222,7 +224,7 @@ export component ModelsPage inherits Rectangle {
                                 horizontal-stretch: 1;
                             }
                             if row.chosen: Text {
-                                text: "en uso";
+                                text: @tr("in use");
                                 color: Theme.accent;
                                 vertical-alignment: center;
                             }
@@ -233,8 +235,8 @@ export component ModelsPage inherits Rectangle {
                                 vertical-alignment: center;
                             }
                             if row.can-choose: Action {
-                                text: "Elegir";
-                                label: "Elegir " + row.name;
+                                text: @tr("Choose");
+                                label: @tr("Choose {}", row.name);
                                 enabled: root.can-act;
                                 clicked => {
                                     root.pending-id = "";
@@ -242,8 +244,8 @@ export component ModelsPage inherits Rectangle {
                                 }
                             }
                             if row.can-download: Action {
-                                text: "Descargar";
-                                label: "Descargar " + row.name;
+                                text: @tr("Download");
+                                label: @tr("Download {}", row.name);
                                 enabled: root.can-act;
                                 clicked => {
                                     root.pending-id = row.id;
@@ -251,8 +253,8 @@ export component ModelsPage inherits Rectangle {
                                 }
                             }
                             if row.can-delete: Action {
-                                text: "Borrar";
-                                label: "Borrar " + row.name;
+                                text: @tr("Delete");
+                                label: @tr("Delete {}", row.name);
                                 enabled: root.can-act;
                                 clicked => {
                                     root.pending-id = row.id;
@@ -263,13 +265,13 @@ export component ModelsPage inherits Rectangle {
                         HorizontalLayout {
                             spacing: Theme.space-m;
                             Text {
-                                text: "Ocupa " + row.size + " · pide " + row.memory + " de memoria";
+                                text: @tr("Takes {} · needs {} of memory", row.size, row.memory);
                                 color: Theme.muted;
                                 font-size: Theme.font-small;
                             }
                             Text {
                                 text: row.place;
-                                color: row.place == "Necesita la red" ? Theme.warn : Theme.muted;
+                                color: row.place == @tr("Needs the network") ? Theme.warn : Theme.muted;
                                 font-size: Theme.font-small;
                             }
                             Text {
@@ -283,15 +285,15 @@ export component ModelsPage inherits Rectangle {
                         if root.pending-id == row.id: HorizontalLayout {
                             spacing: Theme.space-m;
                             Text {
-                                text: root.pending-action == "download" ? "¿Descargar " + row.name + "? Ocupa " + row.size + "." : "¿Borrar " + row.name + " de este PC? Libera hasta " + row.size + ".";
+                                text: root.pending-action == "download" ? @tr("Download {}? It takes {}.", row.name, row.size) : @tr("Delete {} from this PC? It frees up to {}.", row.name, row.size);
                                 color: Theme.text;
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
                                 overflow: elide;
                             }
                             Action {
-                                text: "Confirmar";
-                                label: "Confirmar";
+                                text: @tr("Confirm");
+                                label: @tr("Confirm");
                                 primary: true;
                                 enabled: root.can-act;
                                 clicked => {
@@ -304,8 +306,8 @@ export component ModelsPage inherits Rectangle {
                                 }
                             }
                             Action {
-                                text: "Cancelar";
-                                label: "Cancelar";
+                                text: @tr("Cancel");
+                                label: @tr("Cancel");
                                 clicked => {
                                     root.pending-id = "";
                                 }
@@ -317,14 +319,14 @@ export component ModelsPage inherits Rectangle {
                     height: Theme.space-m;
                 }
                 Text {
-                    text: "En la red";
+                    text: @tr("On the network");
                     color: Theme.text;
                     font-size: Theme.font-title;
                     font-weight: 700;
                 }
                 if root.models.length == 0: Rectangle {
                     height: 220px;
-                    if root.data-state == "Arrancando…": VerticalLayout {
+                    if root.data-state == @tr("Starting…"): VerticalLayout {
                         alignment: center;
                         spacing: Theme.space-m;
                         Rectangle {
@@ -335,18 +337,18 @@ export component ModelsPage inherits Rectangle {
                             }
                         }
                         Text {
-                            text: "Cargando modelos…";
+                            text: @tr("Loading models…");
                             color: Theme.muted;
                             horizontal-alignment: center;
                         }
                     }
-                    if root.data-state != "" && root.data-state != "Arrancando…": EmptyState {
-                        title: "Aún no tienes modelos";
+                    if root.data-state != "" && root.data-state != @tr("Starting…"): EmptyState {
+                        title: @tr("You have no models yet");
                         body: root.data-state;
                     }
                     if root.data-state == "": EmptyState {
-                        title: "Aún no tienes modelos";
-                        body: "Cuando la red los sirva aparecerán aquí.";
+                        title: @tr("You have no models yet");
+                        body: @tr("They will show up here when the network serves them.");
                     }
                 }
                 for model[i] in root.models: Rectangle {
@@ -377,11 +379,11 @@ export component ModelsPage inherits Rectangle {
                                         font-weight: 700;
                                     }
                                     if model.chosen: Text {
-                                        text: "en uso";
+                                        text: @tr("in use");
                                         color: Theme.accent;
                                     }
                                     Text {
-                                        text: model.nodes == 1 ? "1 nodo" : model.nodes + " nodos";
+                                        text: @tr("{n} node" | "{n} nodes" % model.nodes);
                                         color: Theme.muted;
                                         horizontal-stretch: 1;
                                     }
@@ -420,7 +422,7 @@ export component ModelsPage inherits Rectangle {
                             for node in root.nodes: HorizontalLayout {
                                 spacing: Theme.space-m;
                                 if node.model-index == i: Text {
-                                    text: node.local ? "Este PC" : node.short;
+                                    text: node.local ? @tr("This PC") : node.short;
                                     color: Theme.text;
                                     width: 110px;
                                     vertical-alignment: center;
@@ -455,7 +457,7 @@ export component ModelsPage inherits Rectangle {
                     height: 8px;
                 }
                 if root.votes.length > 0: Text {
-                    text: "Votos";
+                    text: @tr("Votes");
                     color: Theme.text;
                     font-size: Theme.font-title;
                     font-weight: 700;
@@ -464,10 +466,10 @@ export component ModelsPage inherits Rectangle {
                     spacing: Theme.space-m;
                     padding-left: Theme.space-m;
                     padding-right: Theme.space-m;
-                    Text { text: "Nodo"; color: Theme.muted; width: 110px; }
-                    Text { text: "Memoria ofrecida"; color: Theme.muted; width: 140px; }
-                    Text { text: "Vota por"; color: Theme.muted; horizontal-stretch: 1; }
-                    Text { text: "Acepta"; color: Theme.muted; horizontal-stretch: 1; }
+                    Text { text: @tr("Node"); color: Theme.muted; width: 110px; }
+                    Text { text: @tr("Memory offered"); color: Theme.muted; width: 140px; }
+                    Text { text: @tr("Votes for"); color: Theme.muted; horizontal-stretch: 1; }
+                    Text { text: @tr("Accepts"); color: Theme.muted; horizontal-stretch: 1; }
                 }
                 for vote in root.votes: Rectangle {
                     height: 30px;
@@ -477,7 +479,7 @@ export component ModelsPage inherits Rectangle {
                         spacing: Theme.space-m;
                         padding-left: Theme.space-m;
                         padding-right: Theme.space-m;
-                        Text { text: vote.local ? "Este PC" : vote.short; color: Theme.text; width: 110px; vertical-alignment: center; }
+                        Text { text: vote.local ? @tr("This PC") : vote.short; color: Theme.text; width: 110px; vertical-alignment: center; }
                         Text { text: vote.offer; color: Theme.text; width: 140px; vertical-alignment: center; }
                         Text { text: vote.model; color: Theme.text; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
                         Text { text: vote.accepts; color: Theme.text; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }

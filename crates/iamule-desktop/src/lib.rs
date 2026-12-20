@@ -9,13 +9,18 @@ pub mod chats;
 pub mod client;
 pub mod connection;
 pub mod control;
+pub mod hardware;
+pub mod i18n;
 pub mod instance;
 pub mod library;
+pub mod markdown;
+pub mod search;
 pub mod session;
 pub mod settings;
 pub mod status;
 #[cfg(test)]
 mod testserver;
+pub mod update;
 pub mod view;
 
 slint::include_modules!();

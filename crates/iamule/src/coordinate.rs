@@ -404,8 +404,13 @@ impl Coordinator {
         .await
         .map_err(Refusal::internal)?
         .map_err(|e| Refusal::failed(&e))?;
-        let draft = parts.draft_cache_bytes(prepared.positions());
-        let _answering = self.loads.answering(kept.memory, draft);
+        // The room for its draft's cache is kept once the turn knows it drafts with the
+        // small model: a turn that does not would leave the nodes' caches, often on the same
+        // GPU, short by what a long prompt's draft cache takes.
+        let (loads, memory) = (self.loads.clone(), kept.memory);
+        let prepared = prepared.keeping_draft_room(Box::new(move |bytes| {
+            Box::new(loads.answering(memory, bytes)) as Box<dyn Send>
+        }));
         // Conversations kept for later turns hold llama.cpp sessions on the GPU too: with no room
         // for this one they go (this question's own conversation among them).
         if let Some(whole) = &whole
@@ -734,14 +739,15 @@ impl Coordinator {
 
 /// The room reserved for the draft of a conversation being answered, given
 /// back when dropped.
-struct Answering<'a> {
-    of: &'a AtomicU64,
+struct Answering {
+    loads: Arc<Loads>,
+    memory: Memory,
     bytes: u64,
 }
 
-impl Drop for Answering<'_> {
+impl Drop for Answering {
     fn drop(&mut self) {
-        self.of.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.loads.answering[self.memory as usize].fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -789,10 +795,13 @@ impl Loads {
 
     /// Reserves `bytes` of `memory` for the draft of a conversation answered
     /// now, until the guard is dropped.
-    fn answering(&self, memory: Memory, bytes: u64) -> Answering<'_> {
-        let of = &self.answering[memory as usize];
-        of.fetch_add(bytes, Ordering::Relaxed);
-        Answering { of, bytes }
+    fn answering(self: &Arc<Self>, memory: Memory, bytes: u64) -> Answering {
+        self.answering[memory as usize].fetch_add(bytes, Ordering::Relaxed);
+        Answering {
+            loads: self.clone(),
+            memory,
+            bytes,
+        }
     }
 
     /// Lets go of the parts of the models other than `name` no question uses:
@@ -1511,7 +1520,7 @@ pub(crate) mod tests {
             tiny_parts(&path, "idle.gguf"),
             tiny_parts(&path, "busy.gguf"),
         );
-        let loads = Loads::given(&[(idle.clone(), 1000), (busy.clone(), 500)]);
+        let loads = Arc::new(Loads::given(&[(idle.clone(), 1000), (busy.clone(), 500)]));
         drop(idle);
         // A question answers with `busy`, its draft reserving 30 bytes: they stay.
         let answering = loads.answering(Memory::Ram, 30);

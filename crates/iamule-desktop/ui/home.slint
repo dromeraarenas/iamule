@@ -1,4 +1,4 @@
-﻿import { Button, ScrollView } from "std-widgets.slint";
+import { Button, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { KeyValue } from "simple.slint";
 import { AgentRow, ActivityRow, AgentDetail, NamingDialog } from "agents.slint";
@@ -73,6 +73,7 @@ export component HomePage inherits Rectangle {
     in property <[ChatRow]> chats;
     in-out property <string> selected-chat;
     in property <[ChatMessageRow]> chat-messages;
+    in property <string> chat-transcript;
     in property <bool> chat-busy;
     in property <string> chat-notice;
     in property <[string]> chat-model-options;
@@ -84,6 +85,7 @@ export component HomePage inherits Rectangle {
     callback chat-delete(string);
     callback chat-send(string);
     callback chat-stop();
+    callback chat-retry();
     callback chat-model-chosen(string);
     // The agents.
     in property <[AgentRow]> agents;
@@ -122,7 +124,7 @@ export component HomePage inherits Rectangle {
         root.naming = true;
     }
     function state-color(row: AgentRow) -> color {
-        row.busy-kind == 2 ? Theme.accent : row.busy-kind == 1 ? Theme.warn : row.state == "Con acceso" ? Theme.ok : row.state == "Sin clave" ? Theme.warn : Theme.muted
+        row.busy-kind == 2 ? Theme.accent : row.busy-kind == 1 ? Theme.warn : row.state == @tr("Has access") ? Theme.ok : row.state == @tr("No key") ? Theme.warn : Theme.muted
     }
 
     HorizontalLayout {
@@ -149,7 +151,7 @@ export component HomePage inherits Rectangle {
                         horizontal-stretch: 1;
                     }
                     Button {
-                        text: "+ Nuevo chat";
+                        text: @tr("+ New chat");
                         clicked => {
                             root.selected-agent = "";
                             root.chat-new();
@@ -159,6 +161,8 @@ export component HomePage inherits Rectangle {
                 ScrollView {
                     vertical-stretch: 1;
                     VerticalLayout {
+                        // Room for the scrollbar, so it never covers the content.
+                        padding-right: Theme.scrollbar;
                         spacing: Theme.space-xs;
                         alignment: start;
                         for row in root.chats: Rectangle {
@@ -204,7 +208,7 @@ export component HomePage inherits Rectangle {
                 HorizontalLayout {
                     spacing: Theme.space-s;
                     Text {
-                        text: "Agentes conectados";
+                        text: @tr("Connected agents");
                         color: Theme.text;
                         font-weight: 700;
                         vertical-alignment: center;
@@ -212,20 +216,22 @@ export component HomePage inherits Rectangle {
                         overflow: elide;
                     }
                     Button {
-                        text: "+ Agente";
+                        text: @tr("+ Agent");
                         clicked => {
                             root.open-naming("");
                         }
                     }
                 }
                 if root.agents.length == 0: Text {
-                    text: root.data-state != "" ? root.data-state : "Ningún agente todavía. Crea uno para darle su clave.";
+                    text: root.data-state != "" ? root.data-state : @tr("No agents yet. Create one to give it its key.");
                     color: Theme.muted;
                     wrap: word-wrap;
                 }
                 ScrollView {
                     vertical-stretch: 1;
                     VerticalLayout {
+                        // Room for the scrollbar, so it never covers the content.
+                        padding-right: Theme.scrollbar;
                         spacing: Theme.space-s;
                         alignment: start;
                         for row in root.agents: Rectangle {
@@ -279,7 +285,7 @@ export component HomePage inherits Rectangle {
                                     }
                                 }
                                 if !row.known: Button {
-                                    text: "Añadir clave";
+                                    text: @tr("Add key");
                                     clicked => {
                                         root.open-naming(row.preset);
                                     }
@@ -294,7 +300,7 @@ export component HomePage inherits Rectangle {
                     background: Theme.border;
                 }
                 Toggle {
-                    label: "Conectar a internet";
+                    label: @tr("Connect to the internet");
                     on: root.internet;
                     enabled: root.internet-enabled;
                     toggled(on) => {
@@ -304,7 +310,7 @@ export component HomePage inherits Rectangle {
                 HorizontalLayout {
                     spacing: Theme.space-s;
                     Text {
-                        text: "Conexión del nodo";
+                        text: @tr("Node connection");
                         color: Theme.muted;
                         font-size: Theme.font-small;
                     }
@@ -340,6 +346,7 @@ export component HomePage inherits Rectangle {
             horizontal-stretch: 1;
             if root.selected-agent == "": ChatPanel {
                 messages: root.chat-messages;
+                transcript: root.chat-transcript;
                 busy: root.chat-busy;
                 notice: root.chat-notice;
                 model-options: root.chat-model-options;
@@ -352,6 +359,9 @@ export component HomePage inherits Rectangle {
                 }
                 stop => {
                     root.chat-stop();
+                }
+                retry => {
+                    root.chat-retry();
                 }
                 model-chosen(model) => {
                     root.chat-model-chosen(model);

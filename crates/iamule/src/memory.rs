@@ -1,9 +1,10 @@
 //! The RAM and disk this machine has free, the memory this process takes, and the rule
 //! that turns them into a budget, with its margin (design 5.6).
 //!
-//! **Budget.** `target = 0.7 × (free RAM + own memory)`: the node may take what it
-//! already has plus 70 % of what is free, and leaves the other 30 % to the person using
-//! the PC. The node changes what it holds only when `|target − own|` is more than 10 %
+//! **Budget.** `target = share × (free RAM + own memory)`: the node may take what it
+//! already has plus a share of what is free (70 % unless the person sets another,
+//! [`shares`]), and leaves the rest to the person using the PC. A GPU's target is
+//! `free + own` less a headroom: by default 10 % of it, never under 1.5 × the valve. The node changes what it holds only when `|target − own|` is more than 10 %
 //! of the target and more than one layer, for 3 minutes in a row to shrink or 2 to grow,
 //! sampled every 5 s ([`Hysteresis`]), so a program opening and closing does not make it
 //! drop and fetch pieces. Below 500 MB free it shrinks at once: the PC is about to page.
@@ -25,14 +26,23 @@
 //! short raises it ([`Footprint::distrust`]), so a wrong factor cannot make the node
 //! load and cancel the same thing forever.
 //!
+//! **Shares.** The person sets them, in percent: `--ram-share`/`--gpu-share` of
+//! `iamule serve`, then `IAMULE_RAM_SHARE`/`IAMULE_GPU_SHARE`, then `memory-share.txt` in
+//! the config directory (which the desktop app writes), then the defaults (RAM 70 %,
+//! GPU 90 %). They are read once, when the node starts.
+//!
 //! `IAMULE_BUDGET_BYTES` (tests only): when set, [`target`] returns it, whatever the RAM.
 //! It is a budget of real memory, in the same unit as own memory.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use iamule_control::{
+    GPU_LIMITS, GPU_SHARE_VAR, MEMORY_SHARE_FILE, MemoryShares, RAM_LIMITS, RAM_SHARE_VAR,
+    ShareFile, ShareLimits,
+};
 
 /// How often the node samples its memory.
 pub const SAMPLE_EVERY: Duration = Duration::from_secs(5);
@@ -58,7 +68,8 @@ pub fn fits(meter: &dyn Meter, need: u64) -> bool {
 pub const VALVE_PAUSE: Duration = Duration::from_secs(15);
 /// Deviations up to this share of the target are ignored.
 pub const MARGIN: f64 = 0.10;
-/// Share of free RAM (plus its own) and of free disk (plus its own) a node may take.
+/// Share of free disk (plus its own) a node may take, and the default share of RAM
+/// (`RAM_LIMITS`; the person may set another, [`shares`]).
 pub const SHARE: f64 = 0.7;
 /// Share of the target an automatic node keeps for caches once the network covers
 /// the model (design 5.2.1): pieces the network lacks may take it, duplicates may not.
@@ -115,8 +126,8 @@ pub fn fixed_cache_memory(free: u64, caches: u64, total: u64) -> u64 {
     free.saturating_add(caches).saturating_sub(margin)
 }
 
-/// The real memory the node may take: `0.7 × (free + own)`, or `IAMULE_BUDGET_BYTES`
-/// when it is set (tests only).
+/// The real memory the node may take: the RAM share of `free + own` ([`shares`]), or
+/// `IAMULE_BUDGET_BYTES` when it is set (tests only).
 pub fn target(free: u64, own: u64) -> u64 {
     budget_override().unwrap_or_else(|| share(free, own))
 }
@@ -136,11 +147,132 @@ fn parse_budget(value: Option<&str>) -> Option<u64> {
 
 /// The disk the node's pieces may take: `0.7 × (free + own)`.
 pub fn disk_budget(free: u64, own: u64) -> u64 {
-    share(free, own)
+    share_of(free, own, SHARE)
 }
 
+fn share_of(free: u64, own: u64, fraction: f64) -> u64 {
+    (free.saturating_add(own) as f64 * fraction) as u64
+}
+
+/// The RAM the node may take: its share of `free + own`.
 fn share(free: u64, own: u64) -> u64 {
-    (free.saturating_add(own) as f64 * SHARE) as u64
+    share_of(free, own, shares().ram_fraction())
+}
+
+/// The part of a GPU's memory a node may take: its share of `free + own`, leaving
+/// free no less than 1.5 × `valve_free` whatever the share.
+fn gpu_share(free: u64, own: u64, valve_free: u64) -> u64 {
+    gpu_share_of(free, own, valve_free, shares().gpu)
+}
+
+fn gpu_share_of(free: u64, own: u64, valve_free: u64, percent: u8) -> u64 {
+    let total = free.saturating_add(own);
+    let left = (u128::from(total) * u128::from(100 - percent.min(100)) / 100) as u64;
+    total.saturating_sub(left.max(valve_free + valve_free / 2))
+}
+
+/// The shares the person set on the command line, if any (`iamule serve`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShareFlags {
+    pub ram: Option<u8>,
+    pub gpu: Option<u8>,
+}
+
+/// The shares in use and where each came from, with what could not be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChosenShares {
+    pub shares: MemoryShares,
+    /// Where the RAM share and the GPU share came from: a flag, a variable, the file
+    /// or `default`.
+    pub from: [&'static str; 2],
+    pub warnings: Vec<String>,
+}
+
+/// The shares by precedence: the flags, then `IAMULE_RAM_SHARE`/`IAMULE_GPU_SHARE`
+/// (read by `var`), then the text of `memory-share.txt`, then the defaults. A value
+/// that is not a percent in range is warned about and the next source is used.
+pub fn choose_shares(
+    flags: ShareFlags,
+    var: &dyn Fn(&str) -> Option<String>,
+    file: Option<&str>,
+) -> ChosenShares {
+    let file = file.map(ShareFile::parse).unwrap_or_default();
+    let mut warnings: Vec<String> = file
+        .warnings
+        .iter()
+        .map(|why| format!("{MEMORY_SHARE_FILE}: {why}"))
+        .collect();
+    let mut pick = |flag: Option<(u8, &'static str)>,
+                    name: &'static str,
+                    limits: &ShareLimits,
+                    in_file: Option<u8>| {
+        if let Some(chosen) = flag {
+            return chosen;
+        }
+        if let Some(value) = var(name).filter(|v| !v.trim().is_empty()) {
+            match limits.parse(&value) {
+                Ok(percent) => return (percent, name),
+                Err(why) => warnings.push(format!("{name}: {why}")),
+            }
+        }
+        match in_file {
+            Some(percent) => (percent, MEMORY_SHARE_FILE),
+            None => (limits.default, "default"),
+        }
+    };
+    let (ram, ram_from) = pick(
+        flags.ram.map(|percent| (percent, "--ram-share")),
+        RAM_SHARE_VAR,
+        &RAM_LIMITS,
+        file.ram,
+    );
+    let (gpu, gpu_from) = pick(
+        flags.gpu.map(|percent| (percent, "--gpu-share")),
+        GPU_SHARE_VAR,
+        &GPU_LIMITS,
+        file.gpu,
+    );
+    ChosenShares {
+        shares: MemoryShares { ram, gpu },
+        from: [ram_from, gpu_from],
+        warnings,
+    }
+}
+
+static SHARES: OnceLock<MemoryShares> = OnceLock::new();
+
+/// The shares in use, chosen once (with no flags unless [`init_shares`] came first).
+/// Unit tests always get the defaults: their figures must not depend on the
+/// environment or the person's config directory.
+pub fn shares() -> MemoryShares {
+    if cfg!(test) {
+        return MemoryShares::default();
+    }
+    *SHARES.get_or_init(|| load_shares(ShareFlags::default()))
+}
+
+/// Chooses the shares with the command line's `flags`, before anything reads them.
+pub fn init_shares(flags: ShareFlags) {
+    SHARES.get_or_init(|| load_shares(flags));
+}
+
+/// Chooses the shares from the real environment and config file, and logs them.
+fn load_shares(flags: ShareFlags) -> MemoryShares {
+    let file = iamule_control::config_dir()
+        .ok()
+        .and_then(|dir| std::fs::read_to_string(dir.join(MEMORY_SHARE_FILE)).ok());
+    let chosen = choose_shares(flags, &|name| std::env::var(name).ok(), file.as_deref());
+    for why in &chosen.warnings {
+        tracing::warn!("{why}; ignored");
+    }
+    tracing::info!(
+        "memory shares: RAM {} % ({}), GPU {} % ({})",
+        chosen.shares.ram,
+        chosen.from[0],
+        chosen.shares.gpu,
+        chosen.from[1]
+    );
+    chosen.shares
 }
 
 /// What the node should do about its memory, with the target it aims at (real bytes).
@@ -207,7 +339,7 @@ impl Hysteresis {
         }
     }
 
-    /// The same waits and valve, but always following `0.7 × (free + own)`,
+    /// The same waits and valve, but always following the RAM share of `free + own`,
     /// whatever `IAMULE_BUDGET_BYTES` says. Tests use it for figures that must
     /// not depend on that environment variable.
     #[cfg(test)]
@@ -219,8 +351,8 @@ impl Hysteresis {
     }
 
     /// The same waits and valve, for the memory of a GPU (design 5.2): its target is
-    /// always 70 % of what is free plus what the node takes there, whatever
-    /// `IAMULE_BUDGET_BYTES` says of the RAM.
+    /// what is free plus what the node takes there, less a headroom (`gpu_share`),
+    /// whatever `IAMULE_BUDGET_BYTES` says of the RAM.
     pub fn for_gpu(&self) -> Self {
         Self {
             kind: MemoryKind::Gpu,
@@ -229,9 +361,17 @@ impl Hysteresis {
     }
 
     /// The memory the node may take with `free` free and `own` its own: `target`, or
-    /// for a GPU always `0.7 × (free + own)`.
+    /// for a GPU always `gpu_share`.
     pub fn target(&self, free: u64, own: u64) -> u64 {
-        self.fixed().unwrap_or_else(|| share(free, own))
+        self.fixed().unwrap_or_else(|| self.share(free, own))
+    }
+
+    /// The share of `free + own` this memory may take, by its kind.
+    fn share(&self, free: u64, own: u64) -> u64 {
+        match self.kind {
+            MemoryKind::Ram => share(free, own),
+            MemoryKind::Gpu => gpu_share(free, own, self.valve_free),
+        }
     }
 
     /// Which memory it follows, for the log: the RAM's, or a GPU's.
@@ -261,7 +401,7 @@ impl Hysteresis {
     /// (not with a fixed budget, which does not follow the RAM).
     pub fn sample(&mut self, now: Instant, free: u64, own: u64, band: u64) -> Adjust {
         let fixed = self.fixed();
-        let target = fixed.unwrap_or_else(|| share(free, own));
+        let target = fixed.unwrap_or_else(|| self.share(free, own));
         if fixed.is_none() && free < self.valve_free && own > target {
             self.since = None;
             if self
@@ -451,23 +591,45 @@ impl Unreadable {
 /// memory another program takes there counts against the node, which then lets go: the
 /// PC comes first.
 pub struct Gpu {
-    device: candle_core::Device,
+    device: GpuDevice,
     /// Free memory of the GPU when the node started, before it loaded anything.
     free_at_start: u64,
+}
+
+/// Where a [`Gpu`] reads its memory: candle's CUDA device, or the ggml device (Vulkan
+/// or CUDA) the dense trunk runs on while candle computes on the CPU.
+enum GpuDevice {
+    Candle(candle_core::Device),
+    Ggml(&'static iamule_model::ggml::Gpu),
 }
 
 impl Gpu {
     /// `None` if `device` is not a GPU.
     pub fn new(device: &candle_core::Device) -> Result<Option<Self>> {
         Ok(iamule_model::gpu_memory(device)?.map(|(free, _)| Self {
-            device: device.clone(),
+            device: GpuDevice::Candle(device.clone()),
             free_at_start: free,
         }))
     }
 
+    /// The ggml device this process loaded, if it has its own memory: an integrated
+    /// GPU shares the RAM, which the node follows already.
+    pub fn ggml() -> Option<Self> {
+        let gpu = iamule_model::ggml::get().filter(|gpu| !gpu.is_integrated())?;
+        Some(Self {
+            device: GpuDevice::Ggml(gpu),
+            free_at_start: gpu.memory().0,
+        })
+    }
+
     /// Free and total memory of the GPU.
     fn memory(&self) -> Result<(u64, u64)> {
-        iamule_model::gpu_memory(&self.device)?.context("the device is not a GPU")
+        match &self.device {
+            GpuDevice::Candle(device) => {
+                iamule_model::gpu_memory(device)?.context("the device is not a GPU")
+            }
+            GpuDevice::Ggml(gpu) => Ok(gpu.memory()),
+        }
     }
 
     fn free(&self) -> Result<u64> {
@@ -772,7 +934,100 @@ mod sys {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_gpu_keeps_only_a_headroom_free() {
+        const GB: u64 = 1 << 30;
+        let gpu = Hysteresis::new().for_gpu();
+        // An 8 GB card with 2.8 GB free and 3.8 GB the node's: 750 MB stay free,
+        // not the RAM's 30 % (2 GB).
+        let (free, own) = (2_800 << 20, 3_800 << 20);
+        assert_eq!(gpu.target(free, own), free + own - VALVE_FREE * 3 / 2);
+        assert!(gpu.target(free, own) > share(free, own) + GB);
+        // A large card keeps 10 % of it.
+        assert_eq!(gpu.target(20 * GB, 4 * GB), 24 * GB - 24 * GB / 10);
+        // The RAM keeps its rule.
+        assert_eq!(
+            Hysteresis::new().sharing().target(free, own),
+            share(free, own)
+        );
+    }
+
     const GB: u64 = 1 << 30;
+
+    fn vars(pairs: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs = pairs.to_vec();
+        move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn unit_tests_use_the_default_shares() {
+        assert_eq!(shares(), MemoryShares::default());
+        assert_eq!(shares(), MemoryShares { ram: 70, gpu: 90 });
+    }
+
+    #[test]
+    fn shares_come_from_flags_then_variables_then_the_file() {
+        let file = Some("ram=40\ngpu=60\n");
+        let none = vars(&[]);
+        let chosen = choose_shares(ShareFlags::default(), &none, file);
+        assert_eq!(chosen.shares, MemoryShares { ram: 40, gpu: 60 });
+        assert_eq!(chosen.from, [MEMORY_SHARE_FILE; 2]);
+
+        let env = vars(&[(RAM_SHARE_VAR, "80"), (GPU_SHARE_VAR, " 95 ")]);
+        let chosen = choose_shares(ShareFlags::default(), &env, file);
+        assert_eq!(chosen.shares, MemoryShares { ram: 80, gpu: 95 });
+        assert_eq!(chosen.from, [RAM_SHARE_VAR, GPU_SHARE_VAR]);
+
+        let flags = ShareFlags {
+            ram: Some(50),
+            gpu: None,
+        };
+        let chosen = choose_shares(flags, &env, file);
+        assert_eq!(chosen.shares, MemoryShares { ram: 50, gpu: 95 });
+        assert_eq!(chosen.from, ["--ram-share", GPU_SHARE_VAR]);
+        assert!(chosen.warnings.is_empty(), "{:?}", chosen.warnings);
+
+        let chosen = choose_shares(ShareFlags::default(), &none, None);
+        assert_eq!(chosen.shares, MemoryShares::default());
+        assert_eq!(chosen.from, ["default"; 2]);
+    }
+
+    #[test]
+    fn a_bad_variable_or_line_is_warned_about_and_the_next_source_used() {
+        let env = vars(&[(RAM_SHARE_VAR, "99"), (GPU_SHARE_VAR, "much")]);
+        let chosen = choose_shares(ShareFlags::default(), &env, Some("ram=45\ngpu=10\n"));
+        assert_eq!(chosen.shares, MemoryShares { ram: 45, gpu: 90 });
+        assert_eq!(chosen.from, [MEMORY_SHARE_FILE, "default"]);
+        assert_eq!(chosen.warnings.len(), 3, "{:?}", chosen.warnings);
+        assert!(chosen.warnings.iter().any(|w| w.starts_with(RAM_SHARE_VAR)));
+        assert!(
+            chosen
+                .warnings
+                .iter()
+                .any(|w| w.starts_with(MEMORY_SHARE_FILE))
+        );
+        // An empty variable counts as unset, without a warning.
+        let env = vars(&[(RAM_SHARE_VAR, "")]);
+        let chosen = choose_shares(ShareFlags::default(), &env, None);
+        assert_eq!(chosen.shares.ram, 70);
+        assert!(chosen.warnings.is_empty());
+    }
+
+    #[test]
+    fn the_shares_set_the_targets() {
+        assert_eq!(share_of(10 * GB, 0, 0.4), 4 * GB);
+        // A GPU at 50 % keeps half of it free; at 95 % the valve floor still holds.
+        assert_eq!(gpu_share_of(6 * GB, 2 * GB, VALVE_FREE, 50), 4 * GB);
+        let small = gpu_share_of(4 * GB, 0, VALVE_FREE, 95);
+        assert_eq!(small, 4 * GB - VALVE_FREE * 3 / 2);
+        let large = gpu_share_of(40 * GB, 0, VALVE_FREE, 95);
+        assert_eq!(large, 38 * GB);
+    }
 
     #[test]
     fn share_leaves_30_percent_of_free_plus_own() {

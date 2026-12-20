@@ -3,7 +3,7 @@
 //! trunk does not hold, computes experts for other nodes, and answers the
 //! peers' questions while it computes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, ensure};
 use candle_core::{Device, Tensor};
 use iamule_model::{
-    DiskLayers, ExpertBank, ExpertCompute, KvCache, ModelConfig, ROWWISE_MAX, Stage, TensorSource,
-    kv,
+    CHUNK, DiskLayers, ExpertBank, ExpertCompute, KvCache, ModelConfig, ROWWISE_MAX, Stage,
+    TensorSource, kv,
 };
 use iamule_net::{
     Activations, CACHE_LOST, ExpertRequest, ExpertResponse, Holdings, NetEvent, NodeHandle, PeerId,
@@ -25,6 +25,8 @@ use tracing::{debug, info, warn};
 
 use crate::admission::{self, Ask, COMMIT_IDLE, Cached, Key, Refused};
 use crate::auto::Auto;
+use crate::backlog::{Backlog, Fair, Ticket};
+use crate::chain::Cooling;
 use crate::client::Downloads;
 use crate::coordinate::{Coordinator, Loads, Source};
 use crate::engine;
@@ -177,6 +179,10 @@ pub struct CacheStatus {
     /// PCs above their share: their caches go first.
     pub over_share: usize,
 }
+
+/// The conversations one PC may hold on a node before its cache memory is
+/// measured (`Sessions::admit`).
+const UNMEASURED_SESSIONS: usize = 16;
 
 /// The KV caches of every conversation this node serves.
 #[derive(Default)]
@@ -362,6 +368,21 @@ impl Sessions {
     ) -> Result<Option<Commitment>, Refused> {
         self.release(now);
         let session = self.map.get(&call.key);
+        if cache_memory.is_none() && session.is_none() {
+            // Before the cache memory is measured nothing else bounds a PC: cap
+            // how many conversations it may open meanwhile.
+            let pc = call.key.0;
+            let open: HashSet<u64> = (self.map.keys())
+                .filter(|key| key.0 == pc)
+                .map(|key| key.1)
+                .collect();
+            if open.len() >= UNMEASURED_SESSIONS && !open.contains(&call.key.1) {
+                return Err(Refused::Quota {
+                    needed: 0,
+                    share: 0,
+                });
+            }
+        }
         let end = call.offset + call.rows;
         let announced = call.until > 0;
         let within_commitment = session
@@ -412,7 +433,17 @@ impl Sessions {
             } else {
                 limit
             };
-            admission::make_room(&cached, &ask, limit.saturating_sub(in_use))?;
+            admission::make_room(&cached, &ask, limit.saturating_sub(in_use)).inspect_err(
+                |refused| {
+                    debug!(
+                        ?memory,
+                        limit_mb = limit >> 20,
+                        coordinating_mb = in_use >> 20,
+                        extra_mb = ask.extra >> 20,
+                        "turn refused: {refused}"
+                    );
+                },
+            )?;
             // It goes first, as far as needed; then the sessions, as far as still
             // needed (a question may have taken some of it meanwhile).
             let taken = admission::taken(&cached) + ask.extra;
@@ -837,7 +868,7 @@ impl Held {
 
     /// Whether each part of the trunk runs on a GPU, in order.
     pub fn gpu_parts(&self) -> Vec<bool> {
-        (self.trunk.iter()).map(|s| !s.device().is_cpu()).collect()
+        (self.trunk.iter()).map(Stage::on_gpu).collect()
     }
 
     /// The layers of the disk tramos, in order.
@@ -924,7 +955,7 @@ impl Held {
     fn gpu_cache_bytes_per_position(&self, parts: &[Part]) -> u64 {
         (parts.iter())
             .filter_map(|part| match part.place {
-                Place::Trunk(i) if !self.trunk[i].device().is_cpu() => {
+                Place::Trunk(i) if self.trunk[i].on_gpu() => {
                     Some(self.trunk[i].cache_bytes_per_position(part.local.clone()))
                 }
                 _ => None,
@@ -946,11 +977,7 @@ impl Held {
     fn describe_layers(&self) -> String {
         let trunk = (self.trunk.iter()).map(|stage| {
             let t = &stage.spec().layers;
-            let on = if stage.device().is_cpu() {
-                ""
-            } else {
-                " on the GPU"
-            };
+            let on = if !stage.on_gpu() { "" } else { " on the GPU" };
             (t.start, format!("{t:?}{on}"))
         });
         let on_disk = (self.disk_layers().into_iter()).map(|d| (d.start, format!("{d:?} on disk")));
@@ -1056,6 +1083,9 @@ pub struct RemoteExperts {
     /// The model the experts must belong to, as peers announce it: that of the
     /// layers whose calls ask for them.
     pub model: Arc<str>,
+    /// Helpers that failed, answered something else or took too long lately:
+    /// asked only when no other peer holds the expert.
+    pub cooling: Cooling,
 }
 
 impl ExpertCompute for RemoteExperts {
@@ -1070,8 +1100,8 @@ impl ExpertCompute for RemoteExperts {
         };
         let asked: Vec<u32> = work.iter().map(|(expert, _)| *expert).collect();
         let model = &self.model;
-        let helpers =
-            choose_helpers(&lock(&self.peers), model, layer, &asked).map_err(|e| anyhow!(e))?;
+        let helpers = choose_helpers(&lock(&self.peers), &self.cooling, model, layer, &asked)
+            .map_err(|e| anyhow!(e))?;
         let mut inputs = work
             .iter()
             .map(|(_, rows)| rows_to_activations(rows).map(Some))
@@ -1104,18 +1134,23 @@ impl ExpertCompute for RemoteExperts {
                         .map(|&i| (asked[i], inputs[i].take().expect("one helper per expert")))
                         .collect(),
                 };
-                let (node, peer) = (&self.node, *peer);
+                let (node, peer, cooling) = (&self.node, *peer, &self.cooling);
                 async move {
+                    let asked_at = Instant::now();
                     let answer = node.experts(peer, request).await;
-                    answer
+                    let answer = answer
                         .map_err(|e| format!("{e:#}"))
-                        .and_then(|answer| check_answer(&expected, answer, cols))
-                        .map_err(|e| {
-                            let ids: Vec<u32> = expected.iter().map(|(id, _)| *id).collect();
-                            anyhow!(
-                                "{CACHE_LOST}: experts {ids:?} of layer {layer} from {peer}: {e}"
-                            )
-                        })
+                        .and_then(|answer| check_answer(&expected, answer, cols));
+                    // A helper that fails, lies about its shapes or keeps the
+                    // trunk waiting goes last for a while: others are asked first.
+                    if answer.is_err() || asked_at.elapsed() > SLOW_HELPER {
+                        warn!(%peer, layer, ok = answer.is_ok(), "expert helper cooled");
+                        cooling.cool(peer);
+                    }
+                    answer.map_err(|e| {
+                        let ids: Vec<u32> = expected.iter().map(|(id, _)| *id).collect();
+                        anyhow!("{CACHE_LOST}: experts {ids:?} of layer {layer} from {peer}: {e}")
+                    })
                 }
             })
             .collect();
@@ -1136,38 +1171,52 @@ impl ExpertCompute for RemoteExperts {
     }
 }
 
+/// An expert helper whose answer takes longer than this is cooled: one layer
+/// of experts should come back well within it (the tests wait less).
+const SLOW_HELPER: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(10)
+};
+
 /// For each expert of `layer` in `experts`, the peer to ask for it: the
 /// closest by round trip among the peers that announce it for `model` (in a
-/// helper or a trunk tramo). An expert nobody holds is a lost cache.
+/// helper or a trunk tramo), those `cooling` leaves out only when no other
+/// holds it. An expert nobody holds is a lost cache.
 fn choose_helpers(
     peers: &PeerTable,
+    cooling: &Cooling,
     model: &str,
     layer: u32,
     experts: &[u32],
 ) -> Result<Vec<PeerId>, String> {
-    // Closest first; peers not measured yet last, and ties always the same way.
-    let mut holders: Vec<(Duration, PeerId, &Holdings)> = peers
+    // Not cooling first, then closest; peers not measured yet last, and ties
+    // always the same way.
+    let mut holders: Vec<(bool, Duration, PeerId, &Holdings)> = peers
         .peers()
         .filter_map(|(peer, entry)| match &entry.holdings {
-            Some(Some(holdings)) if holdings.model == model => {
-                Some((entry.rtt.unwrap_or(Duration::MAX), *peer, holdings))
-            }
+            Some(Some(holdings)) if holdings.model == model => Some((
+                cooling.contains(peer),
+                entry.rtt.unwrap_or(Duration::MAX),
+                *peer,
+                holdings,
+            )),
             _ => None,
         })
         .collect();
-    holders.sort_by_key(|(rtt, peer, _)| (*rtt, *peer));
+    holders.sort_by_key(|(cold, rtt, peer, _)| (*cold, *rtt, *peer));
     experts
         .iter()
         .map(|&expert| {
             holders
                 .iter()
-                .find(|(_, _, holdings)| {
+                .find(|(_, _, _, holdings)| {
                     holdings
                         .tramos
                         .iter()
                         .any(|t| t.layers.contains(&layer) && t.experts.contains(&expert))
                 })
-                .map(|(_, peer, _)| *peer)
+                .map(|(_, _, peer, _)| *peer)
                 .ok_or_else(|| {
                     format!(
                         "{CACHE_LOST}: no peer holds expert {expert} of layer {layer} of {model}"
@@ -1201,6 +1250,11 @@ fn check_answer(
                     out.rows,
                     out.cols,
                     out.data.len()
+                ));
+            }
+            if !out.data.iter().all(|x| x.is_finite()) {
+                return Err(format!(
+                    "expert {expert} answered values that are not finite"
                 ));
             }
             Ok(out)
@@ -1269,6 +1323,8 @@ struct ExpertLane {
     held: Shared,
     permits: Arc<Semaphore>,
     rtt: InjectedRtt,
+    /// What each peer has waiting here: capped, and served one peer at a time.
+    backlog: Backlog,
 }
 
 impl ExpertLane {
@@ -1277,16 +1333,36 @@ impl ExpertLane {
             held,
             permits: Arc::new(Semaphore::new(EXPERT_LANES)),
             rtt,
+            backlog: Backlog::default(),
         }
     }
 
-    /// Computes `request` as soon as a lane is free and answers through `reply`.
+    /// Computes `request` as soon as a lane is free and answers through `reply`,
+    /// or refuses it at once if its peer, or the node, has too much waiting. A
+    /// peer queues for the lanes one call at a time, so peers take turns.
     fn answer(&self, peer: PeerId, request: ExpertRequest, reply: oneshot::Sender<ExpertResponse>) {
+        let bytes = (request.work.iter())
+            .map(|(_, states)| activation_bytes(states))
+            .sum();
+        let ticket = match self.backlog.enter(peer, bytes) {
+            Ok(ticket) => ticket,
+            Err(why) => {
+                let _ = reply.send(Err(why));
+                return;
+            }
+        };
         let lane = self.clone();
         tokio::spawn(async move {
+            let turn = ticket.turn();
+            let Ok(_turn) = turn.acquire().await else {
+                return; // never closed
+            };
             let Ok(_permit) = lane.permits.acquire().await else {
                 return; // never closed
             };
+            if reply.is_closed() {
+                return; // nobody waits for it any more
+            }
             let held = current(&lane.held);
             let layer = request.layer;
             let result = tokio::task::spawn_blocking(move || answer_experts(&held, request)).await;
@@ -1296,6 +1372,7 @@ impl ExpertLane {
             };
             debug!(%peer, layer, ok = result.is_ok(), "experts request");
             reply_later(&lane.rtt, reply, result);
+            drop(ticket);
         });
     }
 }
@@ -1495,16 +1572,22 @@ pub(crate) async fn run_node_with_jobs(
     let remote: RemoteFor = {
         let (node, peers) = (node.clone(), peers.clone());
         let rt = tokio::runtime::Handle::current();
+        // Kept across models: a helper that misbehaves does so for any.
+        let cooling = Cooling::default();
         Box::new(move |model| {
             Arc::new(RemoteExperts {
                 node: node.clone(),
                 peers: peers.clone(),
                 rt: rt.clone(),
                 model,
+                cooling: cooling.clone(),
             })
         })
     };
     let experts = ExpertLane::new(shared.clone(), rtt.clone());
+    // What each peer has waiting of the stage work: the work loop serves it
+    // one peer at a time (`Fair`).
+    let stage_backlog = Backlog::default();
     let counters = Arc::new(Counters::default());
     lock(&peers).set_counters(counters.clone());
     let pieces = PieceLane::new(
@@ -1567,7 +1650,17 @@ pub(crate) async fn run_node_with_jobs(
         };
         lock(&peers).apply(&event);
         let job = match event {
-            NetEvent::StageRequest { request, reply, .. } => Job::Stage { request, reply },
+            NetEvent::StageRequest {
+                peer,
+                request,
+                reply,
+            } => match stage_backlog.enter(peer, activation_bytes(&request.hidden)) {
+                Ok(ticket) => stage_job(peer, request, holding(ticket, reply)),
+                Err(why) => {
+                    let _ = reply.send(Err(why));
+                    continue;
+                }
+            },
             NetEvent::ExpertRequest {
                 peer,
                 request,
@@ -1609,6 +1702,44 @@ fn counts_coordinating(fixed: bool, held: &Held) -> bool {
 /// What computes the experts a trunk lacks, for the layers of a model.
 type RemoteFor = Box<dyn Fn(Arc<str>) -> Arc<dyn ExpertCompute + Send + Sync> + Send>;
 
+/// The bytes of hidden states `states` carries, as they wait in memory.
+fn activation_bytes(states: &Activations) -> u64 {
+    (states.data.len() * size_of::<f32>()) as u64
+}
+
+/// A sender that passes its answer on to `reply` and holds `ticket` until the
+/// call is answered, dropped, or its caller stops waiting (then the work loop
+/// sees the sender closed and skips the call).
+fn holding<T: Send + 'static>(ticket: Ticket, mut reply: oneshot::Sender<T>) -> oneshot::Sender<T> {
+    let (sender, answer) = oneshot::channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            answer = answer => {
+                if let Ok(answer) = answer {
+                    let _ = reply.send(answer);
+                }
+            }
+            () = reply.closed() => {}
+        }
+        drop(ticket);
+    });
+    sender
+}
+
+/// The job of a stage call `peer` sent. The quota and the caches go to that
+/// peer, the one that really sent it: an `asker` it writes itself is not to be
+/// trusted (a fresh one per call would dodge its quota, another PC's would spend
+/// or drop that PC's). A coordinator's calls for several PCs share its quota;
+/// their random session ids keep their caches apart.
+fn stage_job(
+    peer: PeerId,
+    mut request: StageRequest,
+    reply: oneshot::Sender<StageResponse>,
+) -> Job {
+    request.asker = peer;
+    Job::Stage { request, reply }
+}
+
 /// The node's work loop: runs the stage calls one at a time, and keeps the caches
 /// within the cache memory, beside what its coordinator loaded (`loads`).
 async fn work(
@@ -1628,7 +1759,23 @@ async fn work(
     let mut status_due = Instant::now();
     sessions.set_on_gpu(held.gpu_parts());
     let mut remote = remote_for(held.model.clone());
-    while let Some(job) = queue.recv().await {
+    // Stage calls waiting, served one peer at a time; other jobs keep their place.
+    let mut waiting = Fair::default();
+    loop {
+        while let Ok(job) = queue.try_recv() {
+            let peer = match &job {
+                Job::Stage { request, .. } => Some(request.asker),
+                _ => None,
+            };
+            waiting.push(peer, job);
+        }
+        let job = match waiting.pop() {
+            Some(job) => job,
+            None => match queue.recv().await {
+                Some(job) => job,
+                None => break,
+            },
+        };
         match job {
             Job::Expire => sessions.expire(Instant::now(), SESSION_TTL),
             Job::Swap { held: new, done } => {
@@ -1705,6 +1852,8 @@ async fn work(
                 sessions.release(Instant::now());
                 let _ = reply.send(sessions.status(cache_memory));
             }
+            // Its caller gave up waiting (timed out, or went away): nobody to compute it for.
+            Job::Stage { reply, .. } if reply.is_closed() => {}
             Job::Stage { request, reply } => {
                 let (held, remote) = (held.clone(), remote.clone());
                 let mut lent = sessions.lend();
@@ -1830,12 +1979,30 @@ fn run(
             "{CACHE_LOST}: layers {asked:?} do not hold {offset} positions of this session"
         ));
     }
+    // Our clients send a prefill in chunks of `CHUNK` positions, as wide as
+    // the model: anything else is refused before it takes room.
+    let rows = request.hidden.rows as usize;
+    ensure!(
+        rows <= CHUNK,
+        "{rows} positions in one call, at most {CHUNK} are taken"
+    );
+    let cols = request.hidden.cols as usize;
+    if let Some(stage) = held.trunk.first() {
+        let width = stage.config().width_entering(asked.start);
+        ensure!(
+            cols == width,
+            "hidden states of {cols} values, layer {} takes {width}",
+            asked.start
+        );
+    }
+    let first = held.trunk.first().map_or(&Device::Cpu, Stage::device);
+    let hidden = to_tensor(request.hidden, first)?;
     // Admitted before anything is computed or touched: a refused call leaves
     // the session as it was, and starts none.
     let call = Call {
         key,
         offset,
-        rows: request.hidden.rows as usize,
+        rows,
         until: request.until as usize,
         per_position: held.cache_bytes_per_position(&parts),
         gpu_per_position: held.gpu_cache_bytes_per_position(&parts),
@@ -1848,8 +2015,6 @@ fn run(
     if offset == 0 {
         session.start_over()?;
     }
-    let first = held.trunk.first().map_or(&Device::Cpu, Stage::device);
-    let hidden = to_tensor(request.hidden, first)?;
     let forwarded = panic::catch_unwind(AssertUnwindSafe(|| {
         held.forward(hidden, offset, session, remote, &parts)
     }))
@@ -1907,7 +2072,28 @@ pub fn to_activations(t: &Tensor) -> Result<Activations> {
     })
 }
 
+/// Refuses hidden states no model computes, as a broken or hostile peer may
+/// send them: no rows, fewer or more values than `rows × cols`, or values that
+/// are not finite.
+pub(crate) fn check_activations(a: &Activations) -> Result<()> {
+    ensure!(a.rows > 0, "bad activations: no rows");
+    let values = a.rows as usize * a.cols as usize;
+    ensure!(
+        a.data.len() == values,
+        "bad activations: {} values for {}x{}",
+        a.data.len(),
+        a.rows,
+        a.cols
+    );
+    ensure!(
+        a.data.iter().all(|x| x.is_finite()),
+        "bad activations: values that are not finite"
+    );
+    Ok(())
+}
+
 pub fn to_tensor(a: Activations, device: &Device) -> Result<Tensor> {
+    check_activations(&a)?;
     let shape = (1, a.rows as usize, a.cols as usize);
     Tensor::from_vec(a.data, shape, device).map_err(|e| anyhow!("bad activations: {e}"))
 }
@@ -1924,6 +2110,7 @@ fn rows_to_activations(t: &Tensor) -> Result<Activations> {
 }
 
 fn rows_to_tensor(a: Activations, device: &Device) -> Result<Tensor> {
+    check_activations(&a)?;
     let shape = (a.rows as usize, a.cols as usize);
     Tensor::from_vec(a.data, shape, device).map_err(|e| anyhow!("bad activations: {e}"))
 }
@@ -2090,6 +2277,46 @@ pub(crate) mod tests {
         assert_eq!(sessions.taken() + sessions.gpu_taken(), reserved);
     }
 
+    /// Issue #182: a node with its whole trunk on the GPU admits a turn against the GPU's
+    /// cache memory, however small the RAM's is (its caches are not in RAM), and refuses
+    /// it once the GPU's has no room for it.
+    #[test]
+    fn a_turn_on_the_gpu_is_admitted_against_the_gpu_memory_not_the_ram() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let trunk = stage(&path, 0..TINY_LAYERS as usize, 0..TINY_EXPERTS, false);
+        let per_position = trunk.cache_bytes_per_position(0..TINY_LAYERS as usize);
+        let mut sessions = Sessions::default();
+        sessions.set_on_gpu(vec![true]);
+        let call = |session| Call {
+            key: (PeerId::random(), session, 0),
+            offset: 0,
+            rows: 5,
+            until: 2_000,
+            per_position,
+            gpu_per_position: per_position,
+            max_positions: 4096,
+        };
+        let needs = per_position * kv::capacity_bound(0, 2_000, 4096) as u64;
+        let now = Instant::now();
+        let gpu = |sessions: &mut Sessions, room: u64| {
+            let set = GpuCacheMemory {
+                target: 1_000 + room,
+                own: 1_000,
+                trim: true,
+            };
+            sessions.trim_gpu(set, now);
+        };
+        // The RAM has no room for caches at all; the GPU has just enough.
+        let no_ram = Some(0);
+        gpu(&mut sessions, needs);
+        assert!(sessions.admit(&call(1), no_ram, now).unwrap().is_some());
+        // The GPU short by a byte: refused, whatever the RAM has.
+        gpu(&mut sessions, needs - 1);
+        let refused = sessions.admit(&call(2), Some(u64::MAX), now).unwrap_err();
+        assert!(matches!(refused, Refused::Memory { .. }), "{refused}");
+    }
+
     /// The cache memory of a GPU is what its target leaves next to what the node takes
     /// there but the caches; set at every sample it never trims them, set by a shrink it
     /// does. Another process using the same GPU must not take the reserved room.
@@ -2122,6 +2349,52 @@ pub(crate) mod tests {
         sessions.get(key, cache);
         // An empty cache holds nothing, so a later position is still lost.
         assert!(is_cache_lost(&sessions.check(key, 1).unwrap_err()));
+    }
+
+    #[test]
+    fn a_stage_call_is_charged_to_the_peer_that_sent_it() {
+        let (sender, claimed) = (PeerId::random(), PeerId::random());
+        let mut request = call(0..1, 7, 0, 1);
+        request.asker = claimed;
+        let (reply, _answer) = oneshot::channel();
+        let Job::Stage { request, .. } = stage_job(sender, request, reply) else {
+            panic!("a stage call is a stage job");
+        };
+        assert_eq!(request.asker, sender);
+        assert_eq!(request.session, 7);
+    }
+
+    #[test]
+    fn before_the_memory_is_measured_a_pc_opens_only_so_many_conversations() {
+        let mut sessions = Sessions::default();
+        let now = Instant::now();
+        let (pc, other) = (PeerId::random(), PeerId::random());
+        let ask = |key: Key| Call {
+            key,
+            offset: 0,
+            rows: 1,
+            until: 0,
+            per_position: 1,
+            gpu_per_position: 0,
+            max_positions: 8,
+        };
+        for session in 0..UNMEASURED_SESSIONS as u64 {
+            sessions.admit(&ask((pc, session, 0)), None, now).unwrap();
+            sessions.get((pc, session, 0), cache);
+        }
+        let refused = sessions.admit(&ask((pc, 99, 0)), None, now).unwrap_err();
+        assert!(matches!(refused, Refused::Quota { .. }), "{refused:?}");
+        // Its open conversations go on, another visit of one of them too, and
+        // another PC is not held back.
+        assert!(sessions.admit(&ask((pc, 3, 0)), None, now).is_ok());
+        assert!(sessions.admit(&ask((pc, 3, 1)), None, now).is_ok());
+        assert!(sessions.admit(&ask((other, 99, 0)), None, now).is_ok());
+        // Once measured, the admission policy decides instead.
+        assert!(
+            sessions
+                .admit(&ask((pc, 99, 0)), Some(1 << 30), now)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -2221,7 +2494,8 @@ pub(crate) mod tests {
             answer.await.unwrap()
         }
 
-        /// `n` positions of session `session` of `peer` at `offset`.
+        /// `n` positions of session `session` of `peer` at `offset`, in calls
+        /// of at most `CHUNK` positions as a client makes them: the last answer.
         pub(crate) async fn ask(
             &self,
             peer: PeerId,
@@ -2229,8 +2503,13 @@ pub(crate) mod tests {
             offset: u32,
             n: usize,
         ) -> StageResponse {
-            self.stage(peer, request(session, offset, hidden(n, session)))
-                .await
+            let mut answer = Err("no positions asked for".to_string());
+            for at in (0..n).step_by(CHUNK) {
+                let rows = hidden((n - at).min(CHUNK), session);
+                let request = request(session, offset + at as u32, rows);
+                answer = Ok(self.stage(peer, request).await?);
+            }
+            answer
         }
 
         async fn swap(&self, held: Held) {
@@ -2308,6 +2587,81 @@ pub(crate) mod tests {
         *lock(&layers) = 0..1;
         assert!(is_cache_lost(&ask(1, 4, 1).await.unwrap_err()));
         ask(3, 0, 2).await.unwrap();
+    }
+
+    /// A call of no positions, of more than a prefill chunk, of another width or
+    /// with values no model computes is refused, and starts no session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stage_call_with_hostile_hidden_states_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let worker = Worker::spawn(Held::trunk(stage(&path, 0..1, 0..TINY_EXPERTS, false)));
+        let peer = PeerId::from_bytes(&[0, 2, 1, 1]).unwrap();
+        let mut odd = hidden(2, 1);
+        odd.data[1] = f32::NAN;
+        let narrow = rows_to_activations(&rows(2, TINY_HIDDEN - 1, 1)).unwrap();
+        for bad in [hidden(0, 1), hidden(CHUNK + 1, 1), narrow, odd] {
+            let shape = (bad.rows, bad.cols);
+            let answer = worker.stage(peer, request_for(0..1, 1, 0, bad)).await;
+            assert!(answer.is_err(), "{shape:?}");
+        }
+        assert_eq!(worker.caches().await.conversations, 0);
+        worker
+            .stage(peer, request_for(0..1, 1, 0, hidden(2, 1)))
+            .await
+            .unwrap();
+    }
+
+    /// A peer with many calls waiting does not keep another's waiting behind
+    /// them all: the work loop serves the waiting calls one peer at a time.
+    #[tokio::test]
+    async fn peers_with_calls_waiting_take_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let worker = Worker::spawn(Held::trunk(stage(&path, 0..1, 0..TINY_EXPERTS, false)));
+        let (flood, other) = (PeerId::random(), PeerId::random());
+        // Everything is sent before the work loop first runs (one thread).
+        let mut answers = Vec::new();
+        for (who, session) in [(flood, 1), (flood, 2), (flood, 3), (flood, 4), (other, 5)] {
+            let mut request = request_for(0..1, session, 0, hidden(2, session));
+            request.asker = who;
+            let (reply, answer) = oneshot::channel();
+            worker.jobs.send(Job::Stage { request, reply }).unwrap();
+            answers.push((session, answer));
+        }
+        let order = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let done: Vec<_> = (answers.into_iter())
+            .map(|(session, answer)| {
+                let order = order.clone();
+                tokio::spawn(async move {
+                    answer.await.unwrap().unwrap();
+                    lock(&order).push(session);
+                })
+            })
+            .collect();
+        for task in done {
+            task.await.unwrap();
+        }
+        let order = lock(&order).clone();
+        let other_at = order.iter().position(|s| *s == 5).unwrap();
+        assert!(
+            other_at <= 1,
+            "the other peer waited behind the flood: {order:?}"
+        );
+    }
+
+    /// A call whose caller stopped waiting before its turn came is not computed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_nobody_waits_for_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let worker = Worker::spawn(Held::trunk(stage(&path, 0..1, 0..TINY_EXPERTS, false)));
+        let mut request = request_for(0..1, 1, 0, hidden(2, 1));
+        request.asker = PeerId::from_bytes(&[0, 2, 1, 1]).unwrap();
+        let (reply, answer) = oneshot::channel();
+        drop(answer);
+        worker.jobs.send(Job::Stage { request, reply }).unwrap();
+        assert_eq!(worker.caches().await.conversations, 0);
     }
 
     /// A client that still believes what the node held before a swap gets
@@ -3977,14 +4331,22 @@ pub(crate) mod tests {
         announce(&mut table, empty, m, vec![]);
         rtt(&mut table, empty, 1);
 
-        let choose =
-            |table: &PeerTable, layer, experts: &[u32]| choose_helpers(table, m, layer, experts);
+        let cooling = Cooling::default();
+        let choose = |table: &PeerTable, layer, experts: &[u32]| {
+            choose_helpers(table, &cooling, m, layer, experts)
+        };
         assert_eq!(choose(&table, 3, &[70, 10, 97]), Ok(vec![near, far, far]));
         // `near` holds its experts for layers 0..24 only.
         assert_eq!(choose(&table, 30, &[70]), Ok(vec![far]));
         let err = choose(&table, 3, &[10, 128]).unwrap_err();
         assert!(is_cache_lost(&err), "{err}");
         assert!(err.contains("128"), "{err}");
+
+        // A cooled helper is asked only for what no other peer holds.
+        cooling.cool(near);
+        assert_eq!(choose(&table, 3, &[70, 10]), Ok(vec![far, far]));
+        cooling.cool(far);
+        assert_eq!(choose(&table, 3, &[70, 97]), Ok(vec![near, unmeasured]));
 
         // Once `far` is gone, a peer with no round trip measured yet will do,
         // and what only `far` held is lost.
@@ -4022,6 +4384,32 @@ pub(crate) mod tests {
         let mut short = matrix(3, 4);
         short.data.pop();
         assert!(refused(vec![(5, matrix(2, 4)), (1, short)]));
+        // Values no expert computes.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut odd = matrix(3, 4);
+            odd.data[7] = bad;
+            assert!(refused(vec![(5, matrix(2, 4)), (1, odd)]));
+        }
+    }
+
+    #[test]
+    fn hidden_states_with_no_rows_or_odd_values_are_refused() {
+        let device = Device::Cpu;
+        assert!(to_tensor(matrix(2, 4), &device).is_ok());
+        assert!(rows_to_tensor(matrix(2, 4), &device).is_ok());
+        let mut odd = vec![matrix(0, 4)];
+        for bad in [f32::NAN, f32::INFINITY] {
+            let mut m = matrix(2, 4);
+            m.data[3] = bad;
+            odd.push(m);
+        }
+        let mut short = matrix(2, 4);
+        short.data.pop();
+        odd.push(short);
+        for a in odd {
+            assert!(to_tensor(a.clone(), &device).is_err(), "{a:?}");
+            assert!(rows_to_tensor(a.clone(), &device).is_err(), "{a:?}");
+        }
     }
 
     // ---- The tiny MoE model: a node's work, in process ----
@@ -4401,6 +4789,7 @@ pub(crate) mod tests {
             peers: Arc::new(Mutex::new(table)),
             rt: tokio::runtime::Handle::current(),
             model: TINY.into(),
+            cooling: Cooling::default(),
         }
     }
 
@@ -4446,12 +4835,35 @@ pub(crate) mod tests {
         let alone = Arc::new(tokio::sync::Barrier::new(1));
         let (a, a_addr) = fake_helper(reversed, alone).await;
         let remote = remote_over(&[(a, a_addr, tramo(0..2, false, 0..8))]).await;
+        let cooling = remote.cooling.clone();
         let work = vec![(0, rows(1, 8, 1)), (1, rows(1, 8, 2))];
         let err = tokio::task::spawn_blocking(move || remote.compute(0, work))
             .await
             .unwrap()
             .unwrap_err();
         assert!(is_cache_lost(&format!("{err:#}")), "{err:#}");
+        assert!(
+            cooling.contains(&a),
+            "a helper that lies is asked last for a while"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_helper_still_answers_but_goes_last() {
+        fn slow(request: ExpertRequest) -> ExpertResponse {
+            std::thread::sleep(SLOW_HELPER * 2);
+            Ok(request.work)
+        }
+        let alone = Arc::new(tokio::sync::Barrier::new(1));
+        let (a, a_addr) = fake_helper(slow, alone).await;
+        let remote = remote_over(&[(a, a_addr, tramo(0..2, false, 0..8))]).await;
+        let cooling = remote.cooling.clone();
+        let work = vec![(0, rows(1, 8, 1))];
+        let out = tokio::task::spawn_blocking(move || remote.compute(0, work))
+            .await
+            .unwrap();
+        assert!(out.is_ok(), "its answer is still used");
+        assert!(cooling.contains(&a));
     }
 
     /// The MTP layer of the tiny MLA model (its block `TINY_LAYERS`), read

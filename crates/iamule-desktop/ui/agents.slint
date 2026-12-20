@@ -1,4 +1,4 @@
-﻿import { Button, ComboBox, ScrollView } from "std-widgets.slint";
+import { Button, ComboBox, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 // One entry of the agents list. `key` is what a click selects: the agent id, or
@@ -95,8 +95,8 @@ export component CopyField inherits Rectangle {
             }
         }
         Button {
-            text: "Copiar";
-            accessible-label: "Copiar " + root.label;
+            text: @tr("Copy");
+            accessible-label: @tr("Copy {}", root.label);
             clicked => {
                 field.select-all();
                 field.copy();
@@ -148,7 +148,7 @@ export component Confirm inherits Rectangle {
                 spacing: Theme.space-m;
                 alignment: end;
                 Button {
-                    text: "Cancelar";
+                    text: @tr("Cancel");
                     clicked => {
                         root.cancelled();
                     }
@@ -189,7 +189,7 @@ export component AgentDetail inherits Rectangle {
     property <bool> confirm-opencode;
 
     function format-label(kind: int) -> string {
-        kind == 0 ? "OpenCode" : kind == 1 ? "Continue" : "Genérico"
+        kind == 0 ? "OpenCode" : kind == 1 ? "Continue" : @tr("Generic")
     }
 
     HorizontalLayout {
@@ -197,6 +197,8 @@ export component AgentDetail inherits Rectangle {
         ScrollView {
             horizontal-stretch: 1;
             VerticalLayout {
+                // Room for the scrollbar, so it never covers the content.
+                padding-right: Theme.scrollbar;
                 spacing: Theme.space-m;
                 alignment: start;
                 if root.notice != "": Rectangle {
@@ -226,14 +228,14 @@ export component AgentDetail inherits Rectangle {
                     HorizontalLayout {
                         spacing: Theme.space-m;
                         Text {
-                            text: "Modelo";
+                            text: @tr("Model");
                             color: Theme.muted;
                             vertical-alignment: center;
                         }
                         ComboBox {
                             model: root.model-options;
                             current-index <=> root.model-index;
-                            accessible-label: "Modelo del agente";
+                            accessible-label: @tr("Agent model");
                             selected(value) => {
                                 root.model-chosen(root.selected-agent, value);
                             }
@@ -242,7 +244,7 @@ export component AgentDetail inherits Rectangle {
                             horizontal-stretch: 1;
                         }
                         Button {
-                            text: "Quitar acceso";
+                            text: @tr("Remove access");
                             clicked => {
                                 root.confirm-revoke = true;
                             }
@@ -255,20 +257,20 @@ export component AgentDetail inherits Rectangle {
                             padding: Theme.space-m;
                             spacing: Theme.space-s;
                             Text {
-                                text: "Conexión";
+                                text: @tr("Connection");
                                 color: Theme.text;
                                 font-weight: 700;
                             }
                             CopyField {
-                                label: "Dirección";
+                                label: @tr("Address");
                                 value: root.base-url;
                             }
                             CopyField {
-                                label: "Clave";
+                                label: @tr("Key");
                                 value: root.key;
                             }
                             CopyField {
-                                label: "Modelo";
+                                label: @tr("Model");
                                 value: "iamule/auto";
                             }
                             HorizontalLayout {
@@ -276,7 +278,7 @@ export component AgentDetail inherits Rectangle {
                                 for kind in [0, 1, 2]: Button {
                                     text: root.format-label(kind);
                                     primary: root.config-kind == kind;
-                                    accessible-label: "Formato " + root.format-label(kind);
+                                    accessible-label: @tr("Format {}", root.format-label(kind));
                                     clicked => {
                                         root.config-kind = kind;
                                         root.config-kind-chosen(kind);
@@ -286,14 +288,14 @@ export component AgentDetail inherits Rectangle {
                             HorizontalLayout {
                                 spacing: Theme.space-s;
                                 Button {
-                                    text: "Copiar configuración";
+                                    text: @tr("Copy configuration");
                                     clicked => {
                                         cfg.select-all();
                                         cfg.copy();
                                     }
                                 }
                                 Button {
-                                    text: "Configurar OpenCode por mí";
+                                    text: @tr("Set up OpenCode for me");
                                     clicked => {
                                         root.confirm-opencode = true;
                                     }
@@ -305,7 +307,7 @@ export component AgentDetail inherits Rectangle {
                                 border-width: 1px;
                                 border-color: Theme.border;
                                 accessible-role: text-input;
-                                accessible-label: "Configuración";
+                                accessible-label: @tr("Configuration");
                                 accessible-value: root.config-text;
                                 VerticalLayout {
                                     padding: Theme.space-s;
@@ -325,12 +327,12 @@ export component AgentDetail inherits Rectangle {
                 if root.selected-agent != "": VerticalLayout {
                     spacing: Theme.space-s;
                     Text {
-                        text: "Actividad";
+                        text: @tr("Activity");
                         color: Theme.text;
                         font-weight: 700;
                     }
                     if root.activity.length == 0: Text {
-                        text: "Sin actividad todavía.";
+                        text: @tr("No activity yet.");
                         color: Theme.muted;
                     }
                     for entry in root.activity: Rectangle {
@@ -352,7 +354,7 @@ export component AgentDetail inherits Rectangle {
                                     horizontal-stretch: 1;
                                 }
                                 Text {
-                                    text: entry.tokens + " tokens";
+                                    text: @tr("{} tokens", entry.tokens);
                                     color: Theme.text;
                                 }
                                 Text {
@@ -362,7 +364,7 @@ export component AgentDetail inherits Rectangle {
                                     horizontal-alignment: right;
                                 }
                                 Text {
-                                    text: entry.nodes + (entry.nodes == "1" ? " nodo" : " nodos");
+                                    text: @tr("{n} node" | "{n} nodes" % entry.nodes.to-float());
                                     color: Theme.muted;
                                     min-width: 60px;
                                     horizontal-alignment: right;
@@ -383,9 +385,9 @@ export component AgentDetail inherits Rectangle {
 
     for row in root.agents: VerticalLayout {
         if root.confirm-revoke && row.key == root.selected-agent: Confirm {
-            question: "¿Quitar el acceso a " + row.name + "?";
-            detail: "Su clave dejará de funcionar. El agente sigue en la lista como «Sin acceso».";
-            yes: "Confirmar quitar acceso";
+            question: @tr("Remove access for {}?", row.name);
+            detail: @tr("Its key will stop working. The agent stays in the list as “No access”.");
+            yes: @tr("Confirm remove access");
             confirmed => {
                 root.confirm-revoke = false;
                 root.revoke(row.key);
@@ -396,9 +398,9 @@ export component AgentDetail inherits Rectangle {
         }
     }
     if root.confirm-opencode: Confirm {
-        question: "Configurar OpenCode";
-        detail: "Se escribirá " + root.opencode-path + ". Si ya existe, se guarda una copia.";
-        yes: "Escribir";
+        question: @tr("Set up OpenCode");
+        detail: @tr("{} will be written. If it already exists, a copy is kept.", root.opencode-path);
+        yes: @tr("Write");
         confirmed => {
             root.confirm-opencode = false;
             root.opencode-configure();
@@ -430,13 +432,13 @@ export component NamingDialog inherits Rectangle {
             padding: Theme.space-xl;
             spacing: Theme.space-m;
             Text {
-                text: "Nuevo agente";
+                text: @tr("New agent");
                 color: Theme.text;
                 font-size: Theme.font-title;
                 font-weight: 700;
             }
             NameInput {
-                label: "Nombre del agente";
+                label: @tr("Agent name");
                 text <=> root.typed-name;
                 init => {
                     self.focus-input();
@@ -449,13 +451,13 @@ export component NamingDialog inherits Rectangle {
                 spacing: Theme.space-m;
                 alignment: end;
                 Button {
-                    text: "Cancelar";
+                    text: @tr("Cancel");
                     clicked => {
                         root.cancelled();
                     }
                 }
                 Button {
-                    text: "Crear";
+                    text: @tr("Create");
                     primary: true;
                     clicked => {
                         if root.typed-name != "" {

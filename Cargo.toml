@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/dromeraarenas/iamule"
@@ -12,5 +12,10 @@ repository = "https://github.com/dromeraarenas/iamule"
 # candle-core 0.11.1 as published, but for one line: it asks cudarc for `dynamic-loading`
 # instead of `dynamic-linking`, so a build with the `cuda` feature loads the CUDA DLLs on
 # first use and starts on a PC without them.
+#
+# i-slint-backend-winit 1.17.1 as published, but with the dead-key fix of Slint 1.19.1 (see
+# vendor/i-slint-backend-winit/event_loop.rs): on Windows, dead key + e typed an accent and then e.
+# Slint 1.19 itself cannot be used yet: it conflicts with libp2p-swarm's `js-sys` pin.
 [patch.crates-io]
 candle-core = { path = "vendor/candle-core" }
+i-slint-backend-winit = { path = "vendor/i-slint-backend-winit" }

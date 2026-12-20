@@ -1,4 +1,4 @@
-﻿import { ScrollView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 // A list of `name: value` rows, for the screens that only read.
@@ -29,6 +29,8 @@ export component KeyValueList inherits Rectangle {
         ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
+                // Room for the scrollbar, so it never covers the content.
+                padding-right: Theme.scrollbar;
                 alignment: start;
                 spacing: Theme.space-m;
                 for row in root.rows: Rectangle {

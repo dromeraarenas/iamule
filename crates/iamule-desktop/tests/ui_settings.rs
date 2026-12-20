@@ -9,12 +9,14 @@ use slint::ComponentHandle;
 
 fn window() -> AppWindow {
     i_slint_backend_testing::init_no_event_loop();
+    // The strings these tests look for are Spanish.
+    iamule_desktop::i18n::select("es");
     let window = AppWindow::new().expect("the window is built");
     window.set_page(Page::Settings);
-    // Tall enough for the five cards: the testing backend hides what the ScrollView clips.
+    // Tall enough for the six cards: the testing backend hides what the ScrollView clips.
     window
         .window()
-        .set_size(slint::PhysicalSize::new(1100, 1000));
+        .set_size(slint::PhysicalSize::new(1100, 1400));
     window
 }
 
@@ -52,7 +54,7 @@ fn calls() -> Rc<RefCell<Vec<String>>> {
 }
 
 #[test]
-fn the_settings_page_lists_the_six_settings() {
+fn the_settings_page_lists_its_settings() {
     let window = window();
     find(&window, "Conectar a internet");
     find(&window, "Compartir mi GPU y memoria");
@@ -60,6 +62,8 @@ fn the_settings_page_lists_the_six_settings() {
     find(&window, "Solo agentes con clave");
     find(&window, "Tema");
     find(&window, "Carpeta de modelos");
+    find(&window, "Decir al modelo el hardware de este equipo");
+    find(&window, "Buscar en internet desde el chat");
     assert!(missing(&window, "Llegará en una próxima versión."));
 }
 
@@ -130,6 +134,52 @@ fn the_tray_switch_fires_its_callback() {
     });
     click(&window, "Seguir en la bandeja al cerrar");
     assert_eq!(called.get(), Some(false));
+}
+
+#[test]
+fn the_hardware_switch_is_off_by_default_and_fires_its_callback() {
+    let window = window();
+    let label = "Decir al modelo el hardware de este equipo";
+    assert_eq!(find(&window, label).accessible_checked(), Some(false));
+    let called = Rc::new(Cell::new(None));
+    window.on_hardware_toggled({
+        let called = called.clone();
+        move |on| called.set(Some(on))
+    });
+    click(&window, label);
+    assert_eq!(called.get(), Some(true));
+}
+
+#[test]
+fn the_web_search_switch_is_off_by_default_says_where_searches_go_and_fires_its_callback() {
+    let window = window();
+    assert!(!window.get_web_search());
+    let hint = "Las búsquedas salen de este equipo hacia el buscador elegido (DuckDuckGo, o tu instancia SearXNG). Apagado por defecto; vale para los chats nuevos.";
+    assert!(!missing(&window, hint));
+    let seen = calls();
+    window.on_search_toggled({
+        let seen = seen.clone();
+        move |on| seen.borrow_mut().push(on.to_string())
+    });
+    click(&window, "Buscar en internet desde el chat");
+    assert_eq!(*seen.borrow(), ["true"]);
+    assert!(
+        !window.get_web_search(),
+        "the switch shows what is saved, not the click"
+    );
+}
+
+#[test]
+fn the_searxng_field_sends_what_was_typed() {
+    let window = window();
+    let seen = calls();
+    window.on_searxng_chosen({
+        let seen = seen.clone();
+        move |url| seen.borrow_mut().push(url.to_string())
+    });
+    window.set_searxng_text("https://searx.example.org".into());
+    click(&window, "Guardar instancia SearXNG");
+    assert_eq!(*seen.borrow(), ["https://searx.example.org"]);
 }
 
 #[test]
@@ -245,6 +295,55 @@ fn choosing_a_theme_sends_its_name_and_the_selector_follows_the_theme() {
     );
 }
 
+/// What Rust gives the selector: the system choice, then each language by its own name.
+fn offer_languages(window: &AppWindow) {
+    let options = iamule_desktop::settings::language_options();
+    let names: Vec<slint::SharedString> = options.iter().map(|(_, name)| name.into()).collect();
+    let codes: Vec<slint::SharedString> = options.iter().map(|(code, _)| code.into()).collect();
+    window.set_language_names(slint::ModelRc::new(slint::VecModel::from(names)));
+    window.set_language_codes(slint::ModelRc::new(slint::VecModel::from(codes)));
+}
+
+#[test]
+fn the_language_selector_lists_system_english_and_spanish() {
+    let window = window();
+    offer_languages(&window);
+    find(&window, "Idioma");
+    window.set_language_index(0);
+    assert_eq!(
+        find(&window, "Idioma").accessible_value().as_deref(),
+        Some("Del sistema")
+    );
+    for (index, name) in [(1, "English"), (2, "Español")] {
+        window.set_language_index(index);
+        assert_eq!(
+            find(&window, "Idioma").accessible_value().as_deref(),
+            Some(name)
+        );
+    }
+}
+
+#[test]
+fn choosing_a_language_by_name_is_sent_and_the_selector_follows_it() {
+    let window = window();
+    offer_languages(&window);
+    let languages = calls();
+    window.on_language_named({
+        let languages = languages.clone();
+        move |name| languages.borrow_mut().push(name.to_string())
+    });
+    find(&window, "Idioma").set_accessible_value("English");
+    assert_eq!(languages.borrow().as_slice(), &["English"]);
+    find(&window, "Idioma").set_accessible_value("Del sistema");
+    assert_eq!(languages.borrow().as_slice(), &["English", "Del sistema"]);
+
+    window.set_language_index(2);
+    assert_eq!(
+        find(&window, "Idioma").accessible_value().as_deref(),
+        Some("Español")
+    );
+}
+
 #[test]
 fn the_folder_is_shown_and_a_new_one_is_sent() {
     let window = window();
@@ -326,7 +425,7 @@ fn the_settings_notice_is_shown_when_there_is_one() {
     find(&window, text);
 }
 
-const SECTIONS: [(&str, &[&str]); 5] = [
+const SECTIONS: [(&str, &[&str]); 6] = [
     ("Sección Apariencia", &["Tema"]),
     (
         "Sección Red",
@@ -334,11 +433,15 @@ const SECTIONS: [(&str, &[&str]); 5] = [
     ),
     ("Sección Modelos y carpetas", &["Carpeta de modelos"]),
     ("Sección Rendimiento y GPU", &["Compartir mi GPU y memoria"]),
+    (
+        "Sección Memoria",
+        &["RAM para IAMule", "Memoria de la GPU para IAMule"],
+    ),
     ("Sección Avanzado", &["Seguir en la bandeja al cerrar"]),
 ];
 
 #[test]
-fn the_settings_are_grouped_in_five_titled_sections_in_order() {
+fn the_settings_are_grouped_in_six_titled_sections_in_order() {
     let window = window();
     let mut previous_bottom = 0.0;
     for (section, settings) in SECTIONS {
@@ -366,4 +469,58 @@ fn the_network_section_does_not_shadow_the_sidebar_entry() {
     assert_eq!(named.len(), 1, "only the sidebar button is called Red");
     named[0].invoke_accessible_default_action();
     assert_eq!(window.get_page(), Page::Network);
+}
+
+#[test]
+fn the_memory_sliders_show_the_saved_shares_and_save_both() {
+    let window = window();
+    let ram = find(&window, "RAM para IAMule");
+    let gpu = find(&window, "Memoria de la GPU para IAMule");
+    assert_eq!(ram.accessible_value().as_deref(), Some("70"));
+    assert_eq!(gpu.accessible_value().as_deref(), Some("90"));
+    find(&window, "70 %");
+    find(&window, "90 %");
+    let saved = calls();
+    window.on_memory_shares_chosen({
+        let saved = saved.clone();
+        move |ram, gpu| saved.borrow_mut().push(format!("{ram} {gpu}"))
+    });
+    // Nothing to save until a slider moves.
+    let save = "Guardar el reparto de memoria";
+    assert_eq!(find(&window, save).accessible_enabled(), Some(false));
+    find(&window, "RAM para IAMule").set_accessible_value("55");
+    assert_eq!(find(&window, save).accessible_enabled(), Some(true));
+    find(&window, "55 %");
+    click(&window, "Guardar el reparto de memoria");
+    assert_eq!(*saved.borrow(), ["55 90"]);
+    // What the window saves comes back as the shown share.
+    window.set_ram_share(55);
+    window.set_gpu_share(80);
+    assert_eq!(
+        find(&window, "RAM para IAMule")
+            .accessible_value()
+            .as_deref(),
+        Some("55")
+    );
+    assert_eq!(
+        find(&window, "Memoria de la GPU para IAMule")
+            .accessible_value()
+            .as_deref(),
+        Some("80")
+    );
+}
+
+#[test]
+fn a_share_fixed_by_a_variable_says_so_in_place_of_its_hint() {
+    let window = window();
+    let shown = |label: &str| ElementHandle::find_by_accessible_label(&window, label).count();
+    let fixed = "La variable IAMULE_GPU_SHARE fija este reparto.";
+    let hint = "Parte de la memoria libre (más la que IAMule ya usa) que puede tomar el nodo.";
+    assert_eq!(shown(fixed), 0);
+    let hints = shown(hint);
+    assert!(hints > 0);
+    window.set_gpu_share_fixed(fixed.into());
+    assert!(shown(fixed) > 0, "the notice is shown");
+    assert!(shown(hint) < hints, "in place of the GPU hint");
+    assert!(shown(hint) > 0, "the RAM hint stays");
 }

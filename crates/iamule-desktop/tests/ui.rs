@@ -5,12 +5,12 @@ use std::rc::Rc;
 
 use i_slint_backend_testing::ElementHandle;
 use iamule_desktop::agents::{ActivityReply, AgentsReply, Entry};
-use iamule_desktop::bridge::{Models, NO_DATA};
+use iamule_desktop::bridge::{Models, no_data};
 use iamule_desktop::chat::Event;
 use iamule_desktop::chats::{ChatStore, Usage};
 use iamule_desktop::client::Fetch;
 use iamule_desktop::library::Library;
-use iamule_desktop::session::ChatSession;
+use iamule_desktop::session::{ChatSession, loading};
 use iamule_desktop::status::Status;
 use iamule_desktop::{AppWindow, Page, Theme};
 use slint::{ComponentHandle, Model};
@@ -20,7 +20,15 @@ const LIBRARY: &str = include_str!("fixtures/library.json");
 
 fn window() -> AppWindow {
     i_slint_backend_testing::init_no_event_loop();
+    // The strings these tests look for are Spanish.
+    iamule_desktop::i18n::select("es");
     AppWindow::new().expect("the window is built")
+}
+
+/// A chat session whose notices are in Spanish, as the window's texts are.
+fn spanish_session(store: ChatStore) -> ChatSession {
+    iamule_desktop::i18n::select("es");
+    ChatSession::new(store, 1_765_000_000_000)
 }
 
 fn attach(window: &AppWindow) -> Models {
@@ -499,7 +507,7 @@ fn with_the_api_down_the_page_says_there_is_no_data() {
     let window = window();
     let models = attach(&window);
     models.show(&window, &Fetch::Down);
-    assert_eq!(window.get_data_state(), NO_DATA);
+    assert_eq!(window.get_data_state(), no_data());
     assert_eq!(window.get_peers().row_count(), 0);
 }
 
@@ -837,7 +845,7 @@ fn showing_the_same_agents_again_keeps_the_selection_and_the_rows() {
 fn session_answered() -> (tempfile::TempDir, ChatSession) {
     let dir = tempfile::tempdir().unwrap();
     let store = ChatStore::beside(&dir.path().join("identity.key"));
-    let mut session = ChatSession::new(store, 1_765_000_000_000);
+    let mut session = spanish_session(store);
     let (generation, _) = session.send("hola", 1_765_000_000).unwrap();
     for event in [
         Event::Model("qwen3-4b".into()),
@@ -958,6 +966,208 @@ fn while_answering_the_button_stops() {
 }
 
 #[test]
+fn a_question_at_startup_shows_that_the_model_is_loading() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChatStore::beside(&dir.path().join("identity.key"));
+    let mut session = spanish_session(store);
+    session.set_warming(true);
+    let (generation, _) = session.send("hola", 1_765_000_000).unwrap();
+    let why = "the API is still starting; try again shortly";
+    session.on_event(generation, Event::Failed(why.into()), 1_765_000_001);
+    let (window, _models) = home_shown(&session);
+    find(&window, &loading());
+    find(&window, "Detener");
+    assert!(missing(&window, "Enviar"));
+}
+
+#[test]
+fn a_failed_question_shows_why_and_retry_fires_chat_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChatStore::beside(&dir.path().join("identity.key"));
+    let mut session = spanish_session(store);
+    let (generation, _) = session.send("hola", 1_765_000_000).unwrap();
+    let why = Event::Failed("the answer was cut off".into());
+    session.on_event(generation, why, 1_765_000_001);
+    let (window, _models) = home_shown(&session);
+    find(&window, "No se pudo responder: La respuesta se cortó");
+    let retries = counter();
+    window.on_chat_retry({
+        let retries = retries.clone();
+        move || retries.set(retries.get() + 1)
+    });
+    click(&window, "Reintentar");
+    assert_eq!(retries.get(), 1);
+}
+
+#[test]
+fn a_good_chat_has_no_retry() {
+    let (_dir, session) = session_answered();
+    let (window, _models) = home_shown(&session);
+    assert!(missing(&window, "Reintentar"));
+}
+
+#[test]
+fn every_message_has_a_copy_button_and_the_chat_one_copies_it_all() {
+    let (dir, session) = session_answered();
+    let (window, models) = home_shown(&session);
+    let copies = ElementHandle::find_by_accessible_label(&window, "Copiar mensaje").count();
+    assert_eq!(copies, 2, "one per message");
+    find(&window, "Copiar chat");
+
+    let store = ChatStore::beside(&dir.path().join("other.key"));
+    let empty = spanish_session(store);
+    models.show_chat(&window, &empty, Some(&fixture()), NOW);
+    assert!(missing(&window, "Copiar chat"));
+}
+
+#[test]
+fn the_copy_buttons_work_and_the_transcript_is_the_whole_chat() {
+    // The test backend does not route a keyboard paste to a text field, so what lands on
+    // the clipboard is checked by the E2E script (`Get-Clipboard`, `test-161.ps1`).
+    let (_dir, session) = session_answered();
+    let (window, _models) = home_shown(&session);
+    click(&window, "Copiar mensaje");
+    click(&window, "Copiar chat");
+    assert_eq!(
+        window.get_chat_transcript(),
+        "Tú:\nhola\n\nqwen3-4b:\nMadrid"
+    );
+}
+
+#[test]
+fn my_messages_end_before_the_scrollbar() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChatStore::beside(&dir.path().join("identity.key"));
+    let mut session = spanish_session(store);
+    for n in 0..15 {
+        let text = if n == 0 {
+            "x".repeat(300)
+        } else {
+            format!("pregunta {n}")
+        };
+        let (generation, _) = session.send(&text, 1_765_000_000 + n).unwrap();
+        for event in [Event::Text(format!("respuesta {n}")), Event::Done] {
+            session.on_event(generation, event, 1_765_000_001 + n);
+        }
+    }
+    let (window, _models) = home_shown(&session);
+    let theme = window.global::<Theme>();
+    let list = ElementHandle::find_by_element_id(&window, "ChatPanel::list")
+        .next()
+        .expect("the message list");
+    let right = list.absolute_position().x + list.size().width - theme.get_scrollbar();
+    for n in [0, 1] {
+        let label = if n == 0 {
+            "x".repeat(300)
+        } else {
+            format!("pregunta {n}")
+        };
+        let bubble = find(&window, &label);
+        let end = bubble.absolute_position().x + bubble.size().width;
+        assert!(
+            end <= right + 0.5,
+            "{label:.12}: ends at {end}, the bar starts at {right}"
+        );
+        assert!(bubble.size().width <= theme.get_bubble_width() + 0.5);
+    }
+}
+
+/// A session whose only answer is `answer`, to the person's `question`.
+fn session_with(question: &str, answer: &str) -> (tempfile::TempDir, ChatSession) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChatStore::beside(&dir.path().join("identity.key"));
+    let mut session = spanish_session(store);
+    let (generation, _) = session.send(question, 1_765_000_000).unwrap();
+    for event in [Event::Text(answer.into()), Event::Done] {
+        session.on_event(generation, event, 1_765_000_001);
+    }
+    (dir, session)
+}
+
+#[test]
+fn a_search_row_says_what_was_searched_and_unfolds_its_sources() {
+    use iamule_desktop::chats::Source;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ChatStore::beside(&dir.path().join("identity.key"));
+    let mut session = spanish_session(store);
+    session.set_system(iamule_desktop::chat::system_prompt(None, None, true));
+    session.set_search(true);
+    let (generation, _) = session.send("noticias", 1_765_000_000).unwrap();
+    let call = iamule_desktop::search::call_text("noticias hoy");
+    for event in [Event::Text(call), Event::Done] {
+        session.on_event(generation, event, 1_765_000_001);
+    }
+    session.due_search().unwrap();
+    let found = vec![Source {
+        title: "A".into(),
+        url: "https://example.org/a".into(),
+        snippet: "s".into(),
+    }];
+    session
+        .on_search(generation, Ok(found), 1_765_000_002)
+        .unwrap();
+    let (window, _models) = home_shown(&session);
+    // 1. The row names the search, and has no "Copiar mensaje" of its own.
+    find(&window, "Buscado: noticias hoy");
+    let copies = ElementHandle::find_by_accessible_label(&window, "Copiar mensaje").count();
+    assert_eq!(copies, 1, "only the question has its copy button");
+    // 2. The source is hidden until the row is clicked.
+    let source = "- [A](https://example.org/a)";
+    assert!(missing(&window, source));
+    click(&window, "Buscado: noticias hoy");
+    find(&window, source);
+}
+
+#[test]
+fn an_answer_with_markdown_is_drawn_without_its_markers() {
+    let answer = "# Título\nTexto con **negrita**\n- uno\n```rust\nfn main() {}\n```";
+    let (_dir, session) = session_with("hola", answer);
+    let (window, _models) = home_shown(&session);
+    find(&window, "Título");
+    find(&window, "Copiar código");
+    assert_eq!(
+        find(&window, "Código").accessible_value().as_deref(),
+        Some("fn main() {}")
+    );
+    let drawn: Vec<String> = ElementHandle::find_by_element_type_name(&window, "Text")
+        .chain(ElementHandle::find_by_element_type_name(
+            &window,
+            "TextInput",
+        ))
+        .filter_map(|e| e.accessible_value().or_else(|| e.accessible_label()))
+        .map(|s| s.to_string())
+        .collect();
+    for text in &drawn {
+        assert!(!text.contains("```") && !text.starts_with("# "), "{text}");
+    }
+    assert_eq!(
+        window
+            .get_chat_messages()
+            .row_data(1)
+            .unwrap()
+            .blocks
+            .row_count(),
+        3
+    );
+}
+
+#[test]
+fn the_person_s_own_message_is_shown_as_typed() {
+    let (_dir, session) = session_with("**x**", "ok");
+    let (window, _models) = home_shown(&session);
+    find(&window, "**x**");
+    assert_eq!(
+        window
+            .get_chat_messages()
+            .row_data(0)
+            .unwrap()
+            .blocks
+            .row_count(),
+        0
+    );
+}
+
+#[test]
 fn the_chat_shows_its_messages_the_model_and_the_context() {
     let (_dir, session) = session_answered();
     let (window, _models) = home_shown(&session);
@@ -1023,7 +1233,7 @@ fn deleting_a_chat_asks_first() {
 fn a_new_chat_has_nothing_to_delete() {
     let dir = tempfile::tempdir().unwrap();
     let store = ChatStore::beside(&dir.path().join("identity.key"));
-    let session = ChatSession::new(store, 1_765_000_000_000);
+    let session = spanish_session(store);
     let (window, _models) = home_shown(&session);
     assert_eq!(window.get_selected_chat(), "");
     assert!(missing(&window, "Borrar chat"));
@@ -1090,8 +1300,8 @@ fn the_dialog_opened_by_the_switch_offers_no_local_button() {
 fn the_foot_shows_peers_credits_and_gpu() {
     let (_dir, session) = session_answered();
     let (window, _models) = home_shown(&session);
-    assert_eq!(window.get_node_summary().row_count(), 3);
-    for name in ["Pares", "Créditos", "GPU"] {
+    assert_eq!(window.get_node_summary().row_count(), 4);
+    for name in ["Pares", "Créditos", "GPU", "Red"] {
         assert!(
             window.get_node_summary().iter().any(|row| row.key == name),
             "{name}"
@@ -1103,7 +1313,7 @@ fn the_foot_shows_peers_credits_and_gpu() {
 fn a_growing_answer_keeps_the_rows_before_it() {
     let dir = tempfile::tempdir().unwrap();
     let store = ChatStore::beside(&dir.path().join("identity.key"));
-    let mut session = ChatSession::new(store, 1_765_000_000_000);
+    let mut session = spanish_session(store);
     let (g, _) = session.send("hola", 1_765_000_000).unwrap();
     let window = window();
     let models = attach(&window);
@@ -1225,5 +1435,39 @@ fn the_catalogue_keeps_its_rows_when_the_api_stops_answering() {
             .next()
             .is_none(),
         "a disabled button asks nothing"
+    );
+}
+
+#[test]
+fn the_sidebar_offers_the_languages_with_their_flags() {
+    let window = window();
+    let names: Vec<slint::SharedString> =
+        vec!["Automático".into(), "English".into(), "Español".into()];
+    let codes: Vec<slint::SharedString> = vec!["system".into(), "en".into(), "es".into()];
+    window.set_language_names(slint::ModelRc::new(slint::VecModel::from(names)));
+    window.set_language_codes(slint::ModelRc::new(slint::VecModel::from(codes)));
+    window.set_language_current("es".into());
+    let chosen = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    window.on_language_chosen({
+        let chosen = chosen.clone();
+        move |code| chosen.borrow_mut().push(code.to_string())
+    });
+    // The list opens from the sidebar's "Idioma" and gives the code of the one picked.
+    click(&window, "Idioma");
+    click(&window, "English");
+    assert_eq!(*chosen.borrow(), ["en"]);
+}
+
+#[test]
+fn a_copy_icon_says_it_copied() {
+    let (_dir, session) = session_answered();
+    let (window, _models) = home_shown(&session);
+    let before = ElementHandle::find_by_accessible_label(&window, "Copiar mensaje").count();
+    click(&window, "Copiar mensaje");
+    // The icon pressed now reads "Copiado"; the others still offer to copy.
+    find(&window, "Copiado");
+    assert_eq!(
+        ElementHandle::find_by_accessible_label(&window, "Copiar mensaje").count(),
+        before - 1
     );
 }

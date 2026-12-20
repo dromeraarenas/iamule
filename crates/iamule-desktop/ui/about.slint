@@ -1,4 +1,4 @@
-﻿import { AboutSlint } from "std-widgets.slint";
+import { AboutSlint } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 export component AboutPage inherits Rectangle {
@@ -15,7 +15,7 @@ export component AboutPage inherits Rectangle {
             font-weight: 700;
         }
         Text {
-            text: "Versión " + root.version;
+            text: @tr("Version {}", root.version);
             color: Theme.muted;
         }
         Text {
@@ -23,22 +23,22 @@ export component AboutPage inherits Rectangle {
             color: Theme.text;
         }
         Text {
-            text: "Software libre bajo la licencia GNU AGPL-3.0-only.";
+            text: @tr("Free software under the GNU AGPL-3.0-only license.");
             color: Theme.muted;
             wrap: word-wrap;
         }
         Text {
-            text: "«IAMule» y su logotipo identifican el proyecto oficial: las versiones derivadas deben usar otro nombre.";
+            text: @tr("“IAMule” and its logo identify the official project: derived versions must use another name.");
             color: Theme.muted;
             wrap: word-wrap;
         }
         Text {
-            text: "Código fuente: github.com/dromeraarenas/iamule";
+            text: @tr("Source code: github.com/dromeraarenas/iamule");
             color: Theme.muted;
             wrap: word-wrap;
         }
         Text {
-            text: "Interfaz hecha con Slint, usado bajo la licencia GPL-3.0:";
+            text: @tr("Interface built with Slint, used under the GPL-3.0 license:");
             color: Theme.muted;
             wrap: word-wrap;
         }

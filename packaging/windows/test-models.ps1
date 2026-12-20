@@ -35,7 +35,7 @@ $keepSizes = @{}
 foreach ($name in $keep) { $keepSizes[$name] = (Get-Item (Join-Path $Models $name)).Length }
 
 function Call([string]$method, [string]$path, [string]$body = '') {
-    $req = @{ Uri = "$API$path"; Method = $method; UseBasicParsing = $true; TimeoutSec = 900; Headers = @{ Origin = $PanelOrigin } }
+    $req = @{ Uri = "$API$path"; Method = $method; UseBasicParsing = $true; TimeoutSec = 900; Headers = @{ Origin = $PanelOrigin; 'x-iamule-local' = (Get-LocalToken) } }
     if ($body) { $req.Body = $body; $req.ContentType = 'application/json' }
     try {
         $r = Invoke-WebRequest @req

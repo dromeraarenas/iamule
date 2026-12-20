@@ -27,8 +27,8 @@ use libp2p::request_response::{self, OutboundRequestId, ProtocolSupport, Respons
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{ConnectionId, NetworkBehaviour, SwarmEvent, behaviour::toggle::Toggle};
 use libp2p::{
-    StreamProtocol, Swarm, autonat, dcutr, identify, kad, mdns, noise, ping, relay, tcp, upnp,
-    yamux,
+    StreamProtocol, Swarm, autonat, connection_limits, dcutr, identify, kad, mdns, noise, ping,
+    relay, tcp, upnp, yamux,
 };
 use links::{Closed, DirectOnly, Links, Opened};
 use tokio::sync::{mpsc, oneshot};
@@ -55,10 +55,12 @@ pub use protocol::{
     StageRequest, StageResponse, is_cache_lost, is_no_room_memory, is_no_room_quota, node_said,
 };
 
-/// The version of the whole network, raised whenever any wire protocol changes
-/// in a way older nodes cannot follow, or a release computes differently
-/// enough that its nodes should not be mixed with the previous one's. Nodes
-/// of different versions must not take each other for IAMule peers.
+/// The version of the network, apart from the app's (`Cargo.toml`): raised, to
+/// the version of the release that brings it, only when a wire protocol changes
+/// in a way older nodes cannot follow, or a release computes differently enough
+/// that its nodes should not be mixed with the previous one's. Nodes of
+/// different network versions do not take each other for IAMule peers; nodes of
+/// different app versions on the same network do.
 pub const NETWORK_VERSION: &str = "0.11.0";
 /// Protocol version announced over identify: `NETWORK_VERSION` as identify
 /// carries it. A node announcing another one is not an IAMule peer.
@@ -82,6 +84,29 @@ const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(90);
 const KEEPALIVE: Duration = Duration::from_secs(30);
 /// A stage may need a while to prefill a long prompt on a CPU.
 const STAGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+/// Connections one peer may hold with this node at once: a relayed one and the
+/// direct ones a hole punch or two simultaneous dials may leave.
+const MAX_CONNECTIONS_PER_PEER: u32 = 3;
+/// Stage or expert calls under way on one connection, either way: a node computes
+/// them one at a time, so a peer gains nothing from more than a few.
+const MAX_STAGE_STREAMS: usize = 16;
+/// Piece requests under way on one connection: a node serves two at once.
+const MAX_PIECES_STREAMS: usize = 8;
+/// Holdings messages under way on one connection: sent one at a time.
+const MAX_HOLDINGS_STREAMS: usize = 4;
+/// Calls of the clients on this PC under way through the gateway.
+const MAX_GATEWAY_STREAMS: usize = 32;
+/// Peers whose direct addresses are kept to redial them (`direct_addrs`).
+const MAX_REMEMBERED_PEERS: usize = 1024;
+/// Connections being set up from outside at once: handshakes cost CPU, and a
+/// flood of them from fresh identities must not take it all.
+const MAX_PENDING_INCOMING: u32 = 64;
+/// Connections from outside at once, whoever they are from: many fresh
+/// identities with one connection each are bounded too.
+const MAX_ESTABLISHED_INCOMING: u32 = 512;
+/// How often a stage request waiting for the work loop checks whether its
+/// caller still waits for the answer.
+const CALLER_CHECK_EVERY: Duration = Duration::from_secs(1);
 const HOLDINGS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// An expert call is one layer of one token: a helper that hangs without
 /// closing its connection must not stall generation for minutes.
@@ -200,6 +225,18 @@ pub enum NetEvent {
         holdings: Option<Holdings>,
         /// Where the peer says it listens.
         addrs: Vec<Multiaddr>,
+    },
+    /// An IAMule node of another network version identified itself: it is not
+    /// a peer, but a newer one means this node should be updated.
+    OtherNetwork {
+        peer: PeerId,
+        version: String,
+    },
+    /// An IAMule node of another app version identified itself, of this network or
+    /// not. Only a hint: a newer one makes the app ask GitHub for an update sooner.
+    OtherApp {
+        peer: PeerId,
+        version: String,
     },
     /// The round trip to a peer `PeerConnected` announced.
     Rtt {
@@ -420,6 +457,8 @@ mod behaviour {
 
     #[derive(NetworkBehaviour)]
     pub(super) struct Behaviour {
+        /// First, so a connection it denies reaches no other behaviour.
+        pub(super) limits: connection_limits::Behaviour,
         pub(super) identify: nat::Identify,
         pub(super) ping: ping::Behaviour,
         pub(super) mdns: Toggle<mdns::tokio::Behaviour>,
@@ -473,6 +512,12 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
                 .nat
                 .then(|| relay::Behaviour::new(peer_id, relay::Config::default()));
             Ok(Behaviour {
+                limits: connection_limits::Behaviour::new(
+                    connection_limits::ConnectionLimits::default()
+                        .with_max_established_per_peer(Some(MAX_CONNECTIONS_PER_PEER))
+                        .with_max_pending_incoming(Some(MAX_PENDING_INCOMING))
+                        .with_max_established_incoming(Some(MAX_ESTABLISHED_INCOMING)),
+                ),
                 relay_client,
                 relay: relay.into(),
                 dcutr: config.nat.then(|| dcutr::Behaviour::new(peer_id)).into(),
@@ -507,22 +552,27 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
                 mdns: mdns.into(),
                 stage: DirectOnly::new(request_response::Behaviour::new(
                     [(STAGE_PROTOCOL, ProtocolSupport::Full)],
-                    request_response::Config::default().with_request_timeout(STAGE_REQUEST_TIMEOUT),
+                    request_response::Config::default()
+                        .with_request_timeout(STAGE_REQUEST_TIMEOUT)
+                        .with_max_concurrent_streams(MAX_STAGE_STREAMS),
                 )),
                 experts: DirectOnly::new(request_response::Behaviour::new(
                     [(EXPERTS_PROTOCOL, ProtocolSupport::Full)],
                     request_response::Config::default()
-                        .with_request_timeout(EXPERTS_REQUEST_TIMEOUT),
+                        .with_request_timeout(EXPERTS_REQUEST_TIMEOUT)
+                        .with_max_concurrent_streams(MAX_STAGE_STREAMS),
                 )),
                 pieces: DirectOnly::new(request_response::Behaviour::new(
                     [(PIECES_PROTOCOL, ProtocolSupport::Full)],
                     request_response::Config::default()
-                        .with_request_timeout(PIECES_REQUEST_TIMEOUT),
+                        .with_request_timeout(PIECES_REQUEST_TIMEOUT)
+                        .with_max_concurrent_streams(MAX_PIECES_STREAMS),
                 )),
                 holdings: DirectOnly::new(request_response::Behaviour::new(
                     [(HOLDINGS_PROTOCOL, ProtocolSupport::Full)],
                     request_response::Config::default()
-                        .with_request_timeout(HOLDINGS_REQUEST_TIMEOUT),
+                        .with_request_timeout(HOLDINGS_REQUEST_TIMEOUT)
+                        .with_max_concurrent_streams(MAX_HOLDINGS_STREAMS),
                 )),
                 chat: DirectOnly::new(libp2p_stream::Behaviour::new()),
                 // A node that does not serve it does not offer it: a client
@@ -536,7 +586,9 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
                             ProtocolSupport::Outbound
                         },
                     )],
-                    request_response::Config::default().with_request_timeout(STAGE_REQUEST_TIMEOUT),
+                    request_response::Config::default()
+                        .with_request_timeout(STAGE_REQUEST_TIMEOUT)
+                        .with_max_concurrent_streams(MAX_GATEWAY_STREAMS),
                 )),
             })
         })?
@@ -665,6 +717,20 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
 /// protocol names with this one and still not understand it.
 fn is_iamule(info: &identify::Info) -> bool {
     info.agent_version.starts_with("iamule/") && info.protocol_version == PROTOCOL_VERSION
+}
+
+/// The network version an IAMule node of another network announces (identify's
+/// agent and protocol versions), if that is what it is.
+fn other_network<'a>(agent: &str, protocol: &'a str) -> Option<&'a str> {
+    let version = protocol.strip_prefix("/iamule/")?;
+    (agent.starts_with("iamule/") && version != NETWORK_VERSION).then_some(version)
+}
+
+/// The app version an IAMule node announces in identify's agent, if not this one's.
+fn other_app(agent: &str) -> Option<&str> {
+    agent
+        .strip_prefix("iamule/")
+        .filter(|version| *version != env!("CARGO_PKG_VERSION"))
 }
 
 fn is_loopback(addr: &Multiaddr) -> bool {
@@ -1323,6 +1389,12 @@ impl EventLoop {
     }
 
     fn on_identified(&mut self, peer_id: PeerId, info: identify::Info) {
+        if let Some(version) = other_app(&info.agent_version) {
+            let _ = self.events.send(NetEvent::OtherApp {
+                peer: peer_id,
+                version: version.to_string(),
+            });
+        }
         let iamule = is_iamule(&info);
         self.identified.insert(peer_id, iamule);
         if self.unverified_reservations.remove(&peer_id) && !iamule {
@@ -1336,6 +1408,12 @@ impl EventLoop {
                 version = %info.protocol_version,
                 "not an IAMule node of this version"
             );
+            if let Some(version) = other_network(&info.agent_version, &info.protocol_version) {
+                let _ = self.events.send(NetEvent::OtherNetwork {
+                    peer: peer_id,
+                    version: version.to_string(),
+                });
+            }
             return;
         }
         // Remembered so a request can redial a peer whose connection was
@@ -1349,7 +1427,22 @@ impl EventLoop {
         for addr in &direct {
             self.swarm.add_peer_address(peer_id, addr.clone());
         }
-        self.direct_addrs.insert(peer_id, direct);
+        // Kept after the peer leaves, to redial it; peers that come and go
+        // cannot grow it for ever: one no longer connected makes room.
+        let mut room = true;
+        if self.direct_addrs.len() >= MAX_REMEMBERED_PEERS
+            && !self.direct_addrs.contains_key(&peer_id)
+        {
+            let gone = (self.direct_addrs.keys())
+                .find(|p| !self.swarm.is_connected(p))
+                .copied();
+            // Every remembered peer still here: the newcomer is not kept for a
+            // redial, so fresh identities cannot grow the map.
+            room = gone.is_some_and(|gone| self.direct_addrs.remove(&gone).is_some());
+        }
+        if room {
+            self.direct_addrs.insert(peer_id, direct);
+        }
         // Reached only through a relay: nothing IAMule goes that way. Once a
         // direct connection is up, identify runs on it and gets here again.
         if !self.links.is_direct(&peer_id) {
@@ -1439,9 +1532,18 @@ impl EventLoop {
                 });
                 let respond = self.respond.clone();
                 tokio::spawn(async move {
-                    let response = answer
-                        .await
-                        .unwrap_or_else(|_| Err("this node does not serve a stage".into()));
+                    // A caller that gave up closes `channel`: dropping `answer` then
+                    // tells the work loop to skip the call instead of computing it.
+                    let gone = async {
+                        while channel.is_open() {
+                            tokio::time::sleep(CALLER_CHECK_EVERY).await;
+                        }
+                    };
+                    let response = tokio::select! {
+                        answer = answer => answer
+                            .unwrap_or_else(|_| Err("this node does not serve a stage".into())),
+                        () = gone => return,
+                    };
                     let _ = respond.send(Command::Respond { channel, response });
                 });
             }
@@ -2271,14 +2373,36 @@ mod tests {
     }
 
     #[test]
+    fn nodes_of_another_app_version_are_told_apart() {
+        assert_eq!(other_app("iamule/99.0.0"), Some("99.0.0"));
+        assert_eq!(other_app(AGENT), None);
+        assert_eq!(other_app("kubo/0.30"), None);
+    }
+
+    #[test]
     fn identify_carries_the_network_version() {
         assert_eq!(PROTOCOL_VERSION, format!("/iamule/{NETWORK_VERSION}"));
     }
 
     #[test]
-    fn the_crates_carry_the_network_version() {
-        // The release tag, the archives and the About page all show one version.
-        assert_eq!(env!("CARGO_PKG_VERSION"), NETWORK_VERSION);
+    fn nodes_of_another_network_are_told_apart() {
+        assert_eq!(
+            other_network("iamule/0.13.0", "/iamule/0.13.0"),
+            Some("0.13.0")
+        );
+        assert_eq!(other_network("iamule/0.12.0", PROTOCOL_VERSION), None);
+        assert_eq!(other_network("kubo/0.30", "/iamule/0.13.0"), None);
+        assert_eq!(other_network("iamule/0.13.0", "ipfs/0.1.0"), None);
+    }
+
+    #[test]
+    fn the_network_version_is_that_of_a_release_up_to_this_one() {
+        // It is raised to the release that changes the network, never ahead of
+        // the app: a release that keeps the network keeps the number.
+        let parse = |v: &str| -> Vec<u32> { v.split('.').map(|n| n.parse().unwrap()).collect() };
+        let (network, app) = (parse(NETWORK_VERSION), parse(env!("CARGO_PKG_VERSION")));
+        assert_eq!(network.len(), 3);
+        assert!(network <= app, "{NETWORK_VERSION} is ahead of the app");
     }
 
     #[test]

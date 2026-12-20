@@ -51,8 +51,8 @@ pub use pace::Pace;
 pub use ple::{FileRows, RowReader};
 pub use safetensors::{SafeTensorInfo, SafetensorsHeader};
 pub use source::{
-    GgufFile, NO_TENSOR, RowTable, TensorSource, bind_gpu, computing_on, device_from, gpu_memory,
-    off_gpu, stage_device,
+    GgufFile, NO_TENSOR, RowTable, TensorSource, active_device, bind_gpu, computing_on,
+    device_from, gpu_memory, off_gpu, stage_device,
 };
 pub use stage::{
     HyperDims, HyperMixing, ModelConfig, PleDims, ROWWISE_MAX, SharedLm, Stage, StageSpec, Visits,

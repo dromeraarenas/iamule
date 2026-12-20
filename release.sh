@@ -24,6 +24,11 @@ if [ -n "${RUSTFLAGS:-}" ]; then
   echo "RUSTFLAGS is set: the release must be built for baseline CPUs." >&2
   exit 1
 fi
+# The update test's local server and throwaway key must never reach a release.
+if [ -n "${IAMULE_UPDATE_TEST_ORIGIN:-}${IAMULE_UPDATE_TEST_KEY:-}" ]; then
+  echo "IAMULE_UPDATE_TEST_ORIGIN or IAMULE_UPDATE_TEST_KEY is set: a release must check updates against GitHub and the release key." >&2
+  exit 1
+fi
 
 case "$(uname -s)" in
   Linux) os=linux ;;
@@ -36,10 +41,9 @@ case "$(uname -m)" in
   *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 
-version=$(sed -n 's/.*pub const NETWORK_VERSION.*"\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/p' \
-  crates/iamule-net/src/lib.rs | head -n 1)
+version=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/p' Cargo.toml | head -n 1)
 if [ -z "$version" ]; then
-  echo "NETWORK_VERSION was not found." >&2
+  echo "The workspace version was not found in Cargo.toml." >&2
   exit 1
 fi
 

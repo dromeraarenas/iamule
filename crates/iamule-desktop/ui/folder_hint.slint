@@ -14,7 +14,7 @@ export component FolderHint inherits Rectangle {
         padding: Theme.space-m;
         spacing: Theme.space-s;
         Text {
-            text: "¿Ya tienes modelos descargados? Elige su carpeta";
+            text: @tr("Already have models downloaded? Choose their folder");
             color: Theme.text;
             font-size: Theme.font-body;
             wrap: word-wrap;
@@ -23,7 +23,7 @@ export component FolderHint inherits Rectangle {
         HorizontalLayout {
             alignment: start;
             Button {
-                text: "Elegir carpeta…";
+                text: @tr("Choose folder…");
                 enabled: root.picker-enabled;
                 clicked => {
                     root.pick-models-folder();

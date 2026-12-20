@@ -10,6 +10,7 @@
 
 use std::ffi::CStr;
 use std::ops::Range;
+use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 
@@ -97,7 +98,7 @@ impl Compiled {
     pub(super) unsafe fn build(
         gpu: &'static Gpu,
         geom: Geometry,
-        weights: &[LayerWeights],
+        weights: &[Arc<LayerWeights>],
         kv: &[CacheLayer],
         capacity: usize,
         key: Key,
@@ -143,7 +144,7 @@ impl Compiled {
     unsafe fn fill(
         &mut self,
         geom: Geometry,
-        weights: &[LayerWeights],
+        weights: &[Arc<LayerWeights>],
         kv: &[CacheLayer],
         capacity: usize,
         n: usize,

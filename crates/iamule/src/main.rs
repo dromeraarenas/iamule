@@ -10,6 +10,7 @@ mod asker;
 mod audit;
 mod auto;
 mod backends;
+mod backlog;
 mod bench;
 mod bundle;
 mod busy;
@@ -45,9 +46,11 @@ mod selftest;
 mod store;
 #[cfg(test)]
 mod testserver;
+mod tools;
 mod ui;
 mod ui_network;
 mod ui_status;
+mod update;
 #[cfg(all(
     any(windows, target_os = "linux"),
     target_arch = "x86_64",
@@ -77,9 +80,22 @@ use crate::remembered::Remembered;
 use crate::store::PieceStore;
 use tracing_subscriber::EnvFilter;
 
+/// `iamule --version`: the app's version and the network's, which only moves
+/// when nodes of the previous release could no longer follow.
+fn version_line() -> &'static str {
+    static LINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    LINE.get_or_init(|| {
+        format!(
+            "{} (network {})",
+            env!("CARGO_PKG_VERSION"),
+            iamule_net::NETWORK_VERSION
+        )
+    })
+}
+
 /// IAMule: join the peer-to-peer network that runs large open-weight LLMs.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = version_line())]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -117,6 +133,8 @@ enum Command {
     Bench(bench::BenchArgs),
     /// Predict the fastest chain for a described network (nothing is run).
     Plan(plan::PlanArgs),
+    /// Update IAMule to the latest release: download it from GitHub, check its signature and install it.
+    Update(update::UpdateArgs),
     /// Pin every piece of a model file by SHA-256 and print the manifest as JSON.
     #[command(hide = true)]
     Manifest(manifest::ManifestArgs),
@@ -396,6 +414,14 @@ struct ServeArgs {
     /// Delay added before every reply, in ms, to emulate a distant peer.
     #[arg(long, default_value_t = 0)]
     inject_rtt_ms: u64,
+    /// Percent of the free RAM (plus what the node already takes) the node may take,
+    /// 30 to 90. [default: IAMULE_RAM_SHARE, else memory-share.txt, else 70]
+    #[arg(long, value_name = "PERCENT", value_parser = |v: &str| iamule_control::RAM_LIMITS.parse(v))]
+    ram_share: Option<u8>,
+    /// Percent of the GPU's free memory (plus what the node already takes there) the
+    /// node may take, 50 to 95. [default: IAMULE_GPU_SHARE, else memory-share.txt, else 90]
+    #[arg(long, value_name = "PERCENT", value_parser = |v: &str| iamule_control::GPU_LIMITS.parse(v))]
+    gpu_share: Option<u8>,
 }
 
 /// What a node holds, as the `serve` flags ask for it.
@@ -482,7 +508,8 @@ async fn main() -> Result<()> {
             | Command::Status
             | Command::Models(_)
             | Command::Download
-            | Command::Plan(_),
+            | Command::Plan(_)
+            | Command::Update(_),
         ) => "warn,quinn_udp=error,libp2p_kad=error",
         _ => "info,libp2p_mdns=warn,libp2p_swarm=warn,quinn_udp=error,libp2p_kad=error",
     };
@@ -605,6 +632,7 @@ async fn main() -> Result<()> {
         Some(Command::Download) => library::download(cli.model_id, cli.net.yes),
         Some(Command::Bench(args)) => bench::run(args, cli.model_id, cli.net.yes).await,
         Some(Command::Plan(args)) => plan::run(args),
+        Some(Command::Update(args)) => update::run(args, cli.net.yes),
         Some(Command::Manifest(args)) => manifest::run(args, cli.model_id.unwrap_or_default()),
         Some(Command::Seed(args)) => store::seed(args, cli.model_id.unwrap_or_default()),
         Some(Command::Bundle(args)) => bundle::run(args),
@@ -958,9 +986,13 @@ async fn ladder_auto(pieces: Option<PathBuf>, assume_yes: bool) -> Result<Option
 /// besides the PC's.
 fn auto_gpu() -> Result<Option<auto::GpuSide>> {
     let device = iamule_model::stage_device()?;
-    let meter = match memory::Gpu::new(&device) {
-        Ok(Some(gpu)) => gpu,
-        Ok(None) => return Ok(None),
+    let (meter, dense_only) = match memory::Gpu::new(&device) {
+        Ok(Some(gpu)) => (gpu, false),
+        // candle computes on the CPU: the GPU is ggml's (Vulkan), if the process loaded one.
+        Ok(None) => match memory::Gpu::ggml() {
+            Some(gpu) => (gpu, true),
+            None => return Ok(None),
+        },
         Err(e) => {
             warn!("cannot read the GPU's memory, so every layer stays in RAM: {e:#}");
             return Ok(None);
@@ -969,6 +1001,7 @@ fn auto_gpu() -> Result<Option<auto::GpuSide>> {
     Ok(Some(auto::GpuSide {
         device,
         meter: Arc::new(meter),
+        dense_only,
     }))
 }
 
@@ -984,6 +1017,10 @@ fn fixed_device() -> Result<candle_core::Device> {
 }
 
 async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
+    memory::init_shares(memory::ShareFlags {
+        ram: args.ram_share,
+        gpu: args.gpu_share,
+    });
     let manual =
         args.model.is_some() || args.layers.is_some() || args.experts.is_some() || args.helper;
     if !manual {
@@ -1044,10 +1081,16 @@ async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
         if !device.is_cpu() {
             info!("loading the layers on the GPU");
         }
-        let on_gpu = (!device.is_cpu()).then(|| layers.clone());
-        let meter = memory::fixed_meter(memory::Gpu::new(&device));
+        // Read before loading: what the node takes is what goes from there.
+        let (gpu, ggml) = (memory::Gpu::new(&device), memory::Gpu::ggml());
         let stage = Stage::load(&mut file, spec, &device)?;
-        (Held::trunk(stage), meter, on_gpu)
+        // A dense trunk on ggml's device keeps its caches there too.
+        let gpu = match gpu {
+            Ok(None) if stage.on_gpu() => Ok(ggml),
+            read => read,
+        };
+        let on_gpu = stage.on_gpu().then(|| layers.clone());
+        (Held::trunk(stage), memory::fixed_meter(gpu), on_gpu)
     };
     drop(file);
     info!("warming up");

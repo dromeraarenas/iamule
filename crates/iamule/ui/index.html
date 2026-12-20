@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="iamule-local" content="{{IAMULE_LOCAL_TOKEN}}">
 <title>IAMule · local panel</title>
 <link rel="icon" href="/favicon.ico">
 <style>
@@ -173,6 +174,9 @@
 
 <script>
   const $ = (id) => document.getElementById(id);
+  // The installation's local token, which the panel puts in the page: the API and
+  // the panel only take orders that carry it beside this page's Origin.
+  const localToken = document.querySelector('meta[name="iamule-local"]').content;
   let current = null;
   let lastJson = null;
   let answerConfirmation = null;
@@ -201,7 +205,7 @@
   async function post(path, body) {
     const response = await fetch(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-IAMule-Local': localToken },
       body: JSON.stringify(body),
     });
     if (!response.ok) throw new Error(errorText(response, await response.text()));
@@ -636,7 +640,7 @@
     try {
       const response = await fetch(`${current.api.replace(/\/$/, '')}/chat/completions`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-IAMule-Local': localToken },
         body: JSON.stringify({ model: model, messages: messages, stream: true }),
         signal: chatController.signal,
       });
@@ -745,7 +749,7 @@
         refreshModels();
         try {
           const response = current && current.api
-            ? await fetch(new URL('/api/status', current.api))
+            ? await fetch(new URL('/api/status', current.api), { headers: { 'X-IAMule-Local': localToken } })
             : null;
           apiState = response && response.ok ? await response.json() : null;
         } catch (error) {

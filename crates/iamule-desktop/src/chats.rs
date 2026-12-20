@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::tr;
+
 /// The folder of the chats, beside the identity.
 pub const CHATS_DIR: &str = "iamule-chats";
 /// How many characters of the first message make the title.
@@ -20,14 +22,39 @@ pub struct Usage {
     pub cached_tokens: u64,
 }
 
+/// One web result the model was given.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Source {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+/// A web search the model asked for, with what came back (empty: nothing or it failed).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Search {
+    pub query: String,
+    pub sources: Vec<Source>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Message {
-    /// `user` or `assistant`.
+    /// `user`, `assistant` or `search` (a web search made at this point of the chat; it is
+    /// only kept in the file, never sent as such).
     pub role: String,
     pub content: String,
     /// The model that wrote it; empty for the person's messages.
     pub model: String,
+    /// Why the answer to this (person's) message failed, in the person's language.
+    /// Empty when it did not; never sent to the model.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub failed: String,
+    /// Only in a message of role `search`: the search done at this point of the chat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<Search>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -43,6 +70,10 @@ pub struct Chat {
     pub messages: Vec<Message>,
     /// Of the last answer.
     pub usage: Option<Usage>,
+    /// The system message the chat started with; empty for none (a chat saved before
+    /// there was one). Fixed for the chat: changing it would throw the nodes' cache away.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub system: String,
 }
 
 /// A chat as the list shows it.
@@ -119,7 +150,7 @@ impl ChatStore {
 pub fn title_of(first: &str) -> String {
     let line = first.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() {
-        return "Chat nuevo".into();
+        return tr("New chat");
     }
     line.chars().take(TITLE_CHARS).collect()
 }
@@ -139,11 +170,13 @@ mod tests {
                     role: "user".into(),
                     content: "hola".into(),
                     model: String::new(),
+                    ..Message::default()
                 },
                 Message {
                     role: "assistant".into(),
                     content: "Madrid".into(),
                     model: "qwen3-4b".into(),
+                    ..Message::default()
                 },
             ],
             usage: Some(Usage {
@@ -151,11 +184,38 @@ mod tests {
                 completion_tokens: 3,
                 cached_tokens: 8,
             }),
+            system: "You are IAMule.".into(),
         }
     }
 
     fn store(dir: &tempfile::TempDir) -> ChatStore {
         ChatStore::beside(&dir.path().join("identity.key"))
+    }
+
+    #[test]
+    fn a_search_is_saved_with_its_sources_and_old_chats_have_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let mut saved = chat(9, 10);
+        saved.messages.insert(
+            1,
+            Message {
+                role: "search".into(),
+                search: Some(Search {
+                    query: "iamule".into(),
+                    sources: vec![Source {
+                        title: "IAMule".into(),
+                        url: "https://example.org/".into(),
+                        snippet: "A network.".into(),
+                    }],
+                }),
+                ..Message::default()
+            },
+        );
+        store.save(&saved).unwrap();
+        assert_eq!(store.load(9), Some(saved));
+        let plain = serde_json::to_string(&chat(7, 10)).unwrap();
+        assert!(!plain.contains("search"), "{plain}");
     }
 
     #[test]
@@ -232,5 +292,30 @@ mod tests {
         assert_eq!(loaded.updated, 0);
         assert_eq!(loaded.model, None);
         assert_eq!(loaded.messages[0].content, "q");
+    }
+
+    #[test]
+    fn a_chat_saved_before_failures_existed_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        fs::create_dir_all(&store.dir).unwrap();
+        fs::write(
+            store.file(7),
+            r#"{"id":7,"title":"t","messages":[{"role":"user","content":"q","model":""}]}"#,
+        )
+        .unwrap();
+        let loaded = store.load(7).unwrap();
+        assert_eq!(loaded.messages[0].failed, "");
+        let json = serde_json::to_string(&loaded).unwrap();
+        assert!(!json.contains("failed"), "{json}");
+        let failed = Message {
+            failed: "x".into(),
+            ..Message::default()
+        };
+        assert!(
+            serde_json::to_string(&failed)
+                .unwrap()
+                .contains("\"failed\":\"x\"")
+        );
     }
 }
