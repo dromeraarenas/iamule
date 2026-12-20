@@ -10,8 +10,9 @@ use slint::ComponentHandle;
 fn window() -> AppWindow {
     i_slint_backend_testing::init_no_event_loop();
     // The strings these tests look for are Spanish.
-    iamule_desktop::i18n::select("es");
     let window = AppWindow::new().expect("the window is built");
+    // After the window: building it picks the system's language.
+    iamule_desktop::i18n::select("es");
     window.set_page(Page::Settings);
     // Tall enough for the six cards: the testing backend hides what the ScrollView clips.
     window

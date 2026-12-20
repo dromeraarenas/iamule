@@ -9,8 +9,10 @@ use slint::{Color, ComponentHandle};
 fn window() -> iamule_desktop::AppWindow {
     i_slint_backend_testing::init_no_event_loop();
     // The strings these tests look for are Spanish.
+    let window = iamule_desktop::AppWindow::new().expect("the window is built");
+    // After the window: building it picks the system's language.
     iamule_desktop::i18n::select("es");
-    iamule_desktop::AppWindow::new().expect("the window is built")
+    window
 }
 
 fn mode(window: &iamule_desktop::AppWindow, value: &str) {

@@ -21,8 +21,10 @@ const LIBRARY: &str = include_str!("fixtures/library.json");
 fn window() -> AppWindow {
     i_slint_backend_testing::init_no_event_loop();
     // The strings these tests look for are Spanish.
+    let window = AppWindow::new().expect("the window is built");
+    // After the window: building it picks the system's language.
     iamule_desktop::i18n::select("es");
-    AppWindow::new().expect("the window is built")
+    window
 }
 
 /// A chat session whose notices are in Spanish, as the window's texts are.

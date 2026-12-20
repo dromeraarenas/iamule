@@ -14,8 +14,9 @@ fn has_label(window: &AppWindow, label: &str) -> bool {
 #[test]
 fn switching_language_retranslates_the_window() {
     i_slint_backend_testing::init_no_event_loop();
-    i18n::select("es");
     let window = AppWindow::new().expect("the window is built");
+    // After the window: building it picks the system's language.
+    i18n::select("es");
     window.set_page(Page::Settings);
     window
         .window()
