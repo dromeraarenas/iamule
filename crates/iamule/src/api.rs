@@ -1525,13 +1525,52 @@ struct ChatRequest {
     /// The tools the request offers, as the client wrote them.
     #[serde(default)]
     tools: tools::Json,
-    /// `"none"` keeps the tools out of the prompt; anything else lets the
-    /// model choose whether to call one.
+    /// `"none"` keeps the tools out of the prompt; `"required"` or a named
+    /// function forces a call (see `forced`); anything else lets the model
+    /// choose whether to call one.
     #[serde(default)]
     tool_choice: Value,
 }
 
 impl ChatRequest {
+    /// The call `tool_choice` forces, if it does. Forcing a call that cannot
+    /// be made (no tools, or a function that is not offered) is an error.
+    fn forced(&self) -> Result<Option<tools::Forced>, String> {
+        let forced = match &self.tool_choice {
+            Value::String(choice) if choice == "required" => tools::Forced::Any,
+            Value::Object(choice)
+                if choice.get("type").and_then(Value::as_str) == Some("function") =>
+            {
+                let name = (choice.get("function").unwrap_or(&self.tool_choice))
+                    .get("name")
+                    .and_then(Value::as_str);
+                match name {
+                    Some(name) => tools::Forced::Function(name.into()),
+                    None => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        let offered = self.tools.items();
+        if offered.is_empty() {
+            return Err(
+                "`tool_choice` asks for a tool call but the request offers no `tools`".into(),
+            );
+        }
+        if let tools::Forced::Function(name) = &forced {
+            let is_offered = offered.iter().any(|tool| {
+                let function = tool.get("function").unwrap_or(tool);
+                function.get("name").and_then(tools::Json::as_str) == Some(name)
+            });
+            if !is_offered {
+                return Err(format!(
+                    "`tool_choice` names the function `{name}`, which is not among the `tools`"
+                ));
+            }
+        }
+        Ok(Some(forced))
+    }
+
     /// The tools the model may call: none if the request offers none or says `"none"`.
     fn offered_tools(&self) -> Option<Tools> {
         let tools = self.tools.items();
@@ -1589,8 +1628,13 @@ fn content_text(content: &Value, model: ModelId) -> String {
 /// The conversation `said` as each model takes it, with the tools `offered`.
 /// When tools are offered or the history holds calls, a family whose tool
 /// format IAMule writes gets the tools, calls and results in it; any other
-/// request, or family, its messages as they came.
-fn conversation(said: Vec<ChatMessage>, offered: Option<Tools>) -> Messages {
+/// request, or family, its messages as they came. A `forced` call ends them
+/// with an open assistant message: the prefill of that call.
+fn conversation(
+    said: Vec<ChatMessage>,
+    offered: Option<Tools>,
+    forced: Option<tools::Forced>,
+) -> Messages {
     let with_tools = offered.is_some() || said.iter().any(|m| !m.tool_calls.items().is_empty());
     Arc::new(move |model| {
         let dialect = tools::dialect(model);
@@ -1616,7 +1660,15 @@ fn conversation(said: Vec<ChatMessage>, offered: Option<Tools>) -> Messages {
                     .collect(),
             })
             .collect();
-        tools::written(dialect, offered.as_deref().unwrap_or_default(), said)
+        let mut messages = tools::written(dialect, offered.as_deref().unwrap_or_default(), said);
+        if let Some(forced) = &forced {
+            messages.push(Message {
+                role: "assistant".into(),
+                content: tools::prefill(dialect, forced),
+                reasoning_content: None,
+            });
+        }
+        messages
     })
 }
 
@@ -1668,6 +1720,10 @@ async fn chat_completions(
     if request.messages.is_empty() {
         return error(StatusCode::BAD_REQUEST, "`messages` is empty".into());
     }
+    let forced = match request.forced() {
+        Ok(forced) => forced,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
     let ua = headers
         .get(USER_AGENT)
         .and_then(|value| value.to_str().ok())
@@ -1696,7 +1752,7 @@ async fn chat_completions(
         route: routed.as_ref().map(|(_, route)| route.clone()),
     });
     let offered = request.offered_tools();
-    let messages = conversation(request.messages, offered.clone());
+    let messages = conversation(request.messages, offered.clone(), forced.clone());
     let stop = match request.stop {
         None => Vec::new(),
         Some(Stop::One(stop)) => vec![stop],
@@ -1713,6 +1769,7 @@ async fn chat_completions(
         routed: network,
         notices: is_panel(&headers, &api),
         tools: offered,
+        forced,
         asking,
     };
     if api.local
@@ -1751,6 +1808,8 @@ struct Turn {
     notices: bool,
     /// The tools the model may call: its answer is read for calls.
     tools: Option<Tools>,
+    /// The call the request forces: the answer is read after its prefill.
+    forced: Option<tools::Forced>,
     /// How to note the answer in the activity log; `None` notes nothing.
     asking: Option<Asking>,
 }
@@ -1895,6 +1954,7 @@ impl Turn {
             created: self.created,
             notices: self.notices,
             tools: self.tools.clone(),
+            forced: self.forced.clone(),
         }
     }
 
@@ -2070,7 +2130,8 @@ async fn ask_streamed(api: Arc<Api>, turn: Turn) -> Response {
                     return Err(unfit.into());
                 }
                 *lock(&model_now) = here;
-                let done = complete_here(&client, prepared, &pieces, taken, None).await?;
+                let done =
+                    complete_here(&client, prepared, &pieces, taken, None, &model_now).await?;
                 if let Some(asking) = &asking {
                     asking.note(&done);
                 }
@@ -2107,18 +2168,24 @@ async fn prepare_here(
 }
 
 /// The answer of `prepared` on this machine by `client`, its text sent through
-/// `pieces` as it grows; `taken` hears that the nodes took the turn.
+/// `pieces` as it grows; `taken` hears that the nodes took the turn. `says`
+/// is the model the stream names: it follows the one answering (which may
+/// change after `prepare`) before each text goes out.
 async fn complete_here(
     client: &ChatClient,
     prepared: Prepared,
     pieces: &mpsc::UnboundedSender<Streamed>,
     taken: oneshot::Sender<()>,
     flight: Option<&crate::busy::Guard>,
+    says: &Mutex<ModelId>,
 ) -> Result<Completion> {
+    let answering = prepared.answering();
     let on_text = |text: &str| {
         if let Some(flight) = flight {
             flight.answering();
         }
+        let now = *lock(&answering);
+        *lock(says) = now;
         let _ = pieces.send(Streamed::Text(text.to_string()));
     };
     client.complete(prepared, on_text, Some(taken)).await
@@ -2160,8 +2227,10 @@ async fn generate_here_streamed(client: Arc<ChatClient>, turn: Turn) -> Response
     let (taken, took) = oneshot::channel();
     let _ = pieces.send(waiting("writing on this machine"));
     let flight = turn.flight();
-    let answer =
-        async move { complete_here(&client, prepared, &pieces, taken, flight.as_deref()).await };
+    let says = model.clone();
+    let answer = async move {
+        complete_here(&client, prepared, &pieces, taken, flight.as_deref(), &says).await
+    };
     streamed(turn.chunks(), model, noted(turn.asking, answer), read, took).await
 }
 
@@ -2182,7 +2251,9 @@ fn unprepared_status(e: &anyhow::Error) -> StatusCode {
 fn answer(turn: &Turn, done: &Completion) -> Value {
     let called = (turn.tools.as_deref())
         .zip(tools::dialect(done.model))
-        .map(|(offered, dialect)| tools::read(dialect, offered, &done.text))
+        .map(|(offered, dialect)| {
+            tools::read_forced(dialect, offered, turn.forced.as_ref(), &done.text)
+        })
         .filter(|parsed| !parsed.calls.is_empty());
     let (message, finish) = match called {
         Some(parsed) => (
@@ -2216,12 +2287,15 @@ struct Chunks {
     notices: bool,
     /// The tools the model may call: its calls go as `tool_calls`, never as text.
     tools: Option<Tools>,
+    /// The call the request forces: none of the answer goes out as text.
+    forced: Option<tools::Forced>,
 }
 
 /// A streamed answer: `answer` runs in its own task and sends its text, as
 /// it grows, and (`notices`: to the panel) its notices, through `pieces`;
 /// `taken` hears that the nodes took the turn. Every chunk says the `model`
-/// answering when it goes.
+/// that writes the answer: the opening chunk waits for the first data chunk
+/// (the model may change until then), and the end of the answer settles it.
 /// The headers wait for that, the first text or notice, or the end of the
 /// answer, whichever comes first: an answer that fails before is an HTTP
 /// error, not a stream (a conversation that does not fit is refused at the
@@ -2242,6 +2316,7 @@ async fn streamed(
         created,
         notices,
         tools: offered,
+        forced,
     } = chunks;
     let mut answer = tokio::spawn(answer);
     let mut first = None;
@@ -2291,14 +2366,24 @@ async fn streamed(
                     "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
                 })
             };
+            // The opening chunk goes before the first data chunk, not before:
+            // it names the model that is writing by then.
+            let opened = AtomicBool::new(false);
+            let open = || {
+                if !opened.swap(true, Ordering::Relaxed) {
+                    let role = json!({ "role": "assistant", "content": "" });
+                    send_data(chunk(role, Value::Null).to_string());
+                }
+            };
             let send_text = |text: String| {
+                open();
                 send_data(chunk(json!({ "content": text }), Value::Null).to_string())
             };
             // With tools offered, the text goes through a watch that keeps
             // back any call, for `tool_calls` at the end. It follows the
             // model answering, which may change before the first word.
-            let mut watch =
-                (offered.as_ref()).map(|_| tools::Watch::new(tools::dialect(*lock(&model))));
+            let mut watch = (offered.as_ref())
+                .map(|_| tools::Watch::new(tools::dialect(*lock(&model)), forced));
             let mut send_piece = |piece: Streamed| match piece {
                 Streamed::Text(text) => match &mut watch {
                     Some(watching) => {
@@ -2317,9 +2402,6 @@ async fn streamed(
                         .data(value.to_string()),
                 ),
             };
-            send_data(
-                chunk(json!({ "role": "assistant", "content": "" }), Value::Null).to_string(),
-            );
             if took {
                 send_piece(nodes_took());
             }
@@ -2345,6 +2427,8 @@ async fn streamed(
             match result {
                 Ok(done) => {
                     log_turn(&done);
+                    // The model that wrote the answer, whatever the stream began with.
+                    *lock(&model) = done.model;
                     let mut finish = finish_reason(&done);
                     if let Some(mut watching) = watch {
                         // The model that wrote the answer says how it calls.
@@ -2358,6 +2442,7 @@ async fn streamed(
                         }
                         if !parsed.calls.is_empty() {
                             let calls = tools::openai(&parsed.calls);
+                            open();
                             for call in calls.as_array().into_iter().flatten() {
                                 let delta = json!({ "tool_calls": [call] });
                                 send_data(chunk(delta, Value::Null).to_string());
@@ -2368,10 +2453,12 @@ async fn streamed(
                     // The usage goes with the last chunk, as OpenAI sends it.
                     let mut last = chunk(json!({}), json!(finish));
                     last["usage"] = usage(&done);
+                    open();
                     send_data(last.to_string());
                 }
                 Err(e) => {
                     let (_, Json(body)) = failure(&e, StatusCode::SERVICE_UNAVAILABLE);
+                    open();
                     send_data(body.to_string());
                 }
             }
@@ -2379,7 +2466,10 @@ async fn streamed(
         };
         tokio::select! {
             () = forward => {}
-            () = tx.closed() => stop.abort(),
+            () = tx.closed() => {
+                tracing::info!("the API client closed the stream: its answer is cancelled");
+                stop.abort();
+            }
         }
     });
     let sse = Sse::new(UnboundedReceiverStream::new(rx)).keep_alive(KeepAlive::default());
@@ -2577,6 +2667,7 @@ mod tests {
             created: 0,
             notices,
             tools: None,
+            forced: None,
         }
     }
 
@@ -2663,10 +2754,11 @@ mod tests {
             .await
             .expect("the headers go out before any text");
         assert_eq!(response.status(), StatusCode::OK);
+        // The role chunk waits for the first data, which names the model then
+        // writing: until then the body only keeps alive.
         let mut body = response.into_body().into_data_stream();
-        let first = body.next().await.unwrap().unwrap();
-        let first = String::from_utf8_lossy(&first);
-        assert!(first.contains(r#""role":"assistant""#), "{first}");
+        let early = tokio::time::timeout(Duration::from_millis(200), body.next()).await;
+        assert!(early.is_err(), "no chunk goes before the first data");
     }
 
     #[tokio::test]
@@ -4485,6 +4577,7 @@ mod tests {
             routed: Some(BIG),
             notices: false,
             tools: None,
+            forced: None,
             asking: None,
         };
         // This test machine holds no part of the model, so the fallback is refused;
@@ -4649,6 +4742,53 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), freed)
             .await
             .expect("the aborted stream leaves nothing in flight");
+    }
+
+    /// Issue #193: a client that closes its stream mid-answer leaves no cache and no
+    /// reserved room on the node, so its next question is answered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_stream_frees_its_cache_on_the_node() {
+        use crate::coordinate::tests::coordinating;
+        use iamule_model::testing::TINY_LAYERS;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let node = coordinating(&path, 0..TINY_LAYERS).await;
+        let asker = asker_of(&[(node.peer, node.addr.clone())], &path).await;
+        let api = Arc::new(Api::new(
+            asker,
+            false,
+            Some(MODEL),
+            dir.path().join("identity.clients"),
+            HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
+            dir.path().join("identity.status"),
+        ));
+        let state = shared(&api);
+        let body = tiny_chat(json!({ "stream": true, "max_tokens": 64 }));
+        let response = chat_with(&state, headers_of(None, None), body).await;
+        // The node holds the conversation once the turn is under way; only then cut it.
+        let held = async {
+            while node.conversations().await == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), held)
+            .await
+            .expect("the node holds the streamed turn's conversation");
+        drop(response);
+        let freed = async {
+            // The notice of the cut empties it.
+            while node.conversations().await > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), freed)
+            .await
+            .expect("the node forgets the closed stream's conversation");
+        let again = tiny_chat(json!({ "max_tokens": 4 }));
+        let response = chat_with(&state, headers_of(None, None), again).await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[test]
@@ -5222,17 +5362,19 @@ mod tests {
     fn turn_of_text(body: &str) -> Turn {
         let request: ChatRequest = serde_json::from_str(body).unwrap();
         let tools = request.offered_tools();
+        let forced = request.forced().unwrap();
         Turn {
             id: "chatcmpl-1".into(),
             created: 0,
             conversation: None,
-            messages: conversation(request.messages, tools.clone()),
+            messages: conversation(request.messages, tools.clone(), forced.clone()),
             max_tokens: None,
             stop: Vec::new(),
             asked: None,
             routed: None,
             notices: false,
             tools,
+            forced,
             asking: None,
         }
     }
@@ -5497,6 +5639,86 @@ mod tests {
         assert_eq!(names, ["get_weather", "get_news"], "{body}");
         let last = chunks.last().unwrap();
         assert_eq!(last["choices"][0]["finish_reason"], "tool_calls");
+        // The stream began with gpt-oss, but Qwen3 wrote the answer.
+        assert!(chunks.iter().all(|c| c["model"] == "qwen3-4b"), "{body}");
+    }
+
+    /// The role chunk waits for the first text: every chunk names the model
+    /// that writes the answer, though the stream opened before it changed.
+    #[tokio::test]
+    async fn every_chunk_of_a_stream_names_the_model_that_answers() {
+        let answering = Arc::new(std::sync::Mutex::new(ModelId::Qwen3_14b));
+        let now = answering.clone();
+        let (pieces, read) = mpsc::unbounded_channel::<Streamed>();
+        let (taken, took) = oneshot::channel();
+        let answer = async move {
+            // The nodes took the turn: the headers go, with the first model.
+            taken.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            *lock(&now) = ModelId::Qwen3_4b;
+            pieces.send(Streamed::Text("Hi".into())).unwrap();
+            Ok(Completion {
+                model: ModelId::Qwen3_4b,
+                ..done()
+            })
+        };
+        let body = body_of(streamed(test_chunks(false), answering, answer, read, took).await).await;
+        let models: Vec<String> = (body.lines())
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| data.starts_with('{'))
+            .map(|data| {
+                let chunk: Value = serde_json::from_str(data).unwrap();
+                chunk["model"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert!(models.len() >= 3, "{body}");
+        assert!(models.iter().all(|m| m == "qwen3-4b"), "{models:?}");
+        // The role chunk still comes first.
+        let first = body.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+        assert!(first.contains(r#""role":"assistant""#), "{first}");
+    }
+
+    /// Forced: nothing of the call goes as text, though it has no opening of its own.
+    #[tokio::test]
+    async fn a_streamed_forced_call_goes_as_tool_calls() {
+        let (pieces, read) = mpsc::unbounded_channel::<Streamed>();
+        let answer = async move {
+            for piece in [
+                "{\"name\": \"get_weather\", ",
+                "\"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+            ] {
+                pieces.send(Streamed::Text(piece.into())).unwrap();
+            }
+            Ok(done())
+        };
+        let (_, took) = oneshot::channel();
+        let turn = turn_of(forcing(json!("required")));
+        let chunks = Chunks {
+            tools: turn.tools,
+            forced: turn.forced,
+            ..test_chunks(false)
+        };
+        let body = body_of(streamed(chunks, qwen(), answer, read, took).await).await;
+        let chunks: Vec<Value> = (body.lines())
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| data.starts_with('{'))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        // No text at all: the role chunk's content is empty.
+        let text: String = (chunks.iter())
+            .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(text, "", "{body}");
+        let calls: Vec<&Value> = (chunks.iter())
+            .filter_map(|c| c["choices"][0]["delta"].get("tool_calls"))
+            .collect();
+        assert_eq!(calls.len(), 1, "{body}");
+        assert_eq!(calls[0][0]["function"]["name"], "get_weather");
+        assert_eq!(calls[0][0]["function"]["arguments"], r#"{"city":"Paris"}"#);
+        assert_eq!(
+            chunks.last().unwrap()["choices"][0]["finish_reason"],
+            "tool_calls"
+        );
     }
 
     /// Text that only looks like the start of a call streams whole.
@@ -5549,6 +5771,142 @@ mod tests {
         let body: Value = serde_json::from_str(&body_of(response).await).unwrap();
         let message = body["error"]["message"].as_str().unwrap();
         assert!(message.contains("does not support tools"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_required_tool_choice_without_tools_is_a_400() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let api = Arc::new(Api::new(
+            asker_of(&[], &path).await,
+            false,
+            None,
+            dir.path().join("clients"),
+            HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
+            dir.path().join("identity.status"),
+        ));
+        let state = shared(&api);
+        let body = json!({
+            "tool_choice": "required",
+            "messages": [{ "role": "user", "content": "Hi" }],
+        });
+        let response = chat_with(&state, headers_of(None, None), body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_str(&body_of(response).await).unwrap();
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("offers no `tools`"), "{message}");
+    }
+
+    fn forcing(choice: Value) -> Value {
+        let mut body = asking_weather();
+        body["tool_choice"] = choice;
+        body
+    }
+
+    fn weather_function() -> Value {
+        json!({ "type": "function", "function": { "name": "get_weather" } })
+    }
+
+    #[test]
+    fn a_required_tool_choice_prefills_the_opening_of_a_call() {
+        use crate::client::chat_prompt;
+        let prompt = |choice: Value, model: ModelId| {
+            chat_prompt(&(turn_of(forcing(choice)).messages)(model), model)
+        };
+        let qwen3 = prompt(json!("required"), ModelId::Qwen3_4b);
+        assert!(
+            qwen3.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n"),
+            "{qwen3}"
+        );
+        let named = prompt(weather_function(), ModelId::Qwen3_4b);
+        assert!(
+            named.ends_with("</think>\n\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": "),
+            "{named}"
+        );
+        let xml = prompt(weather_function(), ModelId::Qwen35_9b);
+        assert!(
+            xml.ends_with("</think>\n\n<tool_call>\n<function=get_weather>\n"),
+            "{xml}"
+        );
+        let glm = prompt(json!("required"), ModelId::Glm47Flash);
+        assert!(glm.ends_with("<|assistant|></think><tool_call>"), "{glm}");
+        // `auto` gets no prefill, and a model without a tool format none either.
+        let auto = prompt(json!("auto"), ModelId::Qwen3_4b);
+        assert!(
+            auto.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+            "{auto}"
+        );
+        let gpt = (turn_of(forcing(json!("required"))).messages)(ModelId::GptOss20b);
+        assert_eq!(gpt.last().unwrap().role, "user");
+    }
+
+    #[test]
+    fn a_forced_answer_gives_tool_calls() {
+        let mut called = done();
+        called.text =
+            "{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>"
+                .into();
+        let body = answer(&turn_of(forcing(json!("required"))), &called);
+        let choice = &body["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(choice["message"]["content"], Value::Null);
+        assert_eq!(
+            choice["message"]["tool_calls"][0]["function"]["name"],
+            "get_weather"
+        );
+        assert_eq!(
+            choice["message"]["tool_calls"][0]["function"]["arguments"],
+            r#"{"city":"Paris"}"#
+        );
+
+        called.text = "{\"city\": \"Paris\"}}\n</tool_call>".into();
+        let body = answer(&turn_of(forcing(weather_function())), &called);
+        assert_eq!(
+            body["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "get_weather"
+        );
+
+        // An answer cut before its call ends stays text, without the prefill.
+        called.text = "{\"name\": \"get_wea".into();
+        let body = answer(&turn_of(forcing(json!("required"))), &called);
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            "{\"name\": \"get_wea"
+        );
+        assert!(body["choices"][0]["message"].get("tool_calls").is_none());
+    }
+
+    #[test]
+    fn a_tool_choice_that_cannot_be_met_is_refused() {
+        let request = |body: Value| serde_json::from_value::<ChatRequest>(body).unwrap();
+        let user = json!([{ "role": "user", "content": "Hi" }]);
+        let no_tools = request(json!({ "tool_choice": "required", "messages": user }));
+        assert!(no_tools.forced().unwrap_err().contains("offers no `tools`"));
+        let unknown = request(forcing(
+            json!({ "type": "function", "function": { "name": "nope" } }),
+        ));
+        assert!(unknown.forced().unwrap_err().contains("`nope`"));
+        for lenient in [
+            json!("auto"),
+            json!("none"),
+            json!(null),
+            json!("whatever"),
+            json!({ "type": "x" }),
+        ] {
+            assert_eq!(
+                request(forcing(lenient.clone())).forced(),
+                Ok(None),
+                "{lenient}"
+            );
+        }
+        assert_eq!(
+            request(forcing(
+                json!({ "type": "function", "name": "get_weather" })
+            ))
+            .forced(),
+            Ok(Some(tools::Forced::Function("get_weather".into())))
+        );
     }
 
     /// Auto keeps a request with tools to models that can call them: today every

@@ -614,6 +614,42 @@ fn results_turn(dialect: Dialect, results: &[String]) -> Message {
     }
 }
 
+/// The call a request forces (`tool_choice`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Forced {
+    /// Any call (`"required"`).
+    Any,
+    /// A call to this function.
+    Function(String),
+}
+
+/// What the assistant's turn starts with when `forced` is asked: the opening of
+/// a call in `dialect`'s format, and the function's name if it is fixed. These
+/// are the first bytes `with_calls` writes for a call, so the next turn reuses
+/// the cache.
+pub fn prefill(dialect: Dialect, forced: &Forced) -> String {
+    let name = match forced {
+        Forced::Any => None,
+        Forced::Function(name) => Some(name),
+    };
+    match (dialect, name) {
+        (Dialect::Hermes, None) => "<tool_call>\n".into(),
+        (Dialect::Hermes, Some(name)) => format!(
+            "<tool_call>\n{{\"name\": {}, \"arguments\": ",
+            serde_json::to_string(name).unwrap_or_default()
+        ),
+        (Dialect::QwenXml | Dialect::Lightning | Dialect::Qwen4, None) => {
+            "<tool_call>\n<function=".into()
+        }
+        (Dialect::QwenXml | Dialect::Lightning | Dialect::Qwen4, Some(name)) => {
+            format!("<tool_call>\n<function={name}>\n")
+        }
+        (Dialect::Glm | Dialect::Glm53, name) => {
+            format!("<tool_call>{}", name.map_or("", String::as_str))
+        }
+    }
+}
+
 /// What an answer says: its text, if any, and the calls it makes.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Parsed {
@@ -683,6 +719,26 @@ pub fn read(dialect: Dialect, tools: &[Json], text: &str) -> Parsed {
     }
 }
 
+/// As `read`, for an answer that began after the `prefill` of `forced`. A
+/// coordinator that did not prefill (an earlier version) leaves the answer
+/// whole: if it does not read after the prefill, it is read as it is.
+pub fn read_forced(
+    dialect: Dialect,
+    tools: &[Json],
+    forced: Option<&Forced>,
+    text: &str,
+) -> Parsed {
+    let Some(forced) = forced else {
+        return read(dialect, tools, text);
+    };
+    let prefilled = read(dialect, tools, &(prefill(dialect, forced) + text));
+    if prefilled.calls.is_empty() {
+        read(dialect, tools, text)
+    } else {
+        prefilled
+    }
+}
+
 /// `text` after `prefix` and any space before it.
 fn after<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     text.trim_start().strip_prefix(prefix)
@@ -696,7 +752,9 @@ fn until<'a>(text: &'a str, end: &str) -> Option<(&'a str, &'a str)> {
 
 /// `<tool_call>{"name": …, "arguments": {…}}</tool_call>`.
 fn hermes_call(text: &str) -> Option<(Call, &str)> {
-    let (inside, rest) = until(after(text, "<tool_call>")?, "</tool_call>")?;
+    let body = after(text, "<tool_call>")?;
+    // A call cut before its closing tag reads all the same if its JSON is whole.
+    let (inside, rest) = until(body, "</tool_call>").unwrap_or((body, ""));
     let json = Json::parse(inside.trim())?;
     let name = json.get("name")?.as_str()?.to_string();
     let arguments = match json.get("arguments") {
@@ -801,14 +859,18 @@ pub struct Watch {
     held: String,
     /// Everything from the opening of the first call.
     call: Option<String>,
+    /// The call the request forces: the answer is all a call, read after its
+    /// prefill, so none of it goes out as text.
+    forced: Option<Forced>,
 }
 
 impl Watch {
-    pub fn new(dialect: Option<Dialect>) -> Self {
+    pub fn new(dialect: Option<Dialect>, forced: Option<Forced>) -> Self {
         Self {
             dialect,
             held: String::new(),
             call: None,
+            forced,
         }
     }
 
@@ -816,6 +878,10 @@ impl Watch {
     /// have moved to another): what it holds is watched again in it. The part
     /// of that to pass on now.
     pub fn follow(&mut self, dialect: Option<Dialect>) -> String {
+        if self.forced.is_some() {
+            self.dialect = dialect;
+            return String::new();
+        }
         if dialect == self.dialect {
             return String::new();
         }
@@ -827,6 +893,10 @@ impl Watch {
 
     /// The part of `text`, the answer's next piece, to pass on now.
     pub fn text(&mut self, text: &str) -> String {
+        if self.forced.is_some() {
+            self.held.push_str(text);
+            return String::new();
+        }
         if let Some(call) = &mut self.call {
             call.push_str(text);
             return String::new();
@@ -854,6 +924,9 @@ impl Watch {
 
     /// At the end of the answer: the text still to pass on, and its calls.
     pub fn end(self, tools: &[Json]) -> Parsed {
+        if let (Some(forced), Some(dialect)) = (&self.forced, self.dialect) {
+            return read_forced(dialect, tools, Some(forced), &self.held);
+        }
         // A call opens only in a dialect.
         let (Some(call), Some(dialect)) = (self.call, self.dialect) else {
             return Parsed {
@@ -1145,7 +1218,7 @@ mod tests {
         for text in [
             "<tool_call>\n{\"name\": \"a\", \"arguments\": {\n</tool_call>",
             "<tool_call>\n{\"arguments\": {}}\n</tool_call>",
-            "Sure <tool_call>\n{\"name\": \"a\"}",
+            "Sure <tool_call>\n{\"name\": \"a\", \"arguments\": {",
         ] {
             assert_eq!(
                 read(Dialect::Hermes, &[], text),
@@ -1206,7 +1279,7 @@ mod tests {
     /// before the call and never the call's markup.
     #[test]
     fn the_watch_holds_back_a_call_split_across_pieces() {
-        let mut watch = Watch::new(Some(Dialect::Hermes));
+        let mut watch = Watch::new(Some(Dialect::Hermes), None);
         let pieces = [
             "Let me ",
             "check. <to",
@@ -1223,12 +1296,12 @@ mod tests {
 
     #[test]
     fn the_watch_lets_out_text_that_only_looked_like_a_call() {
-        let mut watch = Watch::new(Some(Dialect::Hermes));
+        let mut watch = Watch::new(Some(Dialect::Hermes), None);
         assert_eq!(watch.text("a <to"), "a ");
         assert_eq!(watch.text("y> b <"), "<toy> b ");
         let end = watch.end(&[]);
         assert_eq!(end.content.as_deref(), Some("<"));
-        let mut broken = Watch::new(Some(Dialect::Hermes));
+        let mut broken = Watch::new(Some(Dialect::Hermes), None);
         assert_eq!(broken.text("x <tool_call>{oops"), "x ");
         assert_eq!(broken.end(&[]).content.as_deref(), Some("<tool_call>{oops"));
     }
@@ -1259,7 +1332,7 @@ mod tests {
 
     #[test]
     fn the_watch_reads_calls_with_text_between_them() {
-        let mut watch = Watch::new(Some(Dialect::Hermes));
+        let mut watch = Watch::new(Some(Dialect::Hermes), None);
         let said: String = (APART.as_bytes().chunks(7))
             .map(|piece| watch.text(std::str::from_utf8(piece).unwrap()))
             .collect();
@@ -1276,7 +1349,7 @@ mod tests {
     /// the new one; with none known yet it holds everything.
     #[test]
     fn the_watch_follows_the_model_answering() {
-        let mut watch = Watch::new(None);
+        let mut watch = Watch::new(None, None);
         assert_eq!(watch.text("Ok. <tool_call>\n{\"name\": \"f\", "), "");
         assert_eq!(watch.follow(Some(Dialect::Hermes)), "Ok. ");
         assert_eq!(watch.text("\"arguments\": {}}\n</tool_call>"), "");
@@ -1285,16 +1358,16 @@ mod tests {
         assert_eq!(end.content, None);
 
         // From GLM to Qwen3.5: a held GLM-looking call is read as Qwen3.5's.
-        let mut watch = Watch::new(Some(Dialect::Glm));
+        let mut watch = Watch::new(Some(Dialect::Glm), None);
         assert_eq!(watch.text("Hi <function=f>\n"), "Hi <function=f>\n");
-        let mut moved = Watch::new(Some(Dialect::Glm));
+        let mut moved = Watch::new(Some(Dialect::Glm), None);
         assert_eq!(moved.text("Hi <tool_call>"), "Hi ");
         assert_eq!(moved.follow(Some(Dialect::QwenXml)), "");
         moved.text("\n<function=f>\n</function>\n</tool_call>");
         assert_eq!(moved.end(&[]).calls, [call("f", "{}")]);
 
         // To a family with no format: everything goes as text at the end.
-        let mut lost = Watch::new(Some(Dialect::Hermes));
+        let mut lost = Watch::new(Some(Dialect::Hermes), None);
         assert_eq!(lost.text("a <tool_call>b"), "a ");
         assert_eq!(lost.follow(None), "");
         let end = lost.end(&[]);
@@ -1312,5 +1385,171 @@ mod tests {
         let id = calls[0]["id"].as_str().unwrap();
         assert!(id.starts_with("call_") && id.len() == 21, "{id}");
         assert_ne!(calls[0]["id"], calls[1]["id"]);
+    }
+
+    const DIALECTS: [Dialect; 6] = [
+        Dialect::Hermes,
+        Dialect::QwenXml,
+        Dialect::Lightning,
+        Dialect::Qwen4,
+        Dialect::Glm,
+        Dialect::Glm53,
+    ];
+
+    fn named() -> Forced {
+        Forced::Function("get_weather".into())
+    }
+
+    #[test]
+    fn the_prefill_opens_a_call_as_each_dialect_writes_it() {
+        assert_eq!(prefill(Dialect::Hermes, &Forced::Any), "<tool_call>\n");
+        assert_eq!(
+            prefill(Dialect::Hermes, &named()),
+            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": "
+        );
+        for xml in [Dialect::QwenXml, Dialect::Lightning, Dialect::Qwen4] {
+            assert_eq!(prefill(xml, &Forced::Any), "<tool_call>\n<function=");
+            assert_eq!(
+                prefill(xml, &named()),
+                "<tool_call>\n<function=get_weather>\n"
+            );
+        }
+        for glm in [Dialect::Glm, Dialect::Glm53] {
+            assert_eq!(prefill(glm, &Forced::Any), "<tool_call>");
+            assert_eq!(prefill(glm, &named()), "<tool_call>get_weather");
+        }
+        // The same bytes a call of the history starts with: the next turn reuses the cache.
+        let past = [call("get_weather", r#"{"city":"Paris"}"#)];
+        for dialect in DIALECTS {
+            let written = with_calls(dialect, "", &past);
+            for forced in [Forced::Any, named()] {
+                assert!(
+                    written.starts_with(&prefill(dialect, &forced)),
+                    "{dialect:?} {forced:?}"
+                );
+            }
+        }
+    }
+
+    /// What the model writes after each prefill reads as the call.
+    #[test]
+    fn a_forced_answer_is_read_after_its_prefill() {
+        let paris = call("get_weather", r#"{"city":"Paris"}"#);
+        let tools = [weather()];
+        let cases: [(Dialect, Forced, &str); 7] = [
+            (
+                Dialect::Hermes,
+                Forced::Any,
+                "{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+            ),
+            (
+                Dialect::Hermes,
+                named(),
+                "{\"city\": \"Paris\"}}\n</tool_call>",
+            ),
+            (
+                Dialect::QwenXml,
+                Forced::Any,
+                "get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+            ),
+            (
+                Dialect::Lightning,
+                named(),
+                "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+            ),
+            // Qwen4's tokenizer drops the closing tag.
+            (
+                Dialect::Qwen4,
+                named(),
+                "<parameter=city>\nParis\n</parameter>\n</function>",
+            ),
+            (
+                Dialect::Glm,
+                Forced::Any,
+                "get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>",
+            ),
+            (
+                Dialect::Glm53,
+                named(),
+                "<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>",
+            ),
+        ];
+        for (dialect, forced, text) in cases {
+            let parsed = read_forced(dialect, &tools, Some(&forced), text);
+            assert_eq!(
+                parsed.calls,
+                std::slice::from_ref(&paris),
+                "{dialect:?} {forced:?}"
+            );
+            assert_eq!(parsed.content, None, "{dialect:?} {forced:?}");
+        }
+        // Not forced: as `read`.
+        assert_eq!(
+            read_forced(Dialect::Hermes, &tools, None, "Hi"),
+            read(Dialect::Hermes, &tools, "Hi")
+        );
+    }
+
+    #[test]
+    fn a_forced_answer_with_a_second_call_gives_both() {
+        let text = "{\"name\": \"get_weather\", \"arguments\": {}}\n</tool_call>\n<tool_call>\n\
+                    {\"name\": \"get_news\", \"arguments\": {}}\n</tool_call>";
+        let parsed = read_forced(Dialect::Hermes, &[], Some(&Forced::Any), text);
+        assert_eq!(
+            parsed.calls,
+            [call("get_weather", "{}"), call("get_news", "{}")]
+        );
+    }
+
+    /// A coordinator of an earlier version closes the prefilled turn: the model
+    /// answers on its own, with its own opening or with plain text.
+    #[test]
+    fn an_answer_that_ignores_the_prefill_is_read_as_it_is() {
+        let whole = "I will check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {}}\n</tool_call>";
+        let parsed = read_forced(Dialect::Hermes, &[], Some(&Forced::Any), whole);
+        assert_eq!(parsed.calls, [call("get_weather", "{}")]);
+        assert_eq!(parsed.content.as_deref(), Some("I will check."));
+        let plain = read_forced(Dialect::Hermes, &[], Some(&named()), "It is sunny.");
+        assert!(plain.calls.is_empty());
+        assert_eq!(plain.content.as_deref(), Some("It is sunny."));
+    }
+
+    #[test]
+    fn a_hermes_call_cut_before_its_closing_tag_still_reads() {
+        let parsed = read(
+            Dialect::Hermes,
+            &[],
+            "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"a\": 1}}",
+        );
+        assert_eq!(parsed.calls, [call("f", r#"{"a":1}"#)]);
+        // Cut inside its JSON: still text.
+        let cut = "<tool_call>\n{\"name\": \"f\", \"argu";
+        assert!(read(Dialect::Hermes, &[], cut).calls.is_empty());
+    }
+
+    #[test]
+    fn a_forced_watch_holds_everything_and_reads_it_after_the_prefill() {
+        let mut watch = Watch::new(Some(Dialect::Hermes), Some(Forced::Any));
+        assert_eq!(watch.text("{\"name\": \"get_weather\", "), "");
+        assert_eq!(watch.text("\"arguments\": {}}\n</tool_call>"), "");
+        let parsed = watch.end(&[]);
+        assert_eq!(parsed.calls, [call("get_weather", "{}")]);
+
+        // The model that answers changed family: read after that family's prefill.
+        let mut watch = Watch::new(None, Some(named()));
+        assert_eq!(watch.text("<arg_key>city</arg_key>"), "");
+        assert_eq!(watch.follow(Some(Dialect::Glm)), "");
+        assert_eq!(watch.text("<arg_value>Paris</arg_value></tool_call>"), "");
+        assert_eq!(
+            watch.end(&[weather()]).calls,
+            [call("get_weather", r#"{"city":"Paris"}"#)]
+        );
+
+        // No call came after all: its text goes whole at the end.
+        let mut watch = Watch::new(Some(Dialect::Hermes), Some(Forced::Any));
+        assert_eq!(watch.text("It is sunny."), "");
+        let parsed = watch.end(&[]);
+        assert!(parsed.calls.is_empty());
+        assert_eq!(parsed.content.as_deref(), Some("It is sunny."));
     }
 }
