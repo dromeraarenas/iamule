@@ -534,6 +534,8 @@ fn sinkhorn(comb: &Tensor, iterations: usize, eps: f64) -> Result<Tensor> {
 }
 
 #[cfg(test)]
+// The tests check matrices by row and column; indexing reads closer to the maths.
+#[allow(clippy::needless_range_loop)]
 mod tests {
     use super::*;
     use candle_core::Device;
