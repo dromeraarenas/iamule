@@ -81,7 +81,7 @@ const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(90);
 /// How often a node sends its announcement again to every IAMule peer with a
 /// direct connection, which keeps the connection from going idle. The peer
 /// takes it as already known: same sequence number.
-const KEEPALIVE: Duration = Duration::from_secs(30);
+pub const KEEPALIVE: Duration = Duration::from_secs(30);
 /// A stage may need a while to prefill a long prompt on a CPU.
 const STAGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// Connections one peer may hold with this node at once: a relayed one and the

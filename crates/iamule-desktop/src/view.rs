@@ -127,6 +127,16 @@ pub fn gib(memory: &Memory) -> String {
     format!("{} GiB", gib_number(memory.bytes))
 }
 
+/// `1,2 GiB`, or `300,0 MiB` below a GiB, so a small file is not shown as `0,0 GiB`.
+pub fn size(memory: &Memory) -> String {
+    const GIB: u64 = 1 << 30;
+    if memory.bytes >= GIB {
+        gib(memory)
+    } else {
+        format!("{} MiB", decimal(memory.bytes as f64 / (1 << 20) as f64, 1))
+    }
+}
+
 /// What a summary row says for a figure the node has not measured.
 fn unmeasured() -> String {
     tr("not measured")
@@ -424,7 +434,8 @@ pub struct CatalogueRow {
     pub memory: String,
     /// "Cabe en este PC" or "Necesita la red".
     pub place: String,
-    /// "En disco", "Descargando 42 %", "Parcial 42 %" or "No descargado".
+    /// "Completo en este equipo", "En disco, se importa al usarlo", "Listo como cliente",
+    /// "Descargando 42 %", "Parcial 42 %: faltan 1,2 GiB" or "No descargado".
     pub state: String,
     pub state_kind: StateKind,
     pub chosen: bool,
@@ -444,18 +455,35 @@ pub struct CatalogueView {
 }
 
 fn catalogue_row(model: &LibraryModel, download_running: bool) -> CatalogueRow {
-    let percent = decimal(model.percent, 0);
-    let (state, state_kind) = if model.downloading {
-        (
-            fill(&tr("Downloading {} %"), &[&percent]),
+    let (state, state_kind) = match (model.downloading, model.status.as_str()) {
+        (true, _) => (
+            fill(&tr("Downloading {} %"), &[&decimal(model.percent, 0)]),
             StateKind::Loading,
-        )
-    } else if model.status == "listo" {
-        (tr("On disk"), StateKind::Ready)
-    } else if model.downloaded.bytes > 0 {
-        (fill(&tr("Partial {} %"), &[&percent]), StateKind::Missing)
-    } else {
-        (tr("Not downloaded"), StateKind::Missing)
+        ),
+        (_, "listo") => (tr("Complete on this PC"), StateKind::Ready),
+        (_, "en disco") => (tr("On disk, imported when used"), StateKind::Ready),
+        (_, "cliente") if model.nodes > 0 => (
+            tr_n(
+                "Client ready: served by {} node",
+                "Client ready: served by {} nodes",
+                model.nodes as u64,
+            ),
+            StateKind::Ready,
+        ),
+        (_, "cliente") => (
+            tr("Client ready: the network serves the layers"),
+            StateKind::Ready,
+        ),
+        // Without a list of what is missing (an API that cannot tell) there is nothing
+        // to say beyond "not downloaded".
+        (_, "parcial") if !model.lacking.is_empty() => (
+            fill(
+                &tr("Partial {} %: {} missing"),
+                &[&decimal(model.have_percent, 0), &size(&model.lacking_bytes)],
+            ),
+            StateKind::Missing,
+        ),
+        _ => (tr("Not downloaded"), StateKind::Missing),
     };
     let note = match (model.role.as_str(), model.needs_network) {
         ("draft", _) => tr("draft only: it does not change the network's model"),
@@ -476,7 +504,11 @@ fn catalogue_row(model: &LibraryModel, download_running: bool) -> CatalogueRow {
         state_kind,
         chosen: model.selected,
         can_choose: model.selectable && !model.selected,
-        can_download: model.status != "listo" && !download_running,
+        // A GGUF on disk is usable, but its tokenizer or small draft are fetched only when
+        // the person agrees to it (`client::load`), so what is missing stays downloadable.
+        can_download: !download_running
+            && (model.status != "listo"
+                && (model.status != "en disco" || !model.lacking.is_empty())),
         can_delete: model.deletable && !model.selected && !download_running,
         note,
     }
@@ -922,7 +954,7 @@ mod tests {
         let row = |id: &str| view.rows.iter().find(|r| r.id == id).unwrap();
         assert_eq!(view.rows.len(), 4);
         assert!(!view.auto);
-        assert_eq!(row("qwen3-4b").state, "En disco");
+        assert_eq!(row("qwen3-4b").state, "Completo en este equipo");
         let chosen = row("qwen3-4b");
         assert!(chosen.chosen && !chosen.can_choose && !chosen.can_delete);
         let small = row("qwen3.5-0.8b");
@@ -966,12 +998,87 @@ mod tests {
             .unwrap();
         small.status = "parcial".into();
         small.downloaded.bytes = 1;
-        small.percent = 42.0;
+        small.have_percent = 42.0;
+        small.lacking = vec!["tokenizer.json".into()];
+        small.lacking_bytes = Memory { bytes: 1 << 30 };
         let view = catalogue_view(&library);
         assert!(view.auto);
         assert_eq!(view.notice, "La última descarga falló.");
         let row = view.rows.iter().find(|r| r.id == "qwen3.5-0.8b").unwrap();
-        assert_eq!(row.state, "Parcial 42 %");
+        assert_eq!(row.state, "Parcial 42 %: faltan 1,0 GiB");
+    }
+
+    #[test]
+    fn a_gguf_on_disk_and_a_client_are_not_shown_as_not_downloaded() {
+        let mut library = library_fixture();
+        let small = library
+            .models
+            .iter_mut()
+            .find(|m| m.id == "qwen3.5-0.8b")
+            .unwrap();
+        small.status = "en disco".into();
+        let row = catalogue_view(&library).rows.remove(1);
+        assert_eq!(row.state, "En disco, se importa al usarlo");
+        assert_eq!(row.state_kind, StateKind::Ready);
+        assert!(!row.can_download);
+        let small = library
+            .models
+            .iter_mut()
+            .find(|m| m.id == "qwen3.5-0.8b")
+            .unwrap();
+        small.status = "cliente".into();
+        let row = catalogue_view(&library).rows.remove(1);
+        assert_eq!(row.state, "Listo como cliente: las capas las sirve la red");
+        assert_eq!(row.state_kind, StateKind::Ready);
+        let small = library
+            .models
+            .iter_mut()
+            .find(|m| m.id == "qwen3.5-0.8b")
+            .unwrap();
+        small.nodes = 3;
+        let row = catalogue_view(&library).rows.remove(1);
+        assert_eq!(row.state, "Listo como cliente: lo sirven 3 nodos");
+    }
+
+    #[test]
+    fn a_gguf_with_its_small_files_missing_can_still_download_them() {
+        let mut library = library_fixture();
+        let small = library
+            .models
+            .iter_mut()
+            .find(|m| m.id == "qwen3.5-0.8b")
+            .unwrap();
+        small.status = "en disco".into();
+        small.lacking = vec!["tokenizer.json".into()];
+        let row = catalogue_view(&library).rows.remove(1);
+        assert_eq!(row.state, "En disco, se importa al usarlo");
+        assert!(row.can_download);
+    }
+
+    #[test]
+    fn a_small_missing_size_is_shown_in_mib_and_an_empty_partial_is_not_downloaded() {
+        assert_eq!(size(&Memory { bytes: 300 << 20 }), "300,0 MiB");
+        assert_eq!(size(&Memory { bytes: 3 << 30 }), "3,0 GiB");
+        let mut library = library_fixture();
+        let small = library
+            .models
+            .iter_mut()
+            .find(|m| m.id == "qwen3.5-0.8b")
+            .unwrap();
+        small.status = "parcial".into();
+        small.lacking = vec!["tokenizer.json".into()];
+        small.lacking_bytes = Memory { bytes: 2 << 20 };
+        small.have_percent = 90.0;
+        let row = catalogue_view(&library).rows.remove(1);
+        assert_eq!(row.state, "Parcial 90 %: faltan 2,0 MiB");
+        let small = library
+            .models
+            .iter_mut()
+            .find(|m| m.id == "qwen3.5-0.8b")
+            .unwrap();
+        small.lacking.clear();
+        let row = catalogue_view(&library).rows.remove(1);
+        assert_eq!(row.state, "No descargado");
     }
 
     #[test]

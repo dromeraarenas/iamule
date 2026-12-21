@@ -69,7 +69,9 @@ pub fn listing(dir: &ModelsDir, free: Option<u64>) -> String {
             "on this PC"
         };
         let state = match view.status {
-            Availability::Ready => "on disk",
+            Availability::Ready => "complete",
+            Availability::OnDisk => "on disk (imported when used)",
+            Availability::Client => "client ready",
             Availability::Partial => "partial",
             Availability::Missing => "not downloaded",
         };

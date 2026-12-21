@@ -824,7 +824,8 @@ pub struct ModelView {
     pub id: String,
     pub label: String,
     pub role: ModelRole,
-    /// `listo`, `parcial` or `no disponible`, from the snapshot's pieces and files.
+    /// `listo`, `en disco`, `cliente`, `parcial` or `no disponible`, from the
+    /// snapshot's pieces and files ([`holding`]).
     pub status: Availability,
     /// Whether it is the model chosen now (the API's `chosen` or the panel's draft).
     pub selected: bool,
@@ -840,6 +841,19 @@ pub struct ModelView {
     pub downloaded: Memory,
     pub total: Memory,
     pub percent: f64,
+    /// How much of what this PC needs (the client part; all of it if the model is
+    /// on disk) it has, as a percent: not a share of the whole model.
+    #[serde(default)]
+    pub have_percent: f64,
+    /// The client files and pieces this PC still lacks, by name.
+    #[serde(default)]
+    pub lacking: Vec<String>,
+    /// What those occupy.
+    #[serde(default)]
+    pub lacking_bytes: Memory,
+    /// Nodes that serve layers of it now (this one and the peers).
+    #[serde(default)]
+    pub nodes: usize,
     /// Pieces verified on this PC's disk.
     pub pieces_disk: usize,
     pub pieces_total: usize,
@@ -887,8 +901,16 @@ pub enum ModelRole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Availability {
+    /// Complete on this PC: every piece is cut and the client files are here.
     #[serde(rename = "listo")]
     Ready,
+    /// The verified GGUF is on disk; the node cuts its pieces when it uses it.
+    #[serde(rename = "en disco")]
+    OnDisk,
+    /// Only the client part (tokenizer, ends, draft) is here: the layers are served
+    /// by the network.
+    #[serde(rename = "cliente")]
+    Client,
     #[serde(rename = "parcial")]
     Partial,
     #[serde(rename = "no disponible")]
@@ -962,15 +984,66 @@ fn download_of(pieces: &ModelPieces, files: &[FileView]) -> Progress {
     Progress::of(items.values().copied())
 }
 
-/// `listo` means all client files and pieces are here. Node pieces are this
-/// PC's optional contribution, not a requirement to ask, so they do not count.
-fn availability(download: &Progress, pieces: &ModelPieces) -> Availability {
-    if download.total > 0 && download.count == download.total {
-        Availability::Ready
-    } else if download.count > 0 || pieces.pieces.count > 0 {
-        Availability::Partial
+/// What this PC holds of a model, worked out only from what is on disk.
+#[derive(Debug, Clone, PartialEq)]
+struct Holding {
+    status: Availability,
+    /// Of what this PC needs (the client part), not of the whole model.
+    percent: f64,
+    /// The client files and pieces still missing, with their size.
+    lacking: Vec<(String, u64)>,
+}
+
+/// The state of a model on this PC. `gguf` is whether its verified GGUF is in the
+/// models folder, `pieces` the node pieces cut from it and `client` the client
+/// files and pieces (`name, bytes, here`). A GGUF on disk is never `Missing`: the
+/// node cuts the pieces from it when it uses the model.
+fn holding(gguf: bool, pieces: &Progress, client: &[(String, u64, bool)]) -> Holding {
+    let need = Progress::of(client.iter().map(|&(_, bytes, here)| (bytes, here)));
+    let client_ready = need.total > 0 && need.count == need.total;
+    let cut = pieces.total > 0 && pieces.count == pieces.total;
+    let (status, percent) = if client_ready && (cut || pieces.total == 0) {
+        (Availability::Ready, 100.0)
+    } else if gguf {
+        // The node cuts the pieces from it; the tokenizer and small draft in `lacking`
+        // are fetched when the model is used, if the person agrees (see `lacking`).
+        (Availability::OnDisk, 100.0)
+    } else if client_ready {
+        (Availability::Client, 100.0)
+    } else if need.count > 0 || pieces.count > 0 {
+        (Availability::Partial, need.percent)
     } else {
-        Availability::Missing
+        (Availability::Missing, 0.0)
+    };
+    let lacking = (client.iter())
+        .filter(|(_, _, here)| !here)
+        .map(|(name, bytes, _)| (name.clone(), *bytes))
+        .collect();
+    Holding {
+        status,
+        percent,
+        lacking,
+    }
+}
+
+/// How many nodes (this one and the peers) serve layers of `id`.
+fn serving_nodes(status: &Status, id: Option<ModelId>) -> usize {
+    let Some(id) = id else { return 0 };
+    let name = Manifest::builtin(id).model.as_str();
+    let nodes = std::iter::once(&status.nodes.local).chain(status.nodes.peers.iter());
+    nodes
+        .filter(|node| {
+            (node.layers.iter()).any(|layer| layer.model == name && !layer.tramos.is_empty())
+        })
+        .count()
+}
+
+/// Whether the GGUF(s) of `id` are in `dir` whole (the draft is a single GGUF). A model
+/// that only exists as pieces has none.
+fn gguf_here(dir: &Path, id: Option<ModelId>) -> bool {
+    match id {
+        Some(id) => !id.pieces_only() && models::missing(dir, id.files()).is_empty(),
+        None => models::missing(dir, &[models::DRAFT]).is_empty(),
     }
 }
 
@@ -1046,7 +1119,7 @@ pub fn model_views_at(status: &Status, selected: &str, dir: &Path) -> Vec<ModelV
             let (pieces_ram, pieces_gpu) = served(status, model);
             let files = files_of_at(dir, model);
             let download = download_of(&pieces, &files);
-            let state = availability(&download, &pieces);
+            let held = holding(gguf_here(dir, model), &pieces.pieces, &pieces.needed);
             let needs_network = needs_network(model, &status.nodes.local);
             let (note, selectable) = match role {
                 ModelRole::Ladder => (String::new(), true),
@@ -1076,10 +1149,14 @@ pub fn model_views_at(status: &Status, selected: &str, dir: &Path) -> Vec<ModelV
             ModelView {
                 selected: id == selected,
                 selectable,
-                status: state,
+                status: held.status,
                 downloaded: download.bytes,
                 total: download.total_bytes,
                 percent: download.percent,
+                have_percent: held.percent,
+                lacking_bytes: Memory::of(held.lacking.iter().map(|(_, bytes)| bytes).sum()),
+                lacking: held.lacking.into_iter().map(|(name, _)| name).collect(),
+                nodes: serving_nodes(status, model),
                 pieces_disk: pieces.pieces.count,
                 pieces_total: pieces.pieces.total,
                 pieces_ram,
@@ -1620,54 +1697,120 @@ mod tests {
         }
     }
 
-    fn file_view(name: &str, here: bool) -> FileView {
-        FileView {
-            name: name.into(),
-            bytes: Memory::of(100),
-            sha256: "abc123".into(),
-            here,
-        }
+    fn client_items(here: &[bool]) -> Vec<(String, u64, bool)> {
+        (here.iter().enumerate())
+            .map(|(i, &here)| (format!("part{i}"), 100, here))
+            .collect()
     }
 
     #[test]
-    fn availability_distinguishes_ready_partial_and_missing() {
-        let files = vec![file_view("a.gguf", true), file_view("tokenizer.json", true)];
-        let ready = model_pieces_of("qwen3-4b", (2, 2), (3, 3));
-        assert_eq!(
-            availability(&download_of(&ready, &files), &ready),
-            Availability::Ready
+    fn a_complete_model_has_its_pieces_and_its_client_files() {
+        let held = holding(false, &progress(3, 3, 30, 30), &client_items(&[true, true]));
+        assert_eq!((held.status, held.percent), (Availability::Ready, 100.0));
+        assert!(held.lacking.is_empty());
+    }
+
+    #[test]
+    fn a_verified_gguf_is_on_disk_and_never_missing() {
+        // Nothing cut and nothing of the client part: the node imports it when it uses it.
+        let held = holding(
+            true,
+            &progress(0, 40, 0, 400),
+            &client_items(&[false, false]),
         );
-        // A client with its files is ready even if it serves no node pieces.
-        let client = model_pieces_of("qwen3-4b", (2, 2), (0, 3));
-        assert_eq!(
-            availability(&download_of(&client, &files), &client),
-            Availability::Ready
+        assert_eq!((held.status, held.percent), (Availability::OnDisk, 100.0));
+        // With part of the pieces cut it is still the GGUF that makes it usable.
+        let held = holding(
+            true,
+            &progress(9, 40, 90, 400),
+            &client_items(&[true, false]),
         );
-        let partial = model_pieces_of("qwen3-4b", (1, 2), (0, 3));
-        let half = [
-            file_view("a.gguf", true),
-            file_view("tokenizer.json", false),
-        ];
-        assert_eq!(
-            availability(&download_of(&partial, &half), &partial),
-            Availability::Partial
+        assert_eq!(held.status, Availability::OnDisk);
+        // What is still missing (a tokenizer) is reported, so it can be downloaded.
+        assert_eq!(held.lacking, vec![("part1".to_string(), 100)]);
+    }
+
+    #[test]
+    fn a_client_with_its_files_is_ready_for_the_network() {
+        let held = holding(
+            false,
+            &progress(0, 40, 0, 400),
+            &client_items(&[true, true]),
         );
-        let only_files = model_pieces_of("qwen3-4b", (0, 2), (0, 3));
-        assert_eq!(
-            availability(
-                &download_of(&only_files, &[file_view("a.gguf", true)]),
-                &only_files
-            ),
-            Availability::Partial
+        assert_eq!((held.status, held.percent), (Availability::Client, 100.0));
+        // Some pieces cut on top of the client part are still a client.
+        let held = holding(
+            false,
+            &progress(5, 40, 50, 400),
+            &client_items(&[true, true]),
         );
-        let missing = model_pieces_of("qwen3-4b", (0, 2), (0, 3));
-        assert_eq!(
-            availability(
-                &download_of(&missing, &[file_view("a.gguf", false)]),
-                &missing
-            ),
-            Availability::Missing
+        assert_eq!(held.status, Availability::Client);
+    }
+
+    #[test]
+    fn a_half_done_client_says_what_is_missing_and_counts_only_what_it_needs() {
+        let held = holding(
+            false,
+            &progress(0, 40, 0, 400),
+            &client_items(&[true, false, false]),
         );
+        assert_eq!(held.status, Availability::Partial);
+        assert_eq!(held.percent, 33.3);
+        assert_eq!(
+            held.lacking,
+            vec![("part1".to_string(), 100), ("part2".to_string(), 100)]
+        );
+        // Pieces alone, without the client part, are also a partial state.
+        let held = holding(
+            false,
+            &progress(3, 40, 30, 400),
+            &client_items(&[false, false]),
+        );
+        assert_eq!((held.status, held.percent), (Availability::Partial, 0.0));
+    }
+
+    #[test]
+    fn a_model_without_anything_is_missing_and_a_whole_file_is_complete() {
+        let held = holding(
+            false,
+            &progress(0, 40, 0, 400),
+            &client_items(&[false, false]),
+        );
+        assert_eq!((held.status, held.percent), (Availability::Missing, 0.0));
+        // The small draft has no pieces: its file is all there is.
+        let held = holding(true, &Progress::default(), &client_items(&[true]));
+        assert_eq!(held.status, Availability::Ready);
+    }
+
+    /// The library over a folder with a verified GGUF of Qwen3.5-0.8B: never `Missing`, and
+    /// `/api/models` carries the same state the app shows.
+    #[test]
+    fn the_library_shows_a_verified_gguf_as_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = ModelId::Qwen35_0_8b;
+        let gguf = model.file();
+        let path = dir.path().join(gguf.name);
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(gguf.size)
+            .unwrap();
+        std::fs::write(dir.path().join(format!("{}.verified", gguf.name)), "mark").unwrap();
+        let views = model_views_at(&status_of_16_gib(), "", dir.path());
+        let view = views.iter().find(|v| v.id == model.to_string()).unwrap();
+        assert_ne!(view.status, Availability::Missing);
+        assert_eq!(view.have_percent, 100.0);
+        let json = serde_json::to_value(view).unwrap();
+        assert!(["en disco", "listo"].contains(&json["status"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn the_library_counts_the_nodes_that_serve_a_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let views = model_views_at(&status_of_16_gib(), "", dir.path());
+        let of = |id: &str| views.iter().find(|v| v.id == id).unwrap();
+        // `status_with` serves qwen3-4b from this node and nothing else.
+        assert_eq!(of("qwen3-4b").nodes, 1);
+        assert_eq!(of("qwen3-14b").nodes, 0);
     }
 
     fn status_with(models: Vec<ModelPieces>, disk_free: u64) -> Status {
@@ -1835,9 +1978,8 @@ mod tests {
         );
         let four = &views[2];
         assert!(four.selected);
-        // Without the GGUFs in the test directory the pieces are ready but the
-        // whole set is partial; `availability` is tested apart.
-        assert_eq!(four.status, Availability::Partial);
+        // Every piece and client file is in the snapshot: complete on this PC.
+        assert_eq!(four.status, Availability::Ready);
         assert_eq!(
             four.downloaded.bytes, 300,
             "solo lo que está en la snapshot"

@@ -30,7 +30,7 @@ pub struct LibraryModel {
     pub label: String,
     /// `ladder`, `draft` or `library`.
     pub role: String,
-    /// `listo`, `parcial` or `no disponible`.
+    /// `listo`, `en disco`, `cliente`, `parcial` or `no disponible`.
     pub status: String,
     pub selected: bool,
     pub selectable: bool,
@@ -39,6 +39,14 @@ pub struct LibraryModel {
     pub downloaded: Memory,
     pub total: Memory,
     pub percent: f64,
+    /// How much of what this PC needs it has, as a percent (not of the whole model).
+    pub have_percent: f64,
+    /// The client files and pieces still missing.
+    pub lacking: Vec<String>,
+    /// What those occupy.
+    pub lacking_bytes: Memory,
+    /// Nodes that serve its layers now.
+    pub nodes: usize,
     /// What the model keeps in memory to run whole.
     pub memory: Memory,
     pub downloading: bool,

@@ -608,12 +608,26 @@ msgid "Downloading {} %"
 msgstr "Downloading {} %"
 
 msgctxt "rust"
-msgid "On disk"
-msgstr "On disk"
+msgid "Complete on this PC"
+msgstr "Complete on this PC"
 
 msgctxt "rust"
-msgid "Partial {} %"
-msgstr "Partial {} %"
+msgid "On disk, imported when used"
+msgstr "On disk, imported when used"
+
+msgctxt "rust"
+msgid "Client ready: served by {} node"
+msgid_plural "Client ready: served by {} nodes"
+msgstr[0] "Client ready: served by {} node"
+msgstr[1] "Client ready: served by {} nodes"
+
+msgctxt "rust"
+msgid "Client ready: the network serves the layers"
+msgstr "Client ready: the network serves the layers"
+
+msgctxt "rust"
+msgid "Partial {} %: {} missing"
+msgstr "Partial {} %: {} missing"
 
 msgctxt "rust"
 msgid "Not downloaded"

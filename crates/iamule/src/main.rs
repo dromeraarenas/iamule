@@ -24,6 +24,7 @@ mod coordinate;
 mod cuda_libs;
 mod draft_vocab;
 mod engine;
+mod fixed;
 mod follow;
 mod ladder;
 mod launch;
@@ -67,10 +68,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Args, Parser, Subcommand};
-use iamule_model::{ExpertBank, GgufFile, ModelConfig, Stage, StageSpec};
+use iamule_model::{ExpertBank, Stage, StageSpec};
 use iamule_net::{Gateway, Holdings, Keypair, Multiaddr, NetEvent, NodeConfig, Tramo};
 use tracing::{info, warn};
 
+use crate::fixed::Weights;
 use crate::ladder::Ladder;
 use crate::manifest::Manifest;
 use crate::models::ModelId;
@@ -391,14 +393,16 @@ struct ServeArgs {
     /// The global --model-id. With none of --model, --layers, --experts and --helper
     /// the node chooses its pieces of it itself, downloads them and adjusts them to the
     /// memory the PC can spare (default glm-4.7-flash); with those flags it serves a
-    /// fixed part of the whole file (default qwen3-4b).
+    /// fixed part of it, downloading only the pieces of that part (default qwen3-4b).
     #[arg(skip)]
     model_id: Option<ModelId>,
-    /// Where the node keeps the pieces it chooses. [default: models/<model>/pieces]
+    /// Where the node keeps its pieces, chosen by itself or those of its --layers.
+    /// [default: models/<model>/pieces]
     #[arg(long, value_name = "DIR", hide = true)]
     pieces: Option<PathBuf>,
     /// Model file (GGUF) to serve a fixed part of, given by --layers, --experts and
-    /// --helper. [default: the --model-id file, downloaded on first use]
+    /// --helper. [default: the pieces of that part of the --model-id model, downloaded
+    /// on first use (or taken from a GGUF of it already on this PC)]
     #[arg(long)]
     model: Option<PathBuf>,
     /// Layers to serve, e.g. 0..18. [default: all of them]
@@ -1026,26 +1030,40 @@ async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
     if !manual {
         return serve_auto(args, net).await;
     }
-    let path = match args.model {
-        Some(path) => path,
+    // The GGUF given, or else the pieces of this node's share of the model (the 4B
+    // unless told otherwise), which come from an exact local GGUF, the network or the
+    // mirrors: never the whole file for a part of it.
+    let (weights, model_name) = match args.model {
+        Some(path) => {
+            let name = path
+                .file_name()
+                .context("the model path has no file name")?;
+            let name = name.to_string_lossy().into_owned();
+            if args.pieces.is_some() {
+                warn!("--pieces is ignored: this node reads the --model file");
+            }
+            (Weights::File(path), name)
+        }
         None => {
-            // A fixed part of a model downloaded whole: the 4B unless told otherwise.
-            let file = args.model_id.map_or(models::TARGET, ModelId::file);
-            let dir = models::default_dir();
-            let assume_yes = net.yes;
-            let fetch_dir = dir.clone();
-            let ready = tokio::task::spawn_blocking(move || {
-                models::ensure(&fetch_dir, &[file], assume_yes)
+            let model = args.model_id.unwrap_or(ModelId::Qwen3_4b);
+            let dir = args.pieces.unwrap_or_else(|| store::pieces_dir(model));
+            let store = PieceStore::open(dir, Manifest::builtin(model))?;
+            // Announced as automatic nodes do, so the network matches its tramo.
+            let name = store.manifest().model.clone();
+            let shown = name.clone();
+            let weights = tokio::task::spawn_blocking(move || {
+                Weights::pieces(store).with_context(|| {
+                    format!(
+                        "reading the headers of {shown}: no GGUF of it on this PC and no \
+                         network to fetch them (use --model to serve a file)"
+                    )
+                })
             })
             .await??;
-            if !ready {
-                info!("no model: joining the network without serving");
-                return join(net).await;
-            }
-            dir.join(file.name)
+            (weights, name)
         }
     };
-    let config = ModelConfig::read(&path)?;
+    let config = weights.config()?;
     let share = Share::plan(
         config.trunk_len(),
         config.expert_count,
@@ -1053,18 +1071,28 @@ async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
         args.experts,
         args.helper,
     )?;
+    let assume_yes = net.yes;
+    let (weights, share, ready) = tokio::task::spawn_blocking(move || {
+        let ready = weights.prepare(&share, assume_yes)?;
+        anyhow::Ok((weights, share, ready))
+    })
+    .await??;
+    if !ready {
+        info!("no model: joining the network without serving");
+        return join(net).await;
+    }
     let Share {
         layers,
         experts,
         helper,
     } = share;
-    info!(model = %path.display(), ?layers, ?experts, helper, "loading");
-    let mut file = GgufFile::open(&path)?;
+    info!(model = %model_name, ?layers, ?experts, helper, "loading");
+    let mut file = weights.source()?;
     // The caches follow the memory where they live: the GPU's for layers loaded
     // there, the PC's otherwise.
     let (held, meter, on_gpu): (_, Arc<dyn memory::Meter>, Option<Range<usize>>) = if helper {
         let pieces = config.expert_pieces(layers.clone(), experts.clone());
-        let bank = ExpertBank::load(&mut file, pieces, &candle_core::Device::Cpu)?;
+        let bank = ExpertBank::load(&mut *file, pieces, &candle_core::Device::Cpu)?;
         (
             Held::helper(bank, config.hidden_size),
             Arc::new(memory::System),
@@ -1083,7 +1111,7 @@ async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
         }
         // Read before loading: what the node takes is what goes from there.
         let (gpu, ggml) = (memory::Gpu::new(&device), memory::Gpu::ggml());
-        let stage = Stage::load(&mut file, spec, &device)?;
+        let stage = Stage::load(&mut *file, spec, &device)?;
         // A dense trunk on ggml's device keeps its caches there too.
         let gpu = match gpu {
             Ok(None) if stage.on_gpu() => Ok(ggml),
@@ -1097,11 +1125,7 @@ async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
     held.warm_up(None)?;
     // One tramo: the layers loaded, with the trunk unless this is a helper.
     let holdings = Holdings {
-        model: path
-            .file_name()
-            .context("the model path has no file name")?
-            .to_string_lossy()
-            .into_owned(),
+        model: model_name,
         tramos: vec![Tramo {
             layers: layers.start as u32..layers.end as u32,
             trunk: !helper,
