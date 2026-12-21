@@ -105,12 +105,11 @@ pub async fn run(
         }
     }
 
-    let dir = models::default_dir();
     ensure!(
-        models::ensure(&dir, &[model.tokenizer()], assume_yes)?,
+        models::ensure(&models::default_dir(), &[model.tokenizer()], assume_yes)?,
         "the tokenizer of {model} is needed to count the tokens"
     );
-    let tokenizer = load_tokenizer(&dir, model)?;
+    let tokenizer = load_tokenizer(model)?;
     let mut tokenized = Vec::with_capacity(answers.len());
     for answer in &answers {
         // An answer to a question no longer in the corpus is left out.

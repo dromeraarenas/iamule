@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -841,9 +841,9 @@ pub(crate) fn snapshot(
 
 /// The small draft has no pieces and no rung: it is a GGUF downloaded whole,
 /// so it is not in `status.models`.
-fn draft_pieces_at(dir: &Path) -> ModelPieces {
+fn draft_pieces_at(dirs: &[PathBuf]) -> ModelPieces {
     let file = models::DRAFT;
-    let here = !models::missing(dir, &[file])
+    let here = !models::missing_in(dirs, &[file])
         .iter()
         .any(|missing| missing.name == file.name);
     ModelPieces {
@@ -1076,20 +1076,20 @@ fn serving_nodes(status: &Status, id: Option<ModelId>) -> usize {
         .count()
 }
 
-/// Whether the GGUF(s) of `id` are in `dir` whole (the draft is a single GGUF). A model
+/// Whether the GGUF(s) of `id` are in `dirs` whole (the draft is a single GGUF). A model
 /// that only exists as pieces has none.
-fn gguf_here(dir: &Path, id: Option<ModelId>) -> bool {
+fn gguf_here(dirs: &[PathBuf], id: Option<ModelId>) -> bool {
     match id {
-        Some(id) => !id.pieces_only() && models::missing(dir, id.files()).is_empty(),
-        None => models::missing(dir, &[models::DRAFT]).is_empty(),
+        Some(id) => !id.pieces_only() && models::missing_in(dirs, id.files()).is_empty(),
+        None => models::missing_in(dirs, &[models::DRAFT]).is_empty(),
     }
 }
 
 /// The files to download, the full GGUF first: the panel shows them with their
 /// SHA before asking for confirmation.
-fn files_of_at(dir: &Path, id: Option<ModelId>) -> Vec<FileView> {
+fn files_of_at(dirs: &[PathBuf], id: Option<ModelId>) -> Vec<FileView> {
     let files = models::model_files(id);
-    let missing = models::missing(dir, &files);
+    let missing = models::missing_in(dirs, &files);
     files
         .into_iter()
         .map(|file| FileView::of(file, !missing.iter().any(|m| m.name == file.name)))
@@ -1130,16 +1130,16 @@ pub fn serves_locally(status: &Status, id: ModelId) -> bool {
 /// The library the panel asks for, computed over the same snapshot `/api/status`
 /// answers. With the API stopped it uses only what is on disk.
 pub fn model_views(status: &Status, selected: &str) -> Vec<ModelView> {
-    model_views_at(status, selected, &models::default_dir())
+    model_views_at(status, selected, crate::models_dir::folders())
 }
 
-/// Like [`model_views`], with an explicit models directory so the states can be
+/// Like [`model_views`], with explicit models folders so the states can be
 /// tested without touching this machine's GGUFs.
-pub fn model_views_at(status: &Status, selected: &str, dir: &Path) -> Vec<ModelView> {
+pub fn model_views_at(status: &Status, selected: &str, dirs: &[PathBuf]) -> Vec<ModelView> {
     let free = status.nodes.local.ram.disk_free;
     let ladder = Ladder::builtin();
     // One read of the folder and one cache of manifests for every row.
-    let names = library::file_names(dir);
+    let names: Vec<_> = dirs.iter().map(|dir| library::file_names(dir)).collect();
     let mut cache = HashMap::new();
     catalogue::entries()
         .iter()
@@ -1152,12 +1152,12 @@ pub fn model_views_at(status: &Status, selected: &str, dir: &Path) -> Vec<ModelV
                     .find(|m| m.id == item.id)
                     .cloned()
                     .unwrap_or_else(|| model_pieces(id, &mut cache)),
-                None => draft_pieces_at(dir),
+                None => draft_pieces_at(dirs),
             };
             let (pieces_ram, pieces_gpu) = served(status, model);
-            let files = files_of_at(dir, model);
+            let files = files_of_at(dirs, model);
             let download = download_of(&pieces, &files);
-            let held = holding(gguf_here(dir, model), &pieces.pieces, &pieces.needed);
+            let held = holding(gguf_here(dirs, model), &pieces.pieces, &pieces.needed);
             let needs_network = needs_network(model, &status.nodes.local);
             let (note, selectable) = match role {
                 ModelRole::Ladder => (String::new(), true),
@@ -1211,7 +1211,8 @@ pub fn model_views_at(status: &Status, selected: &str, dir: &Path) -> Vec<ModelV
                 // A model this node serves cannot be deleted (the API refuses it too).
                 deletable: model.is_some_and(|m| {
                     !serves_locally(status, m)
-                        && !library::removable_among(dir, &names, m).is_empty()
+                        && (dirs.iter().zip(&names))
+                            .any(|(dir, names)| !library::removable_among(dir, names, m).is_empty())
                 }),
                 id: id.to_string(),
                 label: item.label.clone(),
@@ -1834,7 +1835,7 @@ mod tests {
             .set_len(gguf.size)
             .unwrap();
         std::fs::write(dir.path().join(format!("{}.verified", gguf.name)), "mark").unwrap();
-        let views = model_views_at(&status_of_16_gib(), "", dir.path());
+        let views = model_views_at(&status_of_16_gib(), "", &[dir.path().to_path_buf()]);
         let view = views.iter().find(|v| v.id == model.to_string()).unwrap();
         assert_ne!(view.status, Availability::Missing);
         assert_eq!(view.have_percent, 100.0);
@@ -1845,7 +1846,7 @@ mod tests {
     #[test]
     fn the_library_counts_the_nodes_that_serve_a_model() {
         let dir = tempfile::tempdir().unwrap();
-        let views = model_views_at(&status_of_16_gib(), "", dir.path());
+        let views = model_views_at(&status_of_16_gib(), "", &[dir.path().to_path_buf()]);
         let of = |id: &str| views.iter().find(|v| v.id == id).unwrap();
         // `status_with` serves qwen3-4b from this node and nothing else.
         assert_eq!(of("qwen3-4b").nodes, 1);
@@ -1941,7 +1942,7 @@ mod tests {
     fn the_catalogue_has_a_row_for_every_model_with_its_size_and_memory() {
         let dir = tempfile::tempdir().unwrap();
         let status = status_of_16_gib();
-        let views = model_views_at(&status, "", dir.path());
+        let views = model_views_at(&status, "", &[dir.path().to_path_buf()]);
         assert_eq!(views.len(), ModelId::value_variants().len() + 1);
         for view in views.iter().filter(|v| v.role != ModelRole::Draft) {
             assert!(view.total.bytes > 0, "{}", view.id);
@@ -1958,7 +1959,7 @@ mod tests {
     #[test]
     fn sensenova_loop_is_listed_selectable_and_outside_the_ladder() {
         let dir = tempfile::tempdir().unwrap();
-        let views = model_views_at(&status_of_16_gib(), "", dir.path());
+        let views = model_views_at(&status_of_16_gib(), "", &[dir.path().to_path_buf()]);
         let row = views
             .iter()
             .find(|v| v.id == "sensenova-loop-9b")
@@ -1971,7 +1972,7 @@ mod tests {
     #[test]
     fn a_model_larger_than_this_pc_needs_the_network_and_a_small_one_does_not() {
         let dir = tempfile::tempdir().unwrap();
-        let views = model_views_at(&status_of_16_gib(), "", dir.path());
+        let views = model_views_at(&status_of_16_gib(), "", &[dir.path().to_path_buf()]);
         let of = |id: &str| views.iter().find(|v| v.id == id).unwrap();
         assert!(of("qwen3.5-397b-a17b").needs_network);
         assert!(of("hy3").needs_network);
@@ -1991,7 +1992,7 @@ mod tests {
             let f = std::fs::File::create(dir.path().join(file.name)).unwrap();
             f.set_len(file.size).unwrap();
         }
-        let views = model_views_at(&status_of_16_gib(), "", dir.path());
+        let views = model_views_at(&status_of_16_gib(), "", &[dir.path().to_path_buf()]);
         let view = views.iter().find(|v| v.id == "qwen3.5-0.8b").unwrap();
         assert!(view.deletable);
         assert_ne!(view.status, Availability::Missing);
@@ -2008,7 +2009,7 @@ mod tests {
             ],
             7 << 30,
         );
-        let views = model_views_at(&status, "qwen3-4b", dir.path());
+        let views = model_views_at(&status, "qwen3-4b", &[dir.path().to_path_buf()]);
         assert_eq!(
             views.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
             catalogue::entries()
@@ -2069,7 +2070,7 @@ mod tests {
     fn the_library_lists_qwen4_with_its_client_files_and_the_ple_table() {
         let dir = tempfile::tempdir().unwrap();
         let status = status_with(Vec::new(), 7 << 30);
-        let views = model_views_at(&status, "qwen3-4b", dir.path());
+        let views = model_views_at(&status, "qwen3-4b", &[dir.path().to_path_buf()]);
         let qwen4 = views.iter().find(|v| v.id == "qwen4-35b-a3b").unwrap();
         assert_eq!(qwen4.label, "Qwen4-35B-A3B");
         assert_eq!(qwen4.role, ModelRole::Library);
@@ -2102,7 +2103,7 @@ mod tests {
             total: Memory::of(8 << 30),
         });
         let needs = |status: &Status| -> Vec<(String, bool)> {
-            model_views_at(status, "qwen3-4b", dir.path())
+            model_views_at(status, "qwen3-4b", &[dir.path().to_path_buf()])
                 .into_iter()
                 .map(|v| (v.id, v.needs_network))
                 .collect()
@@ -2125,7 +2126,7 @@ mod tests {
     fn the_library_offers_hy3_by_pieces() {
         assert_eq!(catalogue::find("hy3"), Some(Some(ModelId::Hy3)));
         let dir = tempfile::tempdir().unwrap();
-        let views = model_views_at(&offline_status(), "", dir.path());
+        let views = model_views_at(&offline_status(), "", &[dir.path().to_path_buf()]);
         let view = views.iter().find(|v| v.id == "hy3").expect("no row");
         assert_eq!(view.label, "Hy3");
         assert!(view.selectable);
@@ -2153,7 +2154,7 @@ mod tests {
     #[test]
     fn hy3_download_from_the_panel_stays_under_2_gb() {
         let dir = tempfile::tempdir().unwrap();
-        let views = model_views_at(&offline_status(), "", dir.path());
+        let views = model_views_at(&offline_status(), "", &[dir.path().to_path_buf()]);
         let view = views.iter().find(|v| v.id == "hy3").expect("no row");
         let bytes: u64 = view.files.iter().map(|f| f.bytes.bytes).sum();
         assert!(bytes < 2_000_000_000, "{bytes}");
@@ -2185,7 +2186,7 @@ mod tests {
         let note_with_ram = |gib: u64| {
             let mut status = offline_status();
             status.nodes.local.ram.total = Memory::of(gib << 30);
-            let views = model_views_at(&status, "", dir.path());
+            let views = model_views_at(&status, "", &[dir.path().to_path_buf()]);
             let view = views.into_iter().find(|v| v.id == "hy3").unwrap();
             assert!(view.selectable);
             view.note

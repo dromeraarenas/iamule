@@ -139,9 +139,10 @@ export component AppWindow inherits Window {
     in property <bool> require-key;
     in property <bool> require-key-known;
     in property <string> models-folder;
+    in property <[string]> models-folders;
     in property <bool> models-folder-locked;
     in property <string> settings-notice;
-    in-out property <string> folder-text: root.models-folder;
+    in-out property <string> folder-text;
     in property <int> ram-share: 70;
     in property <int> gpu-share: 90;
     in property <string> ram-share-fixed;
@@ -172,6 +173,8 @@ export component AppWindow inherits Window {
     callback language-chosen(string);
     callback language-named(string);
     callback models-folder-chosen(string);
+    callback models-folder-removed(int);
+    callback models-folder-raised(int);
     callback pick-models-folder();
     callback memory-shares-chosen(int, int);
     callback updates-toggled(bool);
@@ -188,9 +191,6 @@ export component AppWindow inherits Window {
     }
     changed theme => {
         root.apply-theme();
-    }
-    changed models-folder => {
-        root.folder-text = root.models-folder;
     }
     changed ram-share => {
         root.ram-draft = root.ram-share;
@@ -361,6 +361,7 @@ export component AppWindow inherits Window {
                     require-key: root.require-key;
                     require-key-known: root.require-key-known;
                     models-folder: root.models-folder;
+                    models-folders: root.models-folders;
                     models-folder-locked: root.models-folder-locked;
                     settings-notice: root.settings-notice;
                     read-only: root.read-only;
@@ -398,6 +399,8 @@ export component AppWindow inherits Window {
                     language-chosen(v) => { root.language-chosen(v); }
                     language-named(v) => { root.language-named(v); }
                     models-folder-chosen(v) => { root.models-folder-chosen(v); }
+                    models-folder-removed(v) => { root.models-folder-removed(v); }
+                    models-folder-raised(v) => { root.models-folder-raised(v); }
                     pick-models-folder => { root.pick-models-folder(); }
                     internet-toggled(v) => { root.internet-toggled(v); }
                 }

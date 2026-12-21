@@ -134,6 +134,9 @@
   },
   "models": [],
   "models_dir": {
+    "folders": [
+      "models"
+    ],
     "path": "C:\\Users\\someone\\AppData\\Local\\IAMule\\models",
     "source": "default"
   },

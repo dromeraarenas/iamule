@@ -1413,7 +1413,8 @@ pub(crate) fn is_network(e: &ureq::Error) -> bool {
     )
 }
 
-/// Where the models are kept: see `models_dir` for how the folder is chosen.
+/// Where new downloads go: the first models folder (see `models_dir` for how the
+/// folders are chosen).
 pub fn default_dir() -> PathBuf {
     crate::models_dir::current().path.clone()
 }
@@ -1442,20 +1443,21 @@ pub(crate) fn test_model_path(id: ModelId) -> PathBuf {
     }
 }
 
-/// The files not yet in `dir` (absent, or not the expected size). Only the size
+/// The files not yet in `dirs` (absent, or not the expected size). Only the size
 /// is checked, so a corrupt file of the right size counts as present here;
 /// `ensure` verifies the bytes and replaces it.
-pub fn missing<'a>(dir: &Path, files: &[ModelFile<'a>]) -> Vec<ModelFile<'a>> {
-    files
-        .iter()
-        .filter(|f| fs::metadata(dir.join(f.name)).map_or(true, |m| m.len() != f.size))
-        .copied()
-        .collect()
+/// A file counts as present if any folder of `dirs` has it.
+pub fn missing_in<'a>(dirs: &[impl AsRef<Path>], files: &[ModelFile<'a>]) -> Vec<ModelFile<'a>> {
+    let present = |f: &ModelFile| {
+        dirs.iter()
+            .any(|dir| fs::metadata(dir.as_ref().join(f.name)).is_ok_and(|m| m.len() == f.size))
+    };
+    files.iter().filter(|f| !present(f)).copied().collect()
 }
 
-/// Whether every GGUF of `model` is in the models folder (by size, as `missing`).
+/// Whether every GGUF of `model` is in the models folders (by size, as `missing_in`).
 pub fn on_disk(model: ModelId) -> bool {
-    missing(&default_dir(), model.files()).is_empty()
+    missing_in(crate::models_dir::folders(), model.files()).is_empty()
 }
 
 /// Callers that still pass one file of a split model get all of its GGUFs.
@@ -1493,6 +1495,10 @@ pub fn ensure_for(
     let files = &with_split_ggufs(files);
     let mut todo = Vec::new();
     for file in files {
+        // An exact copy in any of the models folders is already installed.
+        if exact_in(crate::models_dir::folders(), file) {
+            continue;
+        }
         // `install` also checks the destination: a file of the right size but
         // wrong bytes is replaced without any network request.
         match crate::local_gguf::install(file, dir, model, why) {
@@ -1543,6 +1549,11 @@ pub fn ensure_for(
         crate::local_gguf::mark_verified(&dir.join(f.name), f);
     }
     Ok(true)
+}
+
+/// Whether any of `folders` holds an exact copy of `file` (size and SHA-256).
+fn exact_in(folders: &[PathBuf], file: &ModelFile) -> bool {
+    (folders.iter()).any(|dir| crate::local_gguf::is_exact(&dir.join(file.name), file))
 }
 
 fn begin_transfer(f: &ModelFile, model: &str, why: &Why) -> Transfer {
@@ -2019,13 +2030,28 @@ mod tests {
             size: body().len() as u64,
             sha256: &sha,
         };
-        assert_eq!(missing(dir.path(), &[file]).len(), 1);
+        assert_eq!(missing_in(&[dir.path()], &[file]).len(), 1);
         let mut seen = 0;
         download(&file, dir.path(), |done| seen = done).unwrap();
         assert_eq!(seen, file.size);
         assert_eq!(fs::read(dir.path().join("m.gguf")).unwrap(), body());
         assert!(!dir.path().join("m.gguf.part").exists());
-        assert!(missing(dir.path(), &[file]).is_empty());
+        assert!(missing_in(&[dir.path()], &[file]).is_empty());
+    }
+
+    #[test]
+    fn an_exact_copy_in_another_folder_counts_as_installed() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let folders = [first.path().to_path_buf(), second.path().to_path_buf()];
+        let sha = hash_of(&body());
+        let file = model_file("http://unused.invalid/m.gguf", &sha);
+        assert!(!exact_in(&folders, &file));
+        // A truncated copy in the first folder does not count...
+        fs::write(first.path().join("m.gguf"), &body()[..3]).unwrap();
+        assert!(!exact_in(&folders, &file));
+        // ...and the exact one in the second does.
+        fs::write(second.path().join("m.gguf"), body()).unwrap();
+        assert!(exact_in(&folders, &file));
     }
 
     #[test]

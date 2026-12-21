@@ -36,9 +36,10 @@ use iamule_desktop::library::Library;
 use iamule_desktop::search::{self, Engine};
 use iamule_desktop::session::ChatSession;
 use iamule_desktop::settings::{
-    FolderError, clean_searxng, folder_locked, folder_notice, language_options, memory_notice,
-    models_folder, read_language, read_memory_shares, restart_notice, save_memory_shares,
-    save_models_folder, shares_fixed, switch_share, write_language, write_theme,
+    FolderError, clean_searxng, folder_locked, folder_notice, language_options, left_behind_notice,
+    memory_notice, models_folders, read_language, read_memory_shares, restart_notice,
+    save_memory_shares, save_models_folders, shares_fixed, switch_share, with_folder_added,
+    with_folder_raised, with_folder_removed, write_language, write_theme,
 };
 use iamule_desktop::status::Status;
 use iamule_desktop::update::{
@@ -48,7 +49,7 @@ use iamule_desktop::update::{
 use iamule_desktop::{AppWindow, Tray};
 use iamule_update::{InstallerOptions, Release, Step, Version, release_page};
 use slint::{
-    CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel,
+    CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
 
 const LOG_FILE: &str = "iamule-app.log";
@@ -221,7 +222,7 @@ enum FromApi {
     /// An event of the answer of a chat generation.
     Chat(u64, Event),
     /// The models directory as reported by `iamule models --dir`.
-    Folder(Option<String>),
+    Folder(Option<Vec<PathBuf>>),
     /// What the web search of a chat generation found.
     Searched(u64, Result<Vec<Source>, String>),
     /// GitHub's latest release; `None` if it could not be asked.
@@ -242,9 +243,12 @@ enum FromApi {
     CudaDone(Result<(), String>),
 }
 
+/// How a change to the models folders turns the current list into the new one.
+type FolderEdit<'a> = dyn Fn(&[PathBuf]) -> Result<Vec<PathBuf>, FolderError> + 'a;
+
 fn poll_folder(node_exe: PathBuf, tx: mpsc::Sender<FromApi>) {
     std::thread::spawn(move || {
-        let folder = models_folder(&node_exe);
+        let folder = models_folders(&node_exe);
         let _ = tx.send(FromApi::Folder(folder));
     });
 }
@@ -1474,37 +1478,66 @@ fn run(
         }
     });
 
-    window.on_models_folder_chosen({
+    // Adding, removing and raising a folder end the same way: save the list, restart
+    // the node and ask it which folders it uses now.
+    let edit_folders = {
         let (state, weak) = (state.clone(), weak.clone());
         let node_exe_path = node_exe_path.clone();
         let folder_tx = from_api_tx.clone();
-        move |text| {
+        Rc::new(move |edit: &FolderEdit, note: Option<String>| {
             let Some(window) = weak.upgrade() else { return };
             if window.get_read_only() {
                 return;
             }
+            let current: Vec<PathBuf> = window
+                .get_models_folders()
+                .iter()
+                .map(|folder| PathBuf::from(folder.as_str()))
+                .collect();
             let locked = window.get_models_folder_locked();
-            let config_dir = match config_dir() {
-                Ok(dir) => dir,
-                Err(e) => {
-                    window.set_settings_notice(
-                        folder_notice(&FolderError::Write(e.to_string())).into(),
-                    );
-                    return;
-                }
-            };
-            match save_models_folder(&config_dir, &text, locked) {
-                Err(err) => {
-                    window.set_settings_notice(folder_notice(&err).into());
-                }
-                Ok(folder) => {
-                    window.set_folder_text(folder.display().to_string().into());
-                    window.set_settings_notice(state.restart_children().into());
+            let saved = edit(&current).and_then(|folders| {
+                let dir = config_dir().map_err(|e| FolderError::Write(e.to_string()))?;
+                save_models_folders(&dir, &folders, locked)
+            });
+            match saved {
+                Err(err) => window.set_settings_notice(folder_notice(&err).into()),
+                Ok(()) => {
+                    window.set_folder_text("".into());
+                    let restart = state.restart_children();
+                    let notice = match note {
+                        Some(note) => format!("{restart} {note}"),
+                        None => restart,
+                    };
+                    window.set_settings_notice(notice.into());
                     poll_folder(node_exe_path.clone(), folder_tx.clone());
                     state.refresh(&window);
                 }
             }
+        })
+    };
+    window.on_models_folder_chosen({
+        let edit_folders = edit_folders.clone();
+        move |text| edit_folders(&|folders| with_folder_added(folders, &text), None)
+    });
+    window.on_models_folder_removed({
+        let edit_folders = edit_folders.clone();
+        let weak = weak.clone();
+        move |index| {
+            let note = weak.upgrade().and_then(|window| {
+                let folder = window.get_models_folders().row_data(index as usize)?;
+                left_behind_notice(Path::new(folder.as_str()))
+            });
+            edit_folders(
+                &|folders| Ok(with_folder_removed(folders, index as usize)),
+                note,
+            )
         }
+    });
+    window.on_models_folder_raised(move |index| {
+        edit_folders(
+            &|folders| Ok(with_folder_raised(folders, index as usize)),
+            None,
+        )
     });
     window.on_memory_shares_chosen({
         let (state, weak) = (state.clone(), weak.clone());
@@ -1654,10 +1687,13 @@ fn run(
                             );
                         }
                     },
-                    FromApi::Folder(folder) => {
-                        if let Some(folder) = folder {
-                            window.set_models_folder(folder.clone().into());
-                            window.set_folder_text(folder.into());
+                    FromApi::Folder(folders) => {
+                        if let Some(folders) = folders {
+                            let shown: Vec<SharedString> = (folders.iter())
+                                .map(|folder| folder.display().to_string().into())
+                                .collect();
+                            window.set_models_folder(shown[0].clone());
+                            window.set_models_folders(ModelRc::new(VecModel::from(shown)));
                         }
                     }
                     FromApi::CudaOffer(offer) => {

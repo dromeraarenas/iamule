@@ -369,11 +369,17 @@ msgstr "Carpeta de modelos"
 msgid "Fixed by the IAMULE_MODELS_DIR variable."
 msgstr "La fija la variable IAMULE_MODELS_DIR."
 
-msgid "Changing it restarts the node. Models already downloaded are not moved."
-msgstr "Cambiarla reinicia el nodo. Los modelos ya descargados no se mueven."
+msgid "New downloads go to the first folder; a file is looked for in order. Changing the list restarts the node. Models already downloaded are not moved."
+msgstr "Los modelos nuevos van a la primera carpeta; un fichero se busca en orden. Cambiar la lista reinicia el nodo. Los modelos ya descargados no se mueven."
 
-msgid "Change folder"
-msgstr "Cambiar carpeta"
+msgid "Add folder"
+msgstr "Añadir carpeta"
+
+msgid "Move up"
+msgstr "Subir"
+
+msgid "Remove"
+msgstr "Quitar"
 
 msgid "Performance and GPU"
 msgstr "Rendimiento y GPU"
@@ -862,6 +868,14 @@ msgstr "Escribe la ruta completa de la carpeta (por ejemplo D:\\modelos)."
 msgctxt "rust"
 msgid "That path is a file, not a folder."
 msgstr "Esa ruta es un fichero, no una carpeta."
+
+msgctxt "rust"
+msgid "The models folders are not known yet. Try again in a moment."
+msgstr "Aún no se conocen las carpetas de modelos. Prueba de nuevo en un momento."
+
+msgctxt "rust"
+msgid "The models in {} no longer show up; they are not deleted."
+msgstr "Los modelos de {} dejarán de verse; no se borran."
 
 msgctxt "rust"
 msgid "The folder is fixed by the {} variable."

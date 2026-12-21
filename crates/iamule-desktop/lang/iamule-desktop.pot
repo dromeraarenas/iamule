@@ -369,10 +369,16 @@ msgstr ""
 msgid "Fixed by the IAMULE_MODELS_DIR variable."
 msgstr ""
 
-msgid "Changing it restarts the node. Models already downloaded are not moved."
+msgid "New downloads go to the first folder; a file is looked for in order. Changing the list restarts the node. Models already downloaded are not moved."
 msgstr ""
 
-msgid "Change folder"
+msgid "Add folder"
+msgstr ""
+
+msgid "Move up"
+msgstr ""
+
+msgid "Remove"
 msgstr ""
 
 msgid "Performance and GPU"
@@ -861,6 +867,14 @@ msgstr ""
 
 msgctxt "rust"
 msgid "That path is a file, not a folder."
+msgstr ""
+
+msgctxt "rust"
+msgid "The models folders are not known yet. Try again in a moment."
+msgstr ""
+
+msgctxt "rust"
+msgid "The models in {} no longer show up; they are not deleted."
 msgstr ""
 
 msgctxt "rust"

@@ -160,8 +160,8 @@ struct Api {
     last_download: Arc<Mutex<LastDownload>>,
     /// Set on shutdown so a running download stops instead of holding it up.
     cancel: Arc<AtomicBool>,
-    /// Where the models are kept: what a deletion removes from.
-    models_dir: PathBuf,
+    /// Every folder the models are kept in: what a deletion removes from.
+    models_dir: Vec<PathBuf>,
 }
 
 /// The last download the API ran: which model and, if it failed, a message
@@ -213,7 +213,7 @@ impl Api {
             downloading: Arc::new(AtomicBool::new(false)),
             last_download: Arc::default(),
             cancel: Arc::new(AtomicBool::new(false)),
-            models_dir: models::default_dir(),
+            models_dir: crate::models_dir::folders().to_vec(),
         }
     }
 }
@@ -1295,7 +1295,10 @@ struct Plan {
 fn plan(model: Option<ModelId>) -> Result<Plan> {
     let dir = models::default_dir();
     let files = models::model_files(model);
-    let mut bytes: u64 = models::missing(&dir, &files).iter().map(|f| f.size).sum();
+    let mut bytes: u64 = models::missing_in(crate::models_dir::folders(), &files)
+        .iter()
+        .map(|f| f.size)
+        .sum();
     let mut total: u64 = files.iter().map(|f| f.size).sum();
     let mut pieces = Vec::new();
     if let Some(id) = model {
@@ -4398,7 +4401,7 @@ mod tests {
         );
         let models = dir.path().join("models");
         std::fs::create_dir_all(&models).unwrap();
-        api.models_dir = models.clone();
+        api.models_dir = vec![models.clone()];
         let gguf = models.join(ModelId::Qwen35_0_8b.file().name);
         std::fs::write(&gguf, [0u8; 64]).unwrap();
         (Arc::new(api), gguf)

@@ -79,9 +79,45 @@ pub fn seed(args: SeedArgs, model: ModelId) -> Result<()> {
 /// How much of a local copy is read at once, so a slow disk shows progress.
 const READ_CHUNK: usize = 4 << 20;
 
-/// Where the pieces of `model` live: `models/<file stem>/pieces`.
+/// Where the pieces of `model` live: `<models folder>/<file stem>/pieces`.
 pub fn pieces_dir(model: ModelId) -> PathBuf {
-    pieces_dir_in(&models::default_dir(), model)
+    pieces_dir_among(crate::models_dir::folders(), model)
+}
+
+/// [`pieces_dir`] over the ordered `folders`: beside the GGUF in use (the first
+/// folder that has it); without one, in the folder that already has pieces of the
+/// model; otherwise in the first folder.
+pub fn pieces_dir_among(folders: &[PathBuf], model: ModelId) -> PathBuf {
+    let holds_gguf = |dir: &&PathBuf| dir.join(model.file().name).is_file();
+    let holds_pieces = |dir: &&PathBuf| pieces_dir_in(dir, model).is_dir();
+    let dir = (folders.iter().find(holds_gguf))
+        .or_else(|| folders.iter().find(holds_pieces))
+        .or(folders.first());
+    let chosen = pieces_dir_in(dir.map_or(Path::new("models"), PathBuf::as_path), model);
+    warn_orphan_pieces(folders, model, &chosen);
+    chosen
+}
+
+/// Says, once per folder, which pieces of `model` are left unused in a folder other than
+/// the one chosen: they are not moved or deleted.
+fn warn_orphan_pieces(folders: &[PathBuf], model: ModelId, chosen: &Path) {
+    static SAID: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    for dir in folders {
+        let pieces = pieces_dir_in(dir, model);
+        let orphan =
+            pieces != chosen && std::fs::read_dir(&pieces).is_ok_and(|mut d| d.next().is_some());
+        let mut said = SAID
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if orphan && !said.contains(&pieces) {
+            tracing::warn!(
+                "pieces of {model} in {} are not used: the model's pieces are kept in {}",
+                pieces.display(),
+                chosen.display()
+            );
+            said.push(pieces);
+        }
+    }
 }
 
 /// The same inside the models folder `dir`.
@@ -1985,6 +2021,37 @@ mod tests {
     use crate::testserver::{Mode, Server, synthetic_gguf};
     use sha2::{Digest, Sha256};
     use std::time::Duration;
+
+    #[test]
+    fn pieces_go_beside_the_gguf_in_use() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let folders = [first.path().to_path_buf(), second.path().to_path_buf()];
+        let model = ModelId::Qwen3_4b;
+        // Nothing anywhere: the first folder.
+        assert_eq!(
+            pieces_dir_among(&folders, model),
+            pieces_dir_in(first.path(), model)
+        );
+        // Only pieces already in the second folder: they stay there.
+        std::fs::create_dir_all(pieces_dir_in(second.path(), model)).unwrap();
+        assert_eq!(
+            pieces_dir_among(&folders, model),
+            pieces_dir_in(second.path(), model)
+        );
+        // The GGUF in the second folder wins over a pieces folder in the first.
+        std::fs::create_dir_all(pieces_dir_in(first.path(), model)).unwrap();
+        std::fs::write(second.path().join(model.file().name), b"x").unwrap();
+        assert_eq!(
+            pieces_dir_among(&folders, model),
+            pieces_dir_in(second.path(), model)
+        );
+        // With the GGUF in both, the first folder.
+        std::fs::write(first.path().join(model.file().name), b"x").unwrap();
+        assert_eq!(
+            pieces_dir_among(&folders, model),
+            pieces_dir_in(first.path(), model)
+        );
+    }
 
     struct Fixture {
         server: Server,

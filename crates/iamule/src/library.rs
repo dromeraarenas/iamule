@@ -40,11 +40,17 @@ pub(crate) fn free_space(dir: &Path) -> Option<u64> {
         .and_then(|path| memory::free_disk(path).ok())
 }
 
-/// `Models: <path> (<why>, <free> free)\n`; the free space is left out if unknown.
+/// `Models: <path>[, <more>…] (<why>, <free> free)\n`; `free` is the space of the first
+/// folder and is left out if unknown.
 pub fn folder_line(dir: &ModelsDir, free: Option<u64>) -> String {
     let why = dir.source.describe();
     let free = free.map_or_else(String::new, |free| format!(", {} free", human(free)));
-    format!("Models: {} ({why}{free})\n", dir.path.display())
+    let folders: Vec<_> = dir
+        .folders
+        .iter()
+        .map(|f| f.display().to_string())
+        .collect();
+    format!("Models: {} ({why}{free})\n", folders.join(", "))
 }
 
 /// The line `iamule status` starts with.
@@ -62,7 +68,7 @@ pub fn listing(dir: &ModelsDir, free: Option<u64>) -> String {
         "  {:<30} {:<38} {:>10} {:>10}  {:<17}  STATE",
         "ID", "NAME", "SIZE", "MEMORY", "RUNS"
     );
-    for view in ui_status::model_views_at(&ui_status::offline_status(), "", &dir.path) {
+    for view in ui_status::model_views_at(&ui_status::offline_status(), "", &dir.folders) {
         let runs = if view.needs_network {
             "needs the network"
         } else {
@@ -158,11 +164,11 @@ pub struct Deleted {
     pub error: Option<anyhow::Error>,
 }
 
-/// Deletes what [`removable`] lists and the `<stem>` folder if that leaves it empty;
-/// never `dir`. `None` if there was nothing to delete. A file that cannot be removed
+/// Deletes what [`removable`] lists in every folder of `dirs` and the `<stem>` folder
+/// if that leaves it empty; never a folder of `dirs`. `None` if there was nothing to delete. A file that cannot be removed
 /// (one the OS keeps open) does not stop the rest: the error comes with what was freed.
-pub fn delete(dir: &Path, model: ModelId) -> Option<Deleted> {
-    let paths = removable(dir, model);
+pub fn delete(dirs: &[PathBuf], model: ModelId) -> Option<Deleted> {
+    let paths: Vec<PathBuf> = dirs.iter().flat_map(|dir| removable(dir, model)).collect();
     if paths.is_empty() {
         return None;
     }
@@ -199,7 +205,9 @@ pub fn run(args: ModelsArgs, assume_yes: bool) -> Result<()> {
     }
     let dir = models_dir::current();
     if args.dir {
-        println!("{}", dir.path.display());
+        for folder in &dir.folders {
+            println!("{}", folder.display());
+        }
     } else if args.purge {
         purge_asking(dir, assume_yes)?;
     } else {
@@ -352,18 +360,25 @@ fn confirm_yes(question: &str) -> Result<bool> {
 }
 
 fn purge_asking(dir: &ModelsDir, assume_yes: bool) -> Result<()> {
-    print!("{}", folder_line(dir, None));
-    if !dir.path.is_dir() {
+    for folder in &dir.folders {
+        purge_folder_asking(folder, assume_yes)?;
+    }
+    Ok(())
+}
+
+fn purge_folder_asking(folder: &Path, assume_yes: bool) -> Result<()> {
+    println!("Models: {}", folder.display());
+    if !folder.is_dir() {
         println!("Nothing to delete: the folder does not exist.");
         return Ok(());
     }
-    let plan = plan(&dir.path)?;
+    let plan = plan(folder)?;
     println!("IAMule models in it: {}", human(plan.bytes));
     if !assume_yes && !confirm_yes("Delete them? [y/N] ")? {
         println!("Nothing deleted.");
         return Ok(());
     }
-    purge(&dir.path, &plan)?;
+    purge(folder, &plan)?;
     println!("Deleted {}.", human(plan.bytes));
     for path in &plan.left {
         println!("Left in place (not an IAMule file): {}", path.display());
@@ -429,10 +444,7 @@ mod tests {
     use crate::models_dir::DirSource;
 
     fn here(path: &str) -> ModelsDir {
-        ModelsDir {
-            path: PathBuf::from(path),
-            source: DirSource::Default,
-        }
+        ModelsDir::new(vec![PathBuf::from(path)], DirSource::Default)
     }
 
     #[test]
@@ -463,12 +475,13 @@ mod tests {
     #[test]
     fn the_listing_shows_the_catalogue_columns_of_every_row() {
         let root = tempfile::tempdir().unwrap();
-        let dir = ModelsDir {
-            path: root.path().to_path_buf(),
-            source: DirSource::Default,
-        };
+        let dir = ModelsDir::new(vec![root.path().to_path_buf()], DirSource::Default);
         let text = listing(&dir, None);
-        let views = ui_status::model_views_at(&ui_status::offline_status(), "", root.path());
+        let views = ui_status::model_views_at(
+            &ui_status::offline_status(),
+            "",
+            &[root.path().to_path_buf()],
+        );
         assert_eq!(text.lines().count(), views.len() + 2); // folder line + header
         for view in &views {
             let row = text
@@ -495,10 +508,7 @@ mod tests {
                 .set_len(file.size)
                 .unwrap();
         }
-        let dir = ModelsDir {
-            path: root.path().to_path_buf(),
-            source: DirSource::Default,
-        };
+        let dir = ModelsDir::new(vec![root.path().to_path_buf()], DirSource::Default);
         let text = listing(&dir, None);
         let row = text
             .lines()
@@ -517,6 +527,27 @@ mod tests {
         let plan = plan(dir).unwrap();
         purge(dir, &plan).unwrap();
         plan
+    }
+
+    #[test]
+    fn delete_and_purge_cover_every_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let (one, two) = (root.path().join("one"), root.path().join("two"));
+        let gguf = ModelId::Qwen3_4b.file().name;
+        write(&one.join(gguf), 10);
+        write(&two.join("Qwen3-4B-Q4_K_M").join("pieces").join("t0"), 100);
+        write(&two.join("photo.jpg"), 3);
+        let dirs = [one.clone(), two.clone()];
+        assert_eq!(delete(&dirs, ModelId::Qwen3_4b).unwrap().freed, 110);
+        assert!(!one.join(gguf).exists());
+        assert!(!two.join("Qwen3-4B-Q4_K_M").join("pieces").exists());
+        assert!(delete(&dirs, ModelId::Qwen3_4b).is_none());
+
+        write(&one.join("tokenizer.json"), 5);
+        write(&two.join(models::DRAFT.name), 7);
+        purge_asking(&ModelsDir::new(dirs.to_vec(), DirSource::Config), true).unwrap();
+        assert!(!one.join("tokenizer.json").exists() && !two.join(models::DRAFT.name).exists());
+        assert!(two.join("photo.jpg").exists(), "what is not IAMule's stays");
     }
 
     #[test]
@@ -643,13 +674,14 @@ mod tests {
         write(&dir.join("tokenizer.json"), 5);
         write(&dir.join(models::DRAFT.name), 7);
         write(&dir.join(ModelId::Qwen3_14b.file().name), 9);
-        assert_eq!(delete(dir, ModelId::Qwen3_4b).unwrap().freed, 110);
+        let dirs = [dir.to_path_buf()];
+        assert_eq!(delete(&dirs, ModelId::Qwen3_4b).unwrap().freed, 110);
         assert!(!dir.join(gguf).exists());
         assert!(!dir.join("Qwen3-4B-Q4_K_M").join("pieces").exists());
         assert!(dir.join("Qwen3-4B-Q4_K_M").join("notes.txt").exists());
         assert!(dir.join("tokenizer.json").exists() && dir.join(models::DRAFT.name).exists());
         assert!(dir.join(ModelId::Qwen3_14b.file().name).exists());
-        assert!(delete(dir, ModelId::Qwen3_4b).is_none()); // twice is not an error
+        assert!(delete(&dirs, ModelId::Qwen3_4b).is_none()); // twice is not an error
         assert!(dir.exists());
     }
 
