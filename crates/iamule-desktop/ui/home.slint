@@ -109,6 +109,8 @@ export component HomePage inherits Rectangle {
     callback agent-create(string);
     callback agent-model-chosen(string, string);
     callback agent-revoke(string);
+    callback agent-rename(string, string);
+    callback agent-delete(string);
     callback config-kind-chosen(int);
     callback opencode-configure();
     // The node.
@@ -124,8 +126,11 @@ export component HomePage inherits Rectangle {
     // The naming dialog: a property of the page, so a poll never closes it.
     property <bool> naming;
     property <string> typed-name;
+    // The id of the agent being renamed; empty when the dialog adds one.
+    property <string> renaming;
 
     function open-naming(preset: string) {
+        root.renaming = "";
         root.typed-name = preset;
         root.naming = true;
     }
@@ -405,6 +410,14 @@ export component HomePage inherits Rectangle {
                 revoke(id) => {
                     root.agent-revoke(id);
                 }
+                rename(id, name) => {
+                    root.renaming = id;
+                    root.typed-name = name;
+                    root.naming = true;
+                }
+                delete(id) => {
+                    root.agent-delete(id);
+                }
                 config-kind-chosen(kind) => {
                     root.config-kind-chosen(kind);
                 }
@@ -416,10 +429,16 @@ export component HomePage inherits Rectangle {
     }
 
     if root.naming: NamingDialog {
+        title: root.renaming != "" ? @tr("Rename agent") : @tr("New agent");
+        action: root.renaming != "" ? @tr("Save") : @tr("Create");
         typed-name <=> root.typed-name;
         create(name) => {
             root.naming = false;
-            root.agent-create(name);
+            if root.renaming != "" {
+                root.agent-rename(root.renaming, name);
+            } else {
+                root.agent-create(name);
+            }
         }
         cancelled => {
             root.naming = false;

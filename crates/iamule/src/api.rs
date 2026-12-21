@@ -44,7 +44,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use clap::{Args, ValueEnum};
 use futures::FutureExt;
@@ -278,6 +278,8 @@ fn app(state: Shared, panel_origin: HeaderValue) -> Router {
         .route("/api/agents/settings", post(agents_settings))
         .route("/api/agents/{id}/model", post(set_agent_model))
         .route("/api/agents/{id}/revoke", post(revoke_agent))
+        .route("/api/agents/{id}/name", post(rename_agent))
+        .route("/api/agents/{id}", delete(delete_agent))
         .layer(from_fn_with_state(state.clone(), note_client))
         .layer(from_fn_with_state(panel_origin.clone(), panel_cors))
         .layer(from_fn_with_state(panel_origin, local_guard))
@@ -867,7 +869,7 @@ async fn panel_cors(State(panel): State<HeaderValue>, request: Request, next: Ne
     if matches!(decision, Cors::Preflight) {
         headers.insert(
             ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, POST"),
+            HeaderValue::from_static("GET, POST, DELETE"),
         );
         headers.insert(
             ACCESS_CONTROL_ALLOW_HEADERS,
@@ -1162,6 +1164,18 @@ async fn list_agents(State(state): State<Shared>, headers: HeaderMap) -> Respons
     .into_response()
 }
 
+fn bad_name_message() -> String {
+    format!(
+        "the agent needs a name with letters or digits, at most {} characters",
+        crate::agents::MAX_NAME
+    )
+}
+
+/// The app says it in the person's language: it knows this text by its start.
+fn name_taken_message() -> String {
+    "an agent with this name already has access".into()
+}
+
 #[derive(Deserialize)]
 struct NewAgent {
     name: String,
@@ -1179,17 +1193,8 @@ async fn create_agent(
     };
     match api.agents.create(&request.name) {
         Ok(agent) => (StatusCode::CREATED, Json(agent_json(&agent, &[], None))).into_response(),
-        Err(CreateError::BadName) => error(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "the agent needs a name with letters or digits, at most {} characters",
-                crate::agents::MAX_NAME
-            ),
-        ),
-        Err(CreateError::Duplicate) => error(
-            StatusCode::CONFLICT,
-            "an agent with this name already has access".into(),
-        ),
+        Err(CreateError::BadName) => error(StatusCode::BAD_REQUEST, bad_name_message()),
+        Err(CreateError::Duplicate) => error(StatusCode::CONFLICT, name_taken_message()),
         Err(CreateError::Io(why)) => save_failed(&why),
     }
 }
@@ -1251,6 +1256,51 @@ async fn revoke_agent(
         Err(refused) => return refused,
     };
     changed_agent(&api, &id, |agents| agents.revoke(&id))
+}
+
+#[derive(Deserialize)]
+struct NewName {
+    name: String,
+}
+
+async fn rename_agent(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(request): Json<NewName>,
+) -> Response {
+    use crate::agents::CreateError;
+    let api = match agents_api(&state, &headers) {
+        Ok(api) => api,
+        Err(refused) => return refused,
+    };
+    let renamed = match api.agents.rename(&id, &request.name) {
+        Ok(renamed) => Ok(renamed),
+        Err(CreateError::BadName) => {
+            return error(StatusCode::BAD_REQUEST, bad_name_message());
+        }
+        Err(CreateError::Duplicate) => return error(StatusCode::CONFLICT, name_taken_message()),
+        Err(CreateError::Io(why)) => Err(anyhow::anyhow!(why)),
+    };
+    changed_agent(&api, &id, |_| renamed)
+}
+
+/// Removes the agent and its key; what it asked stays in the activity, so the
+/// totals do not change.
+async fn delete_agent(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let api = match agents_api(&state, &headers) {
+        Ok(api) => api,
+        Err(refused) => return refused,
+    };
+    match api.agents.delete(&id) {
+        Ok(true) => Json(json!({ "id": id, "deleted": true })).into_response(),
+        Ok(false) => error(StatusCode::NOT_FOUND, format!("unknown agent: {id}")),
+        Err(e) => save_failed(&format!("{e:#}")),
+    }
 }
 
 #[derive(Deserialize)]
@@ -3427,7 +3477,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert_eq!(
             response.headers()[ACCESS_CONTROL_ALLOW_METHODS],
-            "GET, POST"
+            "GET, POST, DELETE"
         );
         assert_eq!(
             response.headers()[ACCESS_CONTROL_ALLOW_HEADERS],
@@ -5552,6 +5602,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_is_renamed_and_deleted_and_its_name_can_be_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_api, app) = agents_app(&dir).await;
+        let new = |name: &'static str| {
+            call(
+                &app,
+                Method::POST,
+                "/api/agents",
+                Some(json!({ "name": name })),
+                &[],
+            )
+        };
+        let (_, _, first) = new("Open Code").await;
+        new("Other").await;
+        let (status, _, agent) = call(
+            &app,
+            Method::POST,
+            "/api/agents/open-code/name",
+            Some(json!({ "name": " Work PC " })),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (agent["id"].as_str(), agent["name"].as_str()),
+            (Some("open-code"), Some("Work PC"))
+        );
+        assert_eq!(agent["key"], first["key"], "the key does not change");
+
+        let (status, _, body) =
+            call(&app, Method::DELETE, "/api/agents/open-code", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["deleted"], true);
+        let (_, _, list) = call(&app, Method::GET, "/api/agents", None, &[]).await;
+        assert_eq!(
+            list["agents"].as_array().unwrap().len(),
+            1,
+            "gone from the list"
+        );
+        let (status, ..) = call(&app, Method::DELETE, "/api/agents/open-code", None, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Its name is free again, with a new id and key.
+        let (status, _, again) = new("Open Code").await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(again["id"], "open-code-2");
+        assert_ne!(again["key"], first["key"]);
+        assert_eq!(again["requests"], 0);
+    }
+
+    #[tokio::test]
+    async fn bad_renames_and_deletes_say_why_and_stay_on_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_api, app) = agents_app(&dir).await;
+        for name in ["a", "b"] {
+            call(
+                &app,
+                Method::POST,
+                "/api/agents",
+                Some(json!({ "name": name })),
+                &[],
+            )
+            .await;
+        }
+        let rename = |uri: &'static str, name: &'static str| {
+            call(&app, Method::POST, uri, Some(json!({ "name": name })), &[])
+        };
+        assert_eq!(
+            rename("/api/agents/a/name", "  ").await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (status, _, body) = rename("/api/agents/a/name", "B").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body["error"]["message"],
+            "an agent with this name already has access"
+        );
+        let (status, _, body) = rename("/api/agents/nobody/name", "x").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["message"], "unknown agent: nobody");
+        let (status, ..) = call(&app, Method::DELETE, "/api/agents/nobody", None, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let outside = [("host", "192.168.1.5:4667")];
+        let (status, ..) = call(&app, Method::DELETE, "/api/agents/a", None, &outside).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, ..) = call(
+            &app,
+            Method::POST,
+            "/api/agents/a/name",
+            Some(json!({ "name": "z" })),
+            &outside,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (_, _, list) = call(&app, Method::GET, "/api/agents", None, &[]).await;
+        assert_eq!(
+            list["agents"].as_array().unwrap().len(),
+            2,
+            "nothing changed"
+        );
+    }
+
+    #[tokio::test]
     async fn bad_requests_to_the_agents_routes_say_why() {
         let dir = tempfile::tempdir().unwrap();
         let (_api, app) = agents_app(&dir).await;
@@ -5692,6 +5844,10 @@ mod tests {
         assert_eq!(headers[ACCESS_CONTROL_ALLOW_ORIGIN], PANEL_ORIGIN);
         let (status, ..) = call(&app, Method::OPTIONS, "/api/agents", None, &panel).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+        // Deleting is a method a page has to ask for first.
+        let (status, headers, _) = call(&app, Method::OPTIONS, "/api/agents/a", None, &panel).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(headers[ACCESS_CONTROL_ALLOW_METHODS], "GET, POST, DELETE");
     }
 
     #[tokio::test]

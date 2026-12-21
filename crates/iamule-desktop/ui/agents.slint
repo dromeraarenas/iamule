@@ -181,11 +181,15 @@ export component AgentDetail inherits Rectangle {
     in property <string> notice;
     callback model-chosen(string, string);
     callback revoke(string);
+    // The agent id and its current name: the page opens the naming dialog.
+    callback rename(string, string);
+    callback delete(string);
     callback config-kind-chosen(int);
     callback opencode-configure();
 
     // The dialogs: properties of the panel, so a poll never closes them.
     property <bool> confirm-revoke;
+    property <bool> confirm-delete;
     property <bool> confirm-opencode;
 
     function format-label(kind: int) -> string {
@@ -221,6 +225,22 @@ export component AgentDetail inherits Rectangle {
                         color: Theme.text;
                         font-size: Theme.font-title;
                         font-weight: 700;
+                    }
+                    if row.key == root.selected-agent && row.known: HorizontalLayout {
+                        spacing: Theme.space-s;
+                        alignment: start;
+                        Button {
+                            text: @tr("Rename");
+                            clicked => {
+                                root.rename(row.key, row.name);
+                            }
+                        }
+                        Button {
+                            text: @tr("Delete");
+                            clicked => {
+                                root.confirm-delete = true;
+                            }
+                        }
                     }
                 }
                 if root.key != "": VerticalLayout {
@@ -397,6 +417,20 @@ export component AgentDetail inherits Rectangle {
             }
         }
     }
+    for row in root.agents: VerticalLayout {
+        if root.confirm-delete && row.key == root.selected-agent: Confirm {
+            question: @tr("Delete {}?", row.name);
+            detail: @tr("Its key will be removed and the agent will leave the list. Its past activity stays in the totals.");
+            yes: @tr("Confirm delete agent");
+            confirmed => {
+                root.confirm-delete = false;
+                root.delete(row.key);
+            }
+            cancelled => {
+                root.confirm-delete = false;
+            }
+        }
+    }
     if root.confirm-opencode: Confirm {
         question: @tr("Set up OpenCode");
         detail: @tr("{} will be written. If it already exists, a copy is kept.", root.opencode-path);
@@ -411,8 +445,11 @@ export component AgentDetail inherits Rectangle {
     }
 }
 
-// Asks for the name of a new agent (or of the key added to one without it).
+// Asks for the name of a new agent (or of the key added to one without it, or the
+// new name of an existing one).
 export component NamingDialog inherits Rectangle {
+    in property <string> title: @tr("New agent");
+    in property <string> action: @tr("Create");
     in-out property <string> typed-name;
     callback create(string);
     callback cancelled();
@@ -432,7 +469,7 @@ export component NamingDialog inherits Rectangle {
             padding: Theme.space-xl;
             spacing: Theme.space-m;
             Text {
-                text: @tr("New agent");
+                text: root.title;
                 color: Theme.text;
                 font-size: Theme.font-title;
                 font-weight: 700;
@@ -457,7 +494,7 @@ export component NamingDialog inherits Rectangle {
                     }
                 }
                 Button {
-                    text: @tr("Create");
+                    text: root.action;
                     primary: true;
                     clicked => {
                         if root.typed-name != "" {

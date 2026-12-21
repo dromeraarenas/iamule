@@ -17,6 +17,8 @@ of each tag are its section below.
 
 - Desktop: the node the app starts may download the pieces of the network's models it chooses to serve (it starts with `-y`), so a new PC without models serves its part of the ladder instead of waiting for pieces that never come (#240). It stays within the disk budget (70 % of the free disk space) and the models folder, and `-y` also lets it download the GPU libraries it needs (CUDA, Vulkan, relay), which that budget does not count; in Local mode (`--no-internet`) the app never passes it; Settings has a «Download model pieces» switch, on by default, that says so; off, the node serves only what is already on disk.
 
+- Agents: an agent can be deleted and renamed, not only revoked. `DELETE /api/agents/{id}` removes the agent and its key from the list (its past requests stay in the totals, and its name can be used again: the new agent gets a new id, so it does not inherit them) and `POST /api/agents/{id}/name` renames it keeping its key, both only from this machine like the other agent routes; the agent's page has «Renombrar» and «Borrar» buttons (the latter with confirmation, also for agents without access). The requests without a key («Desconocida») still cannot be hidden or deleted. (#232)
+
 ### Fixed
 
 - Desktop: the Downloads screen shows an import from a local copy as an import, not a download (#233). It says «Importando», its cut reads «Interrumpida: IAMule se cerró mientras importaba» and its origin «Copia local en este equipo: no usa internet»; the models adopted at start (new transfer purpose `adopted`, «Ya estaba en este equipo») no longer say «Uso como cliente».

@@ -87,6 +87,21 @@ msgstr ""
 msgid "Confirm remove access"
 msgstr ""
 
+msgid "Rename"
+msgstr ""
+
+msgid "Delete {}?"
+msgstr ""
+
+msgid "Its key will be removed and the agent will leave the list. Its past activity stays in the totals."
+msgstr ""
+
+msgid "Confirm delete agent"
+msgstr ""
+
+msgid "Rename agent"
+msgstr ""
+
 msgid "Set up OpenCode"
 msgstr ""
 
