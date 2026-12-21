@@ -11,6 +11,8 @@ of each tag are its section below.
 
 ### Added
 
+- Desktop: the Downloads screen lists every transfer — what the Download button fetches, the pieces asked of other nodes (which node, its speed, and when Hugging Face is used instead), what the node downloads for the layers it serves, imports from a local copy and the GPU libraries — each with its purpose, origin, bytes, speed, time left and state; a stopped one says why (no connection, the server's status, retries, disk space, cancelled) and how to resume it, also after a restart. A second tab lists what this node sent. The sidebar marks Downloads while one runs. API: `GET /api/downloads` (#205).
+- Desktop: an update icon in the sidebar, beside the language, when a newer release is out or nodes are running a newer network version (#191). It opens a panel with this version and the new one, a summary of the release notes, a link to the release and the "Update to X.Y.Z" button of #175 (same confirmation). It shows the download, the signature check and why an update failed; with "Check for updates" off there is no icon.
 - API: `tool_choice: "required"` and a named function force a tool call (#195). The answer is prefilled with the opening of a call in the model's own format (and the function's name), and read back as `tool_calls`; small models with a long agent prompt no longer answer with the code as text. Asking for it without `tools`, or naming a function that is not offered, is a 400. A coordinator of an earlier version does not prefill: there it acts as `auto`.
 
 ### Changed

@@ -1,3 +1,4 @@
+import { Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 export enum Page { home, network, models, downloads, credits, settings, about }
@@ -122,6 +123,8 @@ component NavButton inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     in property <bool> active;
+    // A dot for something going on (a download), told to screen readers too.
+    in property <bool> badge;
     callback clicked();
 
     width: 44px;
@@ -132,6 +135,7 @@ component NavButton inherits Rectangle {
     border-color: Theme.accent;
     accessible-role: button;
     accessible-label: root.label;
+    accessible-description: root.badge ? @tr("A download is running") : "";
     accessible-action-default => {
         root.clicked();
     }
@@ -148,6 +152,14 @@ component NavButton inherits Rectangle {
         colorize: root.active ? Theme.accent : Theme.muted;
         width: 22px;
         height: 22px;
+    }
+    if root.badge: Rectangle {
+        x: root.width - 14px;
+        y: 6px;
+        width: 8px;
+        height: 8px;
+        border-radius: Theme.radius-s;
+        background: Theme.accent;
     }
     if area.has-hover: Hint {
         x: root.width + 6px;
@@ -284,6 +296,144 @@ component NodeButton inherits Rectangle {
     }
 }
 
+// The update icon: shown when a newer release is out (or nodes about run a newer network
+// version) and the "Check for updates" switch is on. It opens a quick panel with the
+// versions, the release notes, a link to the release and the update button (which asks
+// the same confirmation as Settings).
+component UpdateButton inherits Rectangle {
+    in property <string> app-version;
+    in property <string> update-version;
+    in property <string> update-status;
+    in property <string> update-notes;
+    in property <string> update-network;
+    in property <bool> update-busy;
+    in property <bool> update-failed;
+    callback update-clicked();
+    callback page-opened();
+
+    property <color> tone: root.update-failed ? Theme.warn : Theme.accent;
+    // A release to install; without one the icon only says a newer network is about.
+    property <bool> has-release: root.update-version != "";
+    property <string> label: root.has-release
+        ? @tr("Update available: {}", root.update-version)
+        : @tr("A newer network version is out: {}", root.update-network);
+
+    width: 44px;
+    height: 44px;
+    border-radius: Theme.radius-m;
+    background: area.has-hover ? Theme.hover : transparent;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-description: root.update-status;
+    accessible-action-default => {
+        panel.show();
+    }
+
+    Image {
+        source: @image-url("icons/update.svg");
+        colorize: root.tone;
+        width: 22px;
+        height: 22px;
+        accessible-role: none;
+    }
+    Rectangle {
+        x: parent.width - 14px;
+        y: 6px;
+        width: 8px;
+        height: 8px;
+        border-radius: Theme.radius-s;
+        background: root.tone;
+    }
+    if area.has-hover: Hint {
+        x: root.width + 6px;
+        y: (root.height - self.height) / 2;
+        text: root.label;
+    }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                panel.show();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            panel.show();
+        }
+    }
+    panel := PopupWindow {
+        x: root.width + 6px;
+        y: root.height - self.height;
+        width: 320px;
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.radius-m;
+            VerticalLayout {
+                padding: Theme.space-m;
+                spacing: Theme.space-s;
+                Text {
+                    text: root.has-release
+                        ? @tr("IAMule {} → {}", root.app-version, root.update-version)
+                        : @tr("Nodes are running a newer network version: {}", root.update-network);
+                    color: Theme.text;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+                if root.update-status != "": Text {
+                    text: root.update-status;
+                    color: root.update-failed ? Theme.warn : Theme.muted;
+                    font-size: Theme.font-small;
+                    wrap: word-wrap;
+                }
+                if root.update-notes != "": Rectangle {
+                    // Keep long release notes from growing the panel without limit.
+                    max-height: 180px;
+                    clip: true;
+                    HorizontalLayout {
+                        Text {
+                            text: root.update-notes;
+                            color: Theme.text;
+                            font-size: Theme.font-small;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                if root.update-notes == "" && root.update-version == "": Text {
+                    text: @tr("Update IAMule when a release with it is out.");
+                    color: Theme.muted;
+                    font-size: Theme.font-small;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-s;
+                    alignment: start;
+                    Button {
+                        text: @tr("Release notes");
+                        clicked => {
+                            root.page-opened();
+                        }
+                    }
+                    if root.has-release: Button {
+                        text: @tr("Update to {}", root.update-version);
+                        primary: true;
+                        enabled: !root.update-busy;
+                        clicked => {
+                            root.update-clicked();
+                            panel.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 export component Sidebar inherits Rectangle {
     in-out property <Page> page;
     in property <bool> running;
@@ -291,6 +441,8 @@ export component Sidebar inherits Rectangle {
     in property <bool> can-stop;
     in property <string> connection;
     in property <bool> connecting;
+    // Something is downloading: the Downloads entry carries a dot.
+    in property <bool> downloads-active;
     callback start-clicked();
     callback stop-clicked();
     callback theme-chosen(string);
@@ -299,6 +451,18 @@ export component Sidebar inherits Rectangle {
     in property <[string]> language-codes;
     in property <string> language-current;
     callback language-chosen(string);
+    // The update icon and its panel.
+    in property <string> app-version;
+    in property <bool> check-updates;
+    in property <string> update-version;
+    in property <string> update-status;
+    in property <string> update-notes;
+    in property <string> update-page;
+    in property <string> update-network;
+    in property <bool> update-busy;
+    in property <bool> update-failed;
+    callback update-clicked();
+    callback update-page-opened(string);
 
     width: 56px;
     background: Theme.sidebar;
@@ -335,6 +499,7 @@ export component Sidebar inherits Rectangle {
             icon: @image-url("icons/downloads.svg");
             label: @tr("Downloads");
             active: root.page == Page.downloads;
+            badge: root.downloads-active;
             clicked => {
                 root.page = Page.downloads;
             }
@@ -364,6 +529,21 @@ export component Sidebar inherits Rectangle {
             }
             stop-clicked => {
                 root.stop-clicked();
+            }
+        }
+        if root.check-updates && (root.update-version != "" || root.update-network != ""): UpdateButton {
+            app-version: root.app-version;
+            update-version: root.update-version;
+            update-status: root.update-status;
+            update-notes: root.update-notes;
+            update-network: root.update-network;
+            update-busy: root.update-busy;
+            update-failed: root.update-failed;
+            update-clicked => {
+                root.update-clicked();
+            }
+            page-opened => {
+                root.update-page-opened(root.update-page);
             }
         }
         LanguageButton {

@@ -27,6 +27,8 @@ use iamule_desktop::control::{
     control_view, node_exe, page_named, parse_args, read_on, read_searxng, read_theme, read_tray,
     starts_on_open, switch_internet,
 };
+use iamule_desktop::cuda::{self, Cuda};
+use iamule_desktop::downloads::Downloads;
 use iamule_desktop::hardware::Pc;
 use iamule_desktop::i18n::{self, fill, tr};
 use iamule_desktop::instance::{self, Command};
@@ -40,11 +42,11 @@ use iamule_desktop::settings::{
 };
 use iamule_desktop::status::Status;
 use iamule_desktop::update::{
-    CHECKED_FILE, Checked, UPDATES_FILE, due, failure_text, offered, read_checked, result_text,
-    status_text, step_text, write_checked,
+    CHECKED_FILE, Checked, UPDATES_FILE, due, failure_text, notes_summary, offered, open_page,
+    read_checked, result_text, status_text, step_text, write_checked,
 };
 use iamule_desktop::{AppWindow, Tray};
-use iamule_update::{InstallerOptions, Step, Version};
+use iamule_update::{InstallerOptions, Release, Step, Version, release_page};
 use slint::{
     CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
@@ -212,6 +214,8 @@ enum FromApi {
     Agents(Option<(AgentsReply, Vec<Entry>)>),
     /// The catalogue of models; `None` if the API did not give it.
     Library(Option<Library>),
+    /// Every transfer of the node and the API; `None` if the API did not give them.
+    Downloads(Option<Downloads>),
     /// The answer to an order of the person.
     Ordered(Result<Agent, String>, Order),
     /// An event of the answer of a chat generation.
@@ -221,7 +225,7 @@ enum FromApi {
     /// What the web search of a chat generation found.
     Searched(u64, Result<Vec<Source>, String>),
     /// GitHub's latest release; `None` if it could not be asked.
-    Latest(Option<Version>),
+    Latest(Option<Release>),
     /// How the update to a release is going.
     Updating(Version, Step),
     /// The release is downloaded, verified and extracted, and its installer runs: it waits
@@ -229,12 +233,25 @@ enum FromApi {
     UpdateStarted,
     /// The update stopped, and why.
     UpdateFailed(iamule_update::Error),
+    /// What the node's executable says of llama.cpp's CUDA libraries; `None` if it could
+    /// not be asked.
+    CudaOffer(Option<cuda::Offer>),
+    /// Their download: bytes done.
+    CudaProgress(u64),
+    /// Their download ended (or their removal did), and why not if it failed.
+    CudaDone(Result<(), String>),
 }
 
 fn poll_folder(node_exe: PathBuf, tx: mpsc::Sender<FromApi>) {
     std::thread::spawn(move || {
         let folder = models_folder(&node_exe);
         let _ = tx.send(FromApi::Folder(folder));
+    });
+}
+
+fn poll_cuda(node_exe: PathBuf, tx: mpsc::Sender<FromApi>) {
+    std::thread::spawn(move || {
+        let _ = tx.send(FromApi::CudaOffer(cuda::check(&node_exe)));
     });
 }
 
@@ -302,6 +319,16 @@ struct State {
     /// What the update line says over the usual one (how the last update went, why one
     /// failed, its progress); empty for the usual one.
     update_notice: RefCell<String>,
+    /// Where llama.cpp's CUDA libraries stand, for Settings.
+    cuda: RefCell<Cuda>,
+    /// A download or a removal runs: a check that ends meanwhile says nothing new.
+    cuda_working: Cell<bool>,
+    /// The node ran when a removal stopped it (it holds the libraries open): start it again.
+    cuda_resume: Cell<bool>,
+    /// Whether `update_notice` says an update failed.
+    update_failed: Cell<bool>,
+    /// The summary of the notes of the release GitHub gave last (kept in memory only).
+    release_notes: RefCell<String>,
 }
 
 fn unix_now() -> Duration {
@@ -337,6 +364,11 @@ impl State {
             updating: Cell::new(None),
             hint_asked: Cell::new(None),
             update_notice: RefCell::default(),
+            cuda: RefCell::default(),
+            cuda_working: Cell::new(false),
+            cuda_resume: Cell::new(false),
+            update_failed: Cell::new(false),
+            release_notes: RefCell::default(),
         }
     }
 
@@ -359,22 +391,23 @@ impl State {
         self.checking.set(true);
         let tx = tx.clone();
         std::thread::spawn(move || {
-            let latest = iamule_update::latest(&iamule_update::agent()).ok();
-            let _ = tx.send(FromApi::Latest(latest));
+            let release = iamule_update::latest(&iamule_update::agent()).ok();
+            let _ = tx.send(FromApi::Latest(release));
         });
     }
 
     /// GitHub answered (or not). With no answer nothing is saved: it is asked again at
     /// the next start, a day later, or sooner if a node announces a newer version.
-    fn on_latest(&self, latest: Option<Version>, file: &Path) {
+    fn on_latest(&self, release: Option<Release>, file: &Path) {
         self.checking.set(false);
         let now = unix_now().as_secs();
-        let checked = match latest {
-            Some(latest) => {
+        let checked = match release {
+            Some(release) => {
                 let checked = Checked {
                     at: now,
-                    latest: Some(latest),
+                    latest: Some(release.version),
                 };
+                *self.release_notes.borrow_mut() = notes_summary(&release.notes);
                 let _ = write_checked(file, checked);
                 checked
             }
@@ -401,6 +434,32 @@ impl State {
             notice.clone()
         };
         window.set_update_status(line.into());
+        window.set_update_failed(self.update_failed.get());
+        let notes = self.release_notes.borrow();
+        window.set_update_notes(
+            if offered.is_some() {
+                notes.as_str()
+            } else {
+                ""
+            }
+            .into(),
+        );
+        window.set_update_page(release_page(shown).into());
+        // A newer network with no release to install: the icon still says so.
+        let status = self.status.borrow();
+        let network = (status.as_ref())
+            .and_then(|s| s.versions.newer_network.as_deref())
+            .filter(|_| enabled && shown.is_none());
+        window.set_update_network(network.unwrap_or_default().into());
+    }
+
+    /// Writes into the window the line and the button about llama.cpp's CUDA libraries.
+    fn show_cuda(&self, window: &AppWindow) {
+        let cuda = self.cuda.borrow();
+        let (status, button) = cuda.texts();
+        window.set_cuda_status(status.into());
+        window.set_cuda_button(button.into());
+        window.set_cuda_busy(cuda.busy());
     }
 
     /// The system message of a chat that starts now, for the model fixed in it (`None`
@@ -479,6 +538,28 @@ impl State {
             self.mark_api_down();
         }
         restarted
+    }
+
+    /// Stops the children if they run, and says whether they did.
+    fn stop_for_cuda(&self) -> bool {
+        let mut supervisor = self.supervisor.borrow_mut();
+        let running = matches!(supervisor.governance(), Governance::Running(_));
+        if running {
+            supervisor.stop();
+        }
+        drop(supervisor);
+        if running {
+            self.mark_api_down();
+        }
+        running
+    }
+
+    /// Starts the children again after `stop_for_cuda`.
+    fn resume(&self) {
+        let model = self.model();
+        let started = self.supervisor.borrow_mut().start(model.as_deref(), false);
+        self.record(started);
+        self.mark_api_down();
     }
 
     fn restart_children(&self) -> String {
@@ -780,10 +861,18 @@ fn run(
             {
                 break;
             }
+            // Cheap (memory and a small file), so it is read on every round.
+            let transfers = up.then(|| client::downloads(&agent, api_http)).flatten();
+            let transferring = transfers.as_ref().is_some_and(|t| t.active);
+            if polled.send(FromApi::Downloads(transfers)).is_err() {
+                break;
+            }
             if !up || downloading.load(Ordering::Acquire) || round.is_multiple_of(LIBRARY_EVERY) {
                 let library = up.then(|| client::library(&agent, api_http)).flatten();
                 let running = library.as_ref().is_some_and(|l| l.download.running);
-                downloading.store(running, Ordering::Release);
+                // The catalogue is read faster while something is being fetched, by
+                // an order of the app or by the node.
+                downloading.store(running || transferring, Ordering::Release);
                 if polled.send(FromApi::Library(library)).is_err() {
                     break;
                 }
@@ -861,6 +950,7 @@ fn run(
             append_log(&log, &format!("the update failed: {why}"));
         }
         *state.update_notice.borrow_mut() = result_text(&result);
+        state.update_failed.set(result.is_err());
     }
     state.show_update(&window);
     if let Some(page) = page.and_then(page_named) {
@@ -877,6 +967,7 @@ fn run(
 
     let node_exe_path = node_exe(&app_exe);
     poll_folder(node_exe_path.clone(), from_api_tx.clone());
+    poll_cuda(node_exe_path.clone(), from_api_tx.clone());
 
     let weak = window.as_weak();
     // The icon in the tray, if the person wants one and the system has one: with no
@@ -1098,6 +1189,8 @@ fn run(
     };
     window.on_model_chosen(model_order(Order::Choose));
     window.on_model_download(model_order(Order::Download));
+    // Resuming a stopped download is ordering it again: what is on disk is kept.
+    window.on_download_resume(model_order(Order::Download));
     window.on_model_delete(model_order(Order::Delete));
     window.on_opencode_configure({
         let weak = weak.clone();
@@ -1192,10 +1285,13 @@ fn run(
             }
             state.updates.set(on);
             state.update_notice.borrow_mut().clear();
+            state.update_failed.set(false);
             state.show_update(&window);
             window.set_settings_notice("".into());
         }
     });
+
+    window.on_update_page_opened(|url| open_page(&url));
 
     window.on_update_confirmed({
         let (state, weak) = (state.clone(), weak.clone());
@@ -1209,6 +1305,7 @@ fn run(
                 return;
             };
             state.updating.set(Some(version));
+            state.update_failed.set(false);
             *state.update_notice.borrow_mut() = step_text(version, Step::Downloading(0, None));
             state.show_update(&window);
             let tx = tx.clone();
@@ -1231,6 +1328,41 @@ fn run(
                     Ok(_) => FromApi::UpdateStarted,
                     Err(e) => FromApi::UpdateFailed(e),
                 });
+            });
+        }
+    });
+
+    window.on_cuda_clicked({
+        let (state, weak) = (state.clone(), weak.clone());
+        let tx = from_api_tx.clone();
+        let node_exe = node_exe(&app_exe);
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            let offer = match &*state.cuda.borrow() {
+                Cuda::Offered(offer) => offer.clone(),
+                _ => return,
+            };
+            let removes = offer.installed;
+            if removes {
+                // Windows does not delete libraries a process has loaded.
+                state.cuda_resume.set(state.stop_for_cuda());
+                *state.cuda.borrow_mut() = Cuda::Removing(offer);
+            } else {
+                *state.cuda.borrow_mut() = Cuda::Downloading(offer, 0);
+            }
+            state.cuda_working.set(true);
+            state.show_cuda(&window);
+            let (node_exe, tx) = (node_exe.clone(), tx.clone());
+            std::thread::spawn(move || {
+                let done = if removes {
+                    cuda::remove(&node_exe)
+                } else {
+                    cuda::get(&node_exe, |done, _| {
+                        let _ = tx.send(FromApi::CudaProgress(done));
+                    })
+                };
+                let _ = tx.send(FromApi::CudaDone(done));
+                poll_cuda(node_exe, tx);
             });
         }
     });
@@ -1477,6 +1609,9 @@ fn run(
                             *state.library.borrow_mut() = library;
                         }
                     }
+                    FromApi::Downloads(downloads) => {
+                        models.show_downloads(&window, downloads.as_ref());
+                    }
                     FromApi::Chat(generation, event) => {
                         let now = unix_now().as_secs();
                         let taken = state.session.borrow_mut().on_event(generation, event, now);
@@ -1525,8 +1660,58 @@ fn run(
                             window.set_folder_text(folder.into());
                         }
                     }
-                    FromApi::Latest(latest) => {
-                        state.on_latest(latest, &beside(&identity, CHECKED_FILE));
+                    FromApi::CudaOffer(offer) => {
+                        if !state.cuda_working.get() {
+                            *state.cuda.borrow_mut() = Cuda::from_offer(offer);
+                            state.show_cuda(&window);
+                        }
+                    }
+                    FromApi::CudaProgress(done) => {
+                        let offer = match &*state.cuda.borrow() {
+                            Cuda::Downloading(offer, _) => offer.clone(),
+                            _ => continue,
+                        };
+                        *state.cuda.borrow_mut() = Cuda::Downloading(offer, done);
+                        state.show_cuda(&window);
+                    }
+                    FromApi::CudaDone(done) => {
+                        state.cuda_working.set(false);
+                        let resume = state.cuda_resume.take();
+                        // Until the check that follows says how they stand now, the page
+                        // keeps what it showed: after a failure as it was before, after
+                        // a success still busy.
+                        if done.is_err() {
+                            let before = std::mem::take(&mut *state.cuda.borrow_mut());
+                            *state.cuda.borrow_mut() = before.settled();
+                        }
+                        state.show_cuda(&window);
+                        let notice = match (done, resume) {
+                            (Err(why), resume) => {
+                                if resume {
+                                    state.resume();
+                                }
+                                failure(&fill(
+                                    &tr("The CUDA libraries were not changed: {}"),
+                                    &[&why],
+                                ))
+                            }
+                            // The node loads its libraries when it starts. A node that
+                            // was stopped stays stopped.
+                            (Ok(()), true) => {
+                                state.resume();
+                                tr("The node restarted to load the CUDA libraries again.")
+                            }
+                            (Ok(()), false) => match state.restart() {
+                                Ok(true) => {
+                                    tr("The node restarted to load the CUDA libraries again.")
+                                }
+                                _ => String::new(),
+                            },
+                        };
+                        window.set_settings_notice(notice.into());
+                    }
+                    FromApi::Latest(release) => {
+                        state.on_latest(release, &beside(&identity, CHECKED_FILE));
                         state.show_update(&window);
                     }
                     FromApi::Updating(version, step) => {
@@ -1547,6 +1732,7 @@ fn run(
                     FromApi::UpdateFailed(error) => {
                         append_log(&log, &format!("the update failed: {error}"));
                         state.updating.set(None);
+                        state.update_failed.set(true);
                         *state.update_notice.borrow_mut() = failure_text(&error);
                         state.show_update(&window);
                     }
@@ -1575,6 +1761,7 @@ fn run(
                 state.refresh(&window);
                 state.check_updates(&update_tx);
                 state.show_update(&window);
+                state.show_cuda(&window);
                 last_refresh = Instant::now();
             }
         }

@@ -9,15 +9,16 @@ use slint::{Model, ModelRc, SharedString, VecModel};
 use crate::agent_config::{self, ConfigKind};
 use crate::agents::{AgentsReply, Entry};
 use crate::client::Fetch;
+use crate::downloads::Downloads;
 use crate::i18n::tr;
 use crate::library::Library;
 use crate::markdown::{self, Block};
 use crate::session::ChatSession;
 use crate::status::Status;
-use crate::view::{self, BusyKind, SegmentKind, StateKind};
+use crate::view::{self, BusyKind, SegmentKind, StateKind, TransferKind};
 use crate::{
     ActivityRow, AgentRow, AppWindow, BlockKind, CatalogueRow, ChatBlock, ChatMessageRow, ChatRow,
-    KeyValue, ModelRow, NodeRow, PeerRow, SegmentRow, VoteRow,
+    KeyValue, ModelRow, NodeRow, PeerRow, SegmentRow, TransferRow, VoteRow,
 };
 
 /// What the window says when the API does not give a status.
@@ -85,6 +86,8 @@ pub struct Models {
     segments: Rc<VecModel<SegmentRow>>,
     votes: Rc<VecModel<VoteRow>>,
     downloads: Rc<VecModel<KeyValue>>,
+    transfers: Rc<VecModel<TransferRow>>,
+    sent: Rc<VecModel<KeyValue>>,
     credits: Rc<VecModel<KeyValue>>,
     agents: Rc<VecModel<AgentRow>>,
     activity: Rc<VecModel<ActivityRow>>,
@@ -126,6 +129,15 @@ fn busy_kind(kind: BusyKind) -> i32 {
     }
 }
 
+fn transfer_kind(kind: TransferKind) -> i32 {
+    match kind {
+        TransferKind::Active => 0,
+        TransferKind::Queued => 1,
+        TransferKind::Done => 2,
+        TransferKind::Stopped => 3,
+    }
+}
+
 fn segment_kind(kind: SegmentKind) -> i32 {
     match kind {
         SegmentKind::Serving => 0,
@@ -147,6 +159,8 @@ impl Models {
             segments: Rc::default(),
             votes: Rc::default(),
             downloads: Rc::default(),
+            transfers: Rc::default(),
+            sent: Rc::default(),
             credits: Rc::default(),
             agents: Rc::default(),
             activity: Rc::default(),
@@ -166,6 +180,8 @@ impl Models {
         window.set_model_segments(ModelRc::from(me.segments.clone()));
         window.set_votes(ModelRc::from(me.votes.clone()));
         window.set_downloads(ModelRc::from(me.downloads.clone()));
+        window.set_transfers(ModelRc::from(me.transfers.clone()));
+        window.set_sent(ModelRc::from(me.sent.clone()));
         window.set_credit_rows(ModelRc::from(me.credits.clone()));
         window.set_agents(ModelRc::from(me.agents.clone()));
         window.set_agent_activity(ModelRc::from(me.activity.clone()));
@@ -300,6 +316,47 @@ impl Models {
             window.set_catalogue_notice(SharedString::new());
         }
         *self.library.borrow_mut() = Some(library.clone());
+    }
+
+    /// Shows every transfer of the node and of the API. Without an answer (the API is
+    /// down, starting or older than this app) the page is emptied, so no row keeps
+    /// showing a speed that is no longer true, and the dot of the sidebar goes out.
+    pub fn show_downloads(&self, window: &AppWindow, downloads: Option<&Downloads>) {
+        let Some(downloads) = downloads else {
+            sync_model(&self.transfers, Vec::new());
+            sync_model(&self.sent, Vec::new());
+            window.set_downloads_banner(SharedString::new());
+            window.set_downloads_banner_warn(false);
+            window.set_sent_total(SharedString::new());
+            window.set_downloads_active(false);
+            return;
+        };
+        let library = self.library.borrow();
+        let view = view::transfers_view(downloads, library.as_ref());
+        sync_model(
+            &self.transfers,
+            view.rows
+                .into_iter()
+                .map(|row| TransferRow {
+                    title: row.title.into(),
+                    purpose: row.purpose.into(),
+                    origin: row.origin.into(),
+                    progress: row.progress.into(),
+                    fraction: row.fraction,
+                    state: row.state.into(),
+                    kind: transfer_kind(row.kind),
+                    reason: row.reason.into(),
+                    hint: row.hint.into(),
+                    peers: row.peers.into(),
+                    resume: row.resume.into(),
+                })
+                .collect(),
+        );
+        sync_model(&self.sent, key_values(view.sent));
+        window.set_downloads_banner(view.banner.into());
+        window.set_downloads_banner_warn(view.banner_warn);
+        window.set_sent_total(view.sent_total.into());
+        window.set_downloads_active(view.active);
     }
 
     /// Shows the agents, and the activity, connection and model of the selected one.

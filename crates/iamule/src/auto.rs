@@ -40,6 +40,7 @@ use crate::peers::{
 };
 use crate::pieces::{NetPieces, PeerFailures};
 use crate::store::{self, PeerPieces, PieceStore, StoreSource};
+use crate::transfers::{self, Kind, Purpose, StopReason, Why};
 
 mod gpu;
 use gpu::{Combined, GpuMemory, combine};
@@ -991,6 +992,7 @@ fn fetch_missing(
     cancel: &Arc<AtomicBool>,
     download: bool,
     peers: Option<Arc<dyn PeerPieces>>,
+    why: &Why,
 ) -> Result<()> {
     let mut missing: Vec<PieceId> = want.iter().filter(|id| !store.has(id)).copied().collect();
     if missing.is_empty() {
@@ -999,17 +1001,39 @@ fn fetch_missing(
     // An exact GGUF elsewhere on the PC saves fetching these pieces over the
     // network. Only the ones to be served are imported: `make_room` already made
     // room for them, and bringing the rest would fill the disk again.
-    let _ = store.import_local(Some(&missing));
+    let _ = store.import_local_for(Some(&missing), why);
     missing.retain(|id| !store.has(id));
     if missing.is_empty() {
         return Ok(());
+    }
+    if !download {
+        // Said on the Downloads screen too: nothing else shows why these pieces wait.
+        let bytes = missing
+            .iter()
+            .map(|id| store.piece_len(id).unwrap_or(0))
+            .sum();
+        transfers::global().refused(
+            Kind::Pieces,
+            &format!("{} pieces", missing.len()),
+            &store.manifest().model,
+            bytes,
+            why,
+            StopReason::NotAllowed,
+        );
     }
     ensure!(
         download,
         "{} pieces are not on disk, and the owner did not let this node download",
         missing.len()
     );
-    store.fetch_all(&missing, cancel, peers)
+    store.fetch_all_for(&missing, cancel, peers, why)
+}
+
+/// What a take of `want` says on the Downloads screen: the layers it is taking, the
+/// same runs `/api/status` shows as `taking`.
+fn serving_detail(want: &Holdings) -> String {
+    let runs: Vec<Range<u32>> = want.tramos.iter().map(|t| t.layers.clone()).collect();
+    format!("layers {}", show_layers(&runs))
 }
 
 /// Fetches what `want` lacks, then loads it where `placement` says (its first layers
@@ -1033,9 +1057,10 @@ async fn load(
             cancel.clone(),
         );
         let download = served.download;
+        let why = Why::new(Purpose::Serving, serving_detail(&want));
         tokio::task::spawn_blocking(move || {
             let pieces = choose::pieces(&layout, &want);
-            fetch_missing(&store, &pieces, &cancel, download, peers)
+            fetch_missing(&store, &pieces, &cancel, download, peers, &why)
         })
         .await??;
     }
@@ -2631,9 +2656,13 @@ impl Adjuster {
         let download = self.served.download;
         let fetching = self.disk_fetching.clone();
         let peers = self.peer_pieces();
+        let why = Why::new(
+            Purpose::Serving,
+            format!("layers {} (from disk)", show_layers(&disk)),
+        );
         tokio::task::spawn_blocking(move || {
             let _alone = lock(&fetching);
-            let fetched = fetch_missing(&store, &pieces, &cancel, download, peers);
+            let fetched = fetch_missing(&store, &pieces, &cancel, download, peers, &why);
             let _ = done.send((cancel, disk, fetched));
         });
     }
@@ -6118,10 +6147,50 @@ mod tests {
         let layout = tiny_layout();
         let pieces = choose::pieces(&layout, &whole(&layout));
         let cancel = Arc::new(AtomicBool::new(false));
-        let err = fetch_missing(&store, &pieces, &cancel, false, None).unwrap_err();
+        let err = fetch_missing(&store, &pieces, &cancel, false, None, &Why::client()).unwrap_err();
         assert!(format!("{err:#}").contains("did not let"), "{err:#}");
         assert_eq!(server.starts.try_iter().count(), 0);
         assert_eq!(store.disk_bytes(), 0);
+    }
+
+    fn row_with(detail: &str) -> crate::transfers::Row {
+        transfers::global()
+            .rows()
+            .into_iter()
+            .find(|r| r.detail == detail)
+            .unwrap_or_else(|| panic!("no row for {detail}"))
+    }
+
+    #[test]
+    fn pieces_a_node_may_not_download_show_as_not_allowed() {
+        use crate::transfers::{State, StopReason};
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let store = PieceStore::open(dir.path().join("pieces"), manifest).unwrap();
+        let layout = tiny_layout();
+        let pieces = choose::pieces(&layout, &whole(&layout));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let why = Why::new(Purpose::Serving, "layers 0..1 (not allowed)");
+        fetch_missing(&store, &pieces, &cancel, false, None, &why).unwrap_err();
+        let row = row_with("layers 0..1 (not allowed)");
+        assert_eq!(row.state, State::Stopped);
+        assert_eq!(row.reason, Some(StopReason::NotAllowed));
+        assert_eq!(row.purpose, Purpose::Serving);
+    }
+
+    #[test]
+    fn what_a_node_fetches_for_its_layers_says_which_layers() {
+        use crate::transfers::State;
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let store = PieceStore::open(dir.path().join("pieces"), manifest).unwrap();
+        let layout = tiny_layout();
+        let pieces = choose::pieces(&layout, &whole(&layout));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let why = Why::new(Purpose::Serving, "layers 0..2 (fetched)");
+        fetch_missing(&store, &pieces, &cancel, true, None, &why).unwrap();
+        let row = row_with("layers 0..2 (fetched)");
+        assert_eq!((row.purpose, row.state), (Purpose::Serving, State::Done));
     }
 
     #[test]
@@ -6135,7 +6204,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let library = crate::local_gguf::library_with(&std::fs::read(&path).unwrap());
         crate::local_gguf::with_root(library.path(), || {
-            fetch_missing(&store, &pieces, &cancel, false, None).unwrap()
+            fetch_missing(&store, &pieces, &cancel, false, None, &Why::client()).unwrap()
         });
         assert!(pieces.iter().all(|id| store.has(id)));
         assert_eq!(server.starts.try_iter().count(), 0);
@@ -6158,7 +6227,7 @@ mod tests {
         crate::local_gguf::with_root(library.path(), || {
             store.import_local(None).unwrap();
             store.evict_until(0, &BTreeSet::new()).unwrap();
-            fetch_missing(&store, &wanted, &cancel, false, None).unwrap();
+            fetch_missing(&store, &wanted, &cancel, false, None, &Why::client()).unwrap();
         });
         assert!(store.has(&first));
         assert_eq!(store.disk_bytes(), layout.piece_bytes(&first));

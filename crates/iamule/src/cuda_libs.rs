@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use crate::models::{self, ModelFile, human};
+use crate::transfers::{Purpose, Why};
 
 /// One library inside a redistributable archive.
 #[derive(Debug, Clone, Copy)]
@@ -27,7 +28,7 @@ pub struct Dll<'a> {
 }
 
 impl Dll<'_> {
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         self.entry.rsplit('/').next().unwrap_or(self.entry)
     }
 }
@@ -237,15 +238,29 @@ pub fn ensure_libs(
     if !assume_yes && !models::confirm("Download now? [Y/n] ")? {
         return Ok(false);
     }
+    let why = Why::new(Purpose::Libraries, gpu);
+    fetch(dir, &todo, |file| {
+        models::download_shown(file, dir, "", &why)
+    })?;
+    Ok(true)
+}
+
+/// Downloads (with `download`), extracts and verifies the archives of `todo` into `dir`,
+/// deleting each archive. Asks nothing: whoever calls has the owner's word.
+pub(crate) fn fetch(
+    dir: &Path,
+    todo: &[Archive],
+    mut download: impl FnMut(&ModelFile) -> Result<()>,
+) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    for lib in &todo {
-        models::download_shown(&lib.archive, dir)?;
+    for lib in todo {
+        download(&lib.archive)?;
         let archive = dir.join(lib.archive.name);
         let extracted = extract(&archive, lib.dlls, dir);
         fs::remove_file(&archive)?;
         extracted.with_context(|| format!("extracting {}", lib.archive.name))?;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Extracts `dlls` from the zip at `archive` into `dir`, each kept only if its size
@@ -337,9 +352,12 @@ mod tests {
             size: dll_bytes().len() as u64,
             sha256: dll_sha,
         }];
+        // A name of its own: the transfer registry is shared and replaces a row of the same name.
+        let name: &'static str =
+            Box::leak(format!("lib-archive-{}.zip", unique()).into_boxed_str());
         let libs = [Archive {
             archive: ModelFile {
-                name: "lib-archive.zip",
+                name,
                 url: &server.url,
                 size: zip.len() as u64,
                 sha256: &zip_sha,
@@ -347,6 +365,11 @@ mod tests {
             dlls: &dlls,
         }];
         check(&libs, &server);
+    }
+
+    fn unique() -> usize {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     fn files_in(dir: &Path) -> Vec<String> {
@@ -370,6 +393,50 @@ mod tests {
             fs::read(dir.path().join("fake64_1.dll")).unwrap(),
             dll_bytes()
         );
+    }
+
+    /// The row of the archive downloaded from `server`.
+    fn row_of(server: &Server) -> crate::transfers::Row {
+        let host = server
+            .url
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap();
+        crate::transfers::global()
+            .rows()
+            .into_iter()
+            .find(|r| r.name.starts_with("lib-archive-") && r.host == host)
+            .expect("a row for this server")
+    }
+
+    #[test]
+    fn a_downloaded_file_ends_as_a_done_row_with_its_origin_and_purpose() {
+        use crate::transfers::{Kind, Origin, Purpose, State};
+        let dir = tempfile::tempdir().unwrap();
+        with_lib(&sha(&dll_bytes()), |libs, server| {
+            ensure_libs(dir.path(), libs, "a GPU", "fake libraries", true).unwrap();
+            let row = row_of(server);
+            assert_eq!((row.kind, row.purpose), (Kind::Library, Purpose::Libraries));
+            assert_eq!(row.origin, Origin::Mirror);
+            assert_eq!(row.detail, "a GPU");
+            assert_eq!(row.state, State::Done);
+            assert_eq!(row.done, row.total);
+        });
+    }
+
+    #[test]
+    fn a_server_error_leaves_a_stopped_row_with_the_status() {
+        use crate::transfers::{State, StopReason};
+        let dir = tempfile::tempdir().unwrap();
+        with_lib(&sha(&dll_bytes()), |libs, server| {
+            server.set_mode(crate::testserver::Mode::Gone);
+            ensure_libs(dir.path(), libs, "a GPU", "fake libraries", true).unwrap_err();
+            let row = row_of(server);
+            assert_eq!(row.state, State::Stopped);
+            assert_eq!(row.reason, Some(StopReason::Server));
+            assert_eq!(row.http_status, Some(404));
+        });
     }
 
     #[test]

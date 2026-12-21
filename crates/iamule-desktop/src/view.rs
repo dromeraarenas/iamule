@@ -3,6 +3,7 @@
 
 use crate::agents::{Agent, AgentsReply, Busy, Entry};
 use crate::chats::{Message, Search, Summary, Usage};
+use crate::downloads::{self, Downloads};
 use crate::i18n::{decimal, fill, tr, tr_n};
 use crate::library::{Library, LibraryModel};
 use crate::status::{
@@ -592,6 +593,304 @@ pub fn downloads_view(status: &Status, library: Option<&Library>) -> Vec<(String
     rows
 }
 
+/// How a row of the Downloads screen is drawn: moving, waiting, finished or stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferKind {
+    Active,
+    Queued,
+    Done,
+    Stopped,
+}
+
+/// One transfer, in the words of the screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransferRow {
+    /// `tokenizer.json · Qwen3 4B`.
+    pub title: String,
+    /// What it is for: as a client, layers this node serves, the draft, GPU libraries.
+    pub purpose: String,
+    /// Where it comes from.
+    pub origin: String,
+    /// `312 MiB of 1.0 GiB · 4 MiB/s · 3 min left`.
+    pub progress: String,
+    /// 0 to 1.
+    pub fraction: f32,
+    /// `Downloading`, `Queued`, `Verifying`, `Done` or `Stopped`.
+    pub state: String,
+    pub kind: TransferKind,
+    /// Why it stopped; empty unless it did.
+    pub reason: String,
+    /// How to go on; empty unless it stopped.
+    pub hint: String,
+    /// The nodes that gave pieces and the pieces Hugging Face gave instead.
+    pub peers: String,
+    /// The id to order again to resume it, or empty.
+    pub resume: String,
+}
+
+/// The Downloads screen.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TransfersView {
+    pub rows: Vec<TransferRow>,
+    /// What the last download ended as; empty if there is nothing to say.
+    pub banner: String,
+    /// The banner tells of a stop.
+    pub banner_warn: bool,
+    /// Something is queued, downloading or verifying.
+    pub active: bool,
+    /// What this node sent, per node: `(node, size)`.
+    pub sent: Vec<(String, String)>,
+    /// `Sent to other nodes since the node started: 4.0 KiB`.
+    pub sent_total: String,
+}
+
+/// `312 MiB`, `1.4 GiB`: a size for a person.
+fn size_text(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    if value >= KIB * KIB * KIB {
+        format!("{} GiB", decimal(value / (KIB * KIB * KIB), 1))
+    } else if value >= KIB * KIB {
+        format!("{} MiB", decimal((value / (KIB * KIB)).round(), 0))
+    } else if value >= KIB {
+        format!("{} KiB", decimal((value / KIB).round(), 0))
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// `…abcd1234`: how a node is named on the screen.
+fn node_name(peer: &str) -> String {
+    if peer.chars().count() > 8 {
+        short_peer(peer)
+    } else {
+        format!("…{peer}")
+    }
+}
+
+fn purpose_text(row: &downloads::Row) -> String {
+    match row.purpose.as_str() {
+        "client" => tr("Use as a client"),
+        "serving" if row.detail.is_empty() => tr("Layers this node serves"),
+        "serving" => fill(&tr("Layers this node serves ({})"), &[&row.detail]),
+        "draft" => tr("Draft model"),
+        "libraries" => tr("GPU libraries"),
+        other => other.to_string(),
+    }
+}
+
+fn origin_text(row: &downloads::Row) -> String {
+    match row.origin.as_str() {
+        "hugging_face" => tr("Hugging Face"),
+        "mirror" => fill(&tr("Mirror ({})"), &[&row.host]),
+        "peers" => tr("Other nodes of the network"),
+        "local_copy" => tr("Local copy on this PC"),
+        other => other.to_string(),
+    }
+}
+
+fn state_text(row: &downloads::Row) -> String {
+    match row.state.as_str() {
+        "queued" => tr("Queued"),
+        "downloading" if row.attempt > 1 => fill(&tr("Downloading (attempt {})"), &[&row.attempt]),
+        "downloading" => tr("Downloading"),
+        "verifying" => tr("Verifying"),
+        "done" => tr("Done"),
+        "stopped" => tr("Stopped"),
+        other => other.to_string(),
+    }
+}
+
+/// Why something stopped, in a sentence; a reason this app does not know is the generic one.
+fn reason_text(reason: &str, http_status: Option<u16>, attempts: u32) -> String {
+    match (reason, http_status) {
+        ("no_network", _) => tr("No connection: the server could not be reached."),
+        ("server", Some(code)) => fill(&tr("The server answered {}."), &[&code]),
+        ("retries_exhausted", _) => fill(&tr("It gave up after {} attempts."), &[&attempts.max(1)]),
+        ("no_space", _) => tr("Not enough disk space."),
+        ("cancelled", _) => tr("Cancelled: the node or the app was stopped."),
+        ("checksum", _) => tr("The file did not pass its check and was discarded."),
+        ("not_allowed", _) => tr("This node is set not to download."),
+        ("restarted", _) => tr("Interrupted: IAMule was closed while it ran."),
+        ("node_stopped", _) => tr("The node is not running."),
+        _ => tr("It failed; the node's log has the details."),
+    }
+}
+
+fn stop_text(row: &downloads::Row) -> String {
+    let reason = row.reason.as_deref().unwrap_or("other");
+    let mut text = reason_text(reason, row.http_status, row.attempt);
+    // Only a network or server stop was retried until it gave up.
+    if row.attempt > 1 && matches!(reason, "no_network" | "server") {
+        text = format!(
+            "{text} {}",
+            fill(&tr("It gave up after {} attempts."), &[&row.attempt])
+        );
+    }
+    text
+}
+
+/// How to go on after a stop.
+fn hint_text(row: &downloads::Row) -> String {
+    if row.resume.is_some() {
+        return match row.reason.as_deref() {
+            Some("no_space") => tr("Free some space, then press Resume."),
+            _ => tr("Press Resume: it goes on from where it stopped."),
+        };
+    }
+    if row.reason.as_deref() == Some("not_allowed") {
+        String::new()
+    } else if row.by == "node" {
+        tr("The node tries again when it starts.")
+    } else {
+        tr("It tries again the next time IAMule needs it.")
+    }
+}
+
+fn peers_text(row: &downloads::Row) -> String {
+    let mut parts: Vec<String> = row
+        .peers
+        .iter()
+        .map(|peer| {
+            if peer.failed {
+                fill(&tr("{} did not answer"), &[&node_name(&peer.peer)])
+            } else {
+                fill(
+                    &tr("{} {}/s"),
+                    &[&node_name(&peer.peer), &size_text(peer.bytes_per_s)],
+                )
+            }
+        })
+        .collect();
+    if row.peer_fallbacks > 0 {
+        parts.push(fill(
+            &tr("{} pieces came from Hugging Face instead"),
+            &[&row.peer_fallbacks],
+        ));
+    }
+    parts.join(" · ")
+}
+
+fn transfer_title(row: &downloads::Row, library: Option<&Library>) -> String {
+    let name = match row
+        .name
+        .strip_suffix(" pieces")
+        .and_then(|n| n.parse::<u64>().ok())
+    {
+        Some(n) => tr_n("{} piece", "{} pieces", n),
+        None => row.name.clone(),
+    };
+    let model = (library.into_iter().flat_map(|l| &l.models))
+        .find(|m| m.id == row.model)
+        .map_or(row.model.as_str(), |m| m.label.as_str());
+    if model.is_empty() {
+        name
+    } else {
+        format!("{name} · {model}")
+    }
+}
+
+fn progress_text(row: &downloads::Row) -> String {
+    let sizes = [
+        &size_text(row.done) as &dyn std::fmt::Display,
+        &size_text(row.total),
+    ];
+    match (row.bytes_per_s, row.eta_s) {
+        (speed, Some(eta)) if speed > 0 => fill(
+            &tr("{} of {} · {}/s · {} left"),
+            &[
+                sizes[0],
+                sizes[1],
+                &size_text(speed),
+                &iamule_control::human_age(std::time::Duration::from_secs(eta)),
+            ],
+        ),
+        _ => fill(&tr("{} of {}"), &sizes),
+    }
+}
+
+fn transfer_row(row: &downloads::Row, library: Option<&Library>) -> TransferRow {
+    let kind = match row.state.as_str() {
+        "queued" => TransferKind::Queued,
+        "done" => TransferKind::Done,
+        "stopped" => TransferKind::Stopped,
+        _ => TransferKind::Active,
+    };
+    let fraction = match (row.total, kind) {
+        (0, TransferKind::Done) => 1.0,
+        (0, _) => 0.0,
+        (total, _) => (row.done as f64 / total as f64).clamp(0.0, 1.0) as f32,
+    };
+    let stopped = kind == TransferKind::Stopped;
+    TransferRow {
+        title: transfer_title(row, library),
+        purpose: purpose_text(row),
+        origin: origin_text(row),
+        progress: progress_text(row),
+        fraction,
+        state: state_text(row),
+        kind,
+        reason: if stopped {
+            stop_text(row)
+        } else {
+            String::new()
+        },
+        hint: if stopped {
+            hint_text(row)
+        } else {
+            String::new()
+        },
+        peers: peers_text(row),
+        resume: row.resume.clone().filter(|_| stopped).unwrap_or_default(),
+    }
+}
+
+/// How the last download ended, as one line; empty if there is nothing to say.
+fn banner_text(last: &downloads::Last) -> String {
+    match last.state.as_str() {
+        "ready" if last.whole => tr("The whole model is on this PC."),
+        "ready" => fill(
+            &tr("Ready to use as a client ({}). The network serves the layers."),
+            &[&size_text(last.bytes.unwrap_or(0))],
+        ),
+        "failed" => fill(
+            &tr("The last download stopped: {}"),
+            &[&reason_text(
+                last.reason.as_deref().unwrap_or("other"),
+                None,
+                0,
+            )],
+        ),
+        _ => String::new(),
+    }
+}
+
+/// The Downloads screen: one row per transfer, what the last download ended as, and what
+/// this node sent to others. `library` gives the models their names.
+pub fn transfers_view(downloads: &Downloads, library: Option<&Library>) -> TransfersView {
+    TransfersView {
+        rows: downloads
+            .rows
+            .iter()
+            .map(|row| transfer_row(row, library))
+            .collect(),
+        banner: banner_text(&downloads.last),
+        banner_warn: downloads.last.state == "failed",
+        active: downloads.active,
+        sent: downloads
+            .uploads
+            .peers
+            .iter()
+            .map(|peer| (node_name(&peer.peer), size_text(peer.bytes)))
+            .collect(),
+        sent_total: format!(
+            "{}: {}",
+            tr("Sent to other nodes since the node started"),
+            size_text(downloads.uploads.total)
+        ),
+    }
+}
+
 fn pending_bytes(progress: &Progress) -> u64 {
     progress
         .total_bytes
@@ -914,6 +1213,180 @@ mod tests {
     fn library_fixture() -> Library {
         serde_json::from_str(include_str!("../tests/fixtures/library.json"))
             .expect("the fixture is what the API serializes")
+    }
+
+    fn downloads_fixture() -> Downloads {
+        serde_json::from_str(include_str!("../tests/fixtures/downloads.json"))
+            .expect("the fixture is what the API serializes")
+    }
+
+    #[test]
+    fn a_running_download_says_what_why_from_where_and_how_long() {
+        let library = library_fixture();
+        let view = transfers_view(&downloads_fixture(), Some(&library));
+        let row = &view.rows[0];
+        let label = &library
+            .models
+            .iter()
+            .find(|m| m.id == "qwen3-4b")
+            .unwrap()
+            .label;
+        assert_eq!(row.title, format!("tokenizer.json · {label}"));
+        assert_eq!(row.purpose, tr("Use as a client"));
+        assert_eq!(row.origin, tr("Hugging Face"));
+        assert_eq!(row.kind, TransferKind::Active);
+        assert!((row.fraction - 0.305).abs() < 0.001, "{}", row.fraction);
+        assert_eq!(
+            row.progress,
+            fill(
+                &tr("{} of {} · {}/s · {} left"),
+                &[&"312 MiB", &"1,0 GiB", &"4 MiB", &"2 min"]
+            )
+        );
+        assert!(view.active);
+    }
+
+    #[test]
+    fn a_stopped_download_always_has_a_reason_and_a_hint() {
+        let mut row = downloads_fixture().rows[4].clone();
+        for reason in [
+            "no_network",
+            "server",
+            "retries_exhausted",
+            "no_space",
+            "cancelled",
+            "checksum",
+            "not_allowed",
+            "restarted",
+            "node_stopped",
+            "other",
+            "something_new",
+        ] {
+            row.reason = Some(reason.to_string());
+            for resume in [Some("qwen3-4b".to_string()), None] {
+                row.resume = resume;
+                let shown = transfer_row(&row, None);
+                // A node set not to download has nothing to retry.
+                let silent = reason == "not_allowed" && row.resume.is_none();
+                assert!(
+                    !shown.reason.is_empty() && (silent || !shown.hint.is_empty()),
+                    "{reason}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_network_or_server_stop_says_it_gave_up_after_retries() {
+        let mut row = downloads_fixture().rows[4].clone();
+        row.attempt = 3;
+        for (reason, gave_up) in [("no_network", true), ("server", true), ("cancelled", false)] {
+            row.reason = Some(reason.to_string());
+            let shown = transfer_row(&row, None);
+            assert_eq!(
+                shown.reason.contains("3"),
+                gave_up,
+                "{reason}: {}",
+                shown.reason
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_stop_names_the_status_and_can_be_resumed() {
+        let view = transfers_view(&downloads_fixture(), None);
+        let row = &view.rows[4];
+        assert_eq!(row.kind, TransferKind::Stopped);
+        assert!(row.reason.contains("503"), "{}", row.reason);
+        assert_eq!(row.resume, "qwen3-4b");
+        assert_eq!(
+            row.hint,
+            tr("Press Resume: it goes on from where it stopped.")
+        );
+        // A running download has neither reason nor resume.
+        assert!(view.rows[0].reason.is_empty() && view.rows[0].resume.is_empty());
+    }
+
+    #[test]
+    fn pieces_from_peers_name_each_peer_and_the_fallback() {
+        let row = &transfers_view(&downloads_fixture(), None).rows[2];
+        assert_eq!(
+            row.purpose,
+            fill(&tr("Layers this node serves ({})"), &[&"layers 12..18"])
+        );
+        assert_eq!(row.origin, tr("Other nodes of the network"));
+        assert!(row.peers.contains("…abcd1234"), "{}", row.peers);
+        assert!(
+            row.peers
+                .contains(&fill(&tr("{} did not answer"), &[&"…ef567890"]))
+        );
+        assert!(row.peers.contains(&fill(
+            &tr("{} pieces came from Hugging Face instead"),
+            &[&3]
+        )));
+    }
+
+    #[test]
+    fn the_banner_tells_a_client_download_from_a_whole_model() {
+        let mut downloads = downloads_fixture();
+        assert_eq!(
+            transfers_view(&downloads, None).banner,
+            fill(
+                &tr("Ready to use as a client ({}). The network serves the layers."),
+                &[&"1,0 GiB"]
+            )
+        );
+        downloads.last.whole = true;
+        assert_eq!(
+            transfers_view(&downloads, None).banner,
+            tr("The whole model is on this PC.")
+        );
+        downloads.last.state = "failed".into();
+        downloads.last.reason = Some("no_network".into());
+        assert!(
+            transfers_view(&downloads, None)
+                .banner
+                .contains(&tr("No connection: the server could not be reached."))
+        );
+    }
+
+    #[test]
+    fn a_zero_total_and_too_many_bytes_keep_the_fraction_in_range() {
+        let mut row = downloads_fixture().rows[0].clone();
+        row.total = 0;
+        assert_eq!(transfer_row(&row, None).fraction, 0.0);
+        row.state = "done".into();
+        assert_eq!(transfer_row(&row, None).fraction, 1.0);
+        row.total = 10;
+        row.done = 50;
+        assert_eq!(transfer_row(&row, None).fraction, 1.0);
+        row.state = "downloading".into();
+        row.bytes_per_s = 0;
+        row.eta_s = None;
+        assert_eq!(
+            transfer_row(&row, None).progress,
+            fill(&tr("{} of {}"), &[&"50 B", &"10 B"])
+        );
+    }
+
+    #[test]
+    fn what_was_sent_lists_each_peer_and_the_total() {
+        let view = transfers_view(&downloads_fixture(), None);
+        assert_eq!(view.sent, [("…abcd1234".to_string(), "4 KiB".to_string())]);
+        assert_eq!(
+            view.sent_total,
+            format!(
+                "{}: 4 KiB",
+                tr("Sent to other nodes since the node started")
+            )
+        );
+    }
+
+    #[test]
+    fn nothing_to_show_is_an_empty_view() {
+        let view = transfers_view(&Downloads::default(), None);
+        assert!(view.rows.is_empty() && view.banner.is_empty() && !view.active);
+        assert!(view.sent.is_empty());
     }
 
     #[test]

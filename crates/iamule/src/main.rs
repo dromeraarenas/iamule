@@ -22,6 +22,7 @@ mod clients;
 mod conversation;
 mod coordinate;
 mod cuda_libs;
+mod cuda_offer;
 mod draft_vocab;
 mod engine;
 mod fixed;
@@ -31,6 +32,7 @@ mod launch;
 mod library;
 mod llama;
 mod local_gguf;
+mod local_import;
 mod manifest;
 mod memory;
 mod models;
@@ -48,6 +50,7 @@ mod store;
 #[cfg(test)]
 mod testserver;
 mod tools;
+mod transfers;
 mod ui;
 mod ui_network;
 mod ui_status;
@@ -152,6 +155,9 @@ enum Command {
     /// Start the Vulkan driver and print the GPU it finds (run apart by `iamule` itself).
     #[command(hide = true)]
     VulkanProbe,
+    /// Check, download or remove llama.cpp's CUDA libraries, for the desktop app.
+    #[command(hide = true)]
+    CudaLibs(cuda_offer::CudaLibsArgs),
 }
 
 /// Port a node listens on unless told otherwise, so its address is stable.
@@ -512,6 +518,7 @@ async fn main() -> Result<()> {
             | Command::Status
             | Command::Models(_)
             | Command::Download
+            | Command::CudaLibs(_)
             | Command::Plan(_)
             | Command::Update(_),
         ) => "warn,quinn_udp=error,libp2p_kad=error",
@@ -634,6 +641,7 @@ async fn main() -> Result<()> {
         }
         Some(Command::Models(args)) => library::run(args, cli.net.yes),
         Some(Command::Download) => library::download(cli.model_id, cli.net.yes),
+        Some(Command::CudaLibs(args)) => cuda_offer::run(args),
         Some(Command::Bench(args)) => bench::run(args, cli.model_id, cli.net.yes).await,
         Some(Command::Plan(args)) => plan::run(args),
         Some(Command::Update(args)) => update::run(args, cli.net.yes),
@@ -795,6 +803,9 @@ impl Round {
         } = self;
         // What the person chose and already has on disk is consent enough to serve it.
         let yes = net.yes || by_hand.is_some_and(models::on_disk);
+        // Before anything downloads, so the Downloads screen sees what the node fetches.
+        let status_file = net.status_file()?;
+        crate::transfers::persist_beside(&status_file, crate::transfers::By::Node);
         let auto = match model {
             Some(model) => fixed_auto(model, pieces, yes, by_hand.is_some()).await?,
             None => ladder_auto(pieces, net.yes).await?,
@@ -807,7 +818,6 @@ impl Round {
                 new = changed => Ok(Ended::Chosen(new)),
             };
         };
-        let status_file = net.status_file()?;
         let (node, mut events) = iamule_net::spawn(net.config()?)?;
         let mut table = PeerTable::published(status_file, node.peer_id(), None);
         show_addresses(&node, &mut events, &mut table, "listening").await?;
@@ -1136,6 +1146,7 @@ async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
         ..Default::default()
     };
     let status_file = net.status_file()?;
+    crate::transfers::persist_beside(&status_file, crate::transfers::By::Node);
     let mut config = net.config()?;
     config.holdings = Some(holdings.clone());
     let (node, mut events) = iamule_net::spawn(config)?;

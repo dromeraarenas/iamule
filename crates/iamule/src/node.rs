@@ -1656,6 +1656,7 @@ pub(crate) async fn run_node_with_jobs(
             },
             _ = heartbeat.tick() => {
                 lock(&peers).heartbeat();
+                crate::transfers::global().flush();
                 continue;
             }
             _ = expire.tick() => {

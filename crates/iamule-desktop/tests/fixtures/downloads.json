@@ -1,0 +1,53 @@
+{
+  "active": true,
+  "rows": [
+    {
+      "id": 6, "by": "api", "kind": "file", "purpose": "client", "model": "qwen3-4b",
+      "name": "tokenizer.json", "detail": "", "origin": "hugging_face", "host": "huggingface.co",
+      "state": "downloading", "done": 327155712, "total": 1073741824,
+      "bytes_per_s": 4194304, "eta_s": 178, "attempt": 1, "reason": null, "http_status": null,
+      "peers": [], "peer_fallbacks": 0, "resume": null, "started": 1000, "updated": 1010
+    },
+    {
+      "id": 5, "by": "api", "kind": "file", "purpose": "draft", "model": "qwen3-0.6b",
+      "name": "Qwen3-0.6B-Q8_0.gguf", "detail": "", "origin": "hugging_face", "host": "huggingface.co",
+      "state": "queued", "done": 0, "total": 639447744,
+      "bytes_per_s": 0, "eta_s": null, "attempt": 1, "reason": null, "http_status": null,
+      "peers": [], "peer_fallbacks": 0, "resume": null, "started": 1000, "updated": 1009
+    },
+    {
+      "id": 4, "by": "node", "kind": "pieces", "purpose": "serving", "model": "qwen3-4b",
+      "name": "12 pieces", "detail": "layers 12..18", "origin": "peers", "host": "",
+      "state": "downloading", "done": 52428800, "total": 209715200,
+      "bytes_per_s": 2097152, "eta_s": 75, "attempt": 1, "reason": null, "http_status": null,
+      "peers": [
+        { "peer": "abcd1234", "pieces": 3, "bytes": 31457280, "bytes_per_s": 2202009, "failed": false },
+        { "peer": "ef567890", "pieces": 0, "bytes": 0, "bytes_per_s": 0, "failed": true }
+      ],
+      "peer_fallbacks": 3, "resume": null, "started": 1000, "updated": 1008
+    },
+    {
+      "id": 3, "by": "api", "kind": "import", "purpose": "client", "model": "qwen3-4b",
+      "name": "Qwen3-4B-Q4_K_M.gguf", "detail": "", "origin": "local_copy", "host": "",
+      "state": "verifying", "done": 104857600, "total": 104857600,
+      "bytes_per_s": 0, "eta_s": null, "attempt": 1, "reason": null, "http_status": null,
+      "peers": [], "peer_fallbacks": 0, "resume": null, "started": 1000, "updated": 1007
+    },
+    {
+      "id": 2, "by": "api", "kind": "file", "purpose": "client", "model": "qwen3-4b",
+      "name": "model.gguf", "detail": "", "origin": "hugging_face", "host": "huggingface.co",
+      "state": "stopped", "done": 104857600, "total": 1073741824,
+      "bytes_per_s": 0, "eta_s": null, "attempt": 5, "reason": "server", "http_status": 503,
+      "peers": [], "peer_fallbacks": 0, "resume": "qwen3-4b", "started": 900, "updated": 950
+    },
+    {
+      "id": 1, "by": "api", "kind": "library", "purpose": "libraries", "model": "",
+      "name": "cudart.zip", "detail": "NVIDIA GeForce RTX 3060 Ti", "origin": "hugging_face", "host": "developer.download.nvidia.com",
+      "state": "done", "done": 2048, "total": 2048,
+      "bytes_per_s": 0, "eta_s": null, "attempt": 1, "reason": null, "http_status": null,
+      "peers": [], "peer_fallbacks": 0, "resume": null, "started": 800, "updated": 850
+    }
+  ],
+  "uploads": { "total": 4096, "peers": [ { "peer": "abcd1234", "bytes": 4096, "last": 1005 } ] },
+  "last": { "id": "qwen3-4b", "state": "ready", "bytes": 1073741824, "whole": false, "reason": null }
+}

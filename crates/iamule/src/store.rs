@@ -20,6 +20,9 @@ use iamule_model::{
 
 use crate::manifest::{Manifest, RangeEntry};
 use crate::models::{self, Failure, ModelFile, ModelId};
+use crate::transfers::{
+    self, BadChecksum, Exhausted, Kind, Origin, PeerRow, StopReason, Transfer, Why,
+};
 
 /// Another source of pieces besides the HTTP mirrors: the nodes of the network. What
 /// they announce only says whom to ask; every piece they give is checked against the
@@ -34,6 +37,10 @@ pub trait PeerPieces: Send + Sync {
     fn fetch(&self, id: &PieceId, len: u64, stop: &dyn Fn() -> bool) -> Result<Vec<u8>>;
     /// The bytes `fetch` returned for `id` did not pass the manifest's SHA-256.
     fn rejected(&self, id: &PieceId);
+    /// What each node has given in this download so far. Only for the Downloads screen.
+    fn given(&self) -> Vec<PeerRow> {
+        Vec::new()
+    }
 }
 
 /// Fills the piece store of a model from a complete local copy, no network
@@ -68,6 +75,9 @@ pub fn seed(args: SeedArgs, model: ModelId) -> Result<()> {
     );
     Ok(())
 }
+
+/// How much of a local copy is read at once, so a slow disk shows progress.
+const READ_CHUNK: usize = 4 << 20;
 
 /// Where the pieces of `model` live: `models/<file stem>/pieces`.
 pub fn pieces_dir(model: ModelId) -> PathBuf {
@@ -208,7 +218,7 @@ impl PieceStore {
     }
 
     /// The size of piece `id`, as the manifest gives it.
-    fn piece_len(&self, id: &PieceId) -> Option<u64> {
+    pub(crate) fn piece_len(&self, id: &PieceId) -> Option<u64> {
         Some(self.manifest.piece(id)?.bytes())
     }
 
@@ -346,6 +356,18 @@ impl PieceStore {
         cancel: &Arc<AtomicBool>,
         peers: Option<Arc<dyn PeerPieces>>,
     ) -> Result<()> {
+        self.fetch_all_for(ids, cancel, peers, &Why::client())
+    }
+
+    /// `fetch_all`, saying what the pieces are for, so the Downloads screen shows one row
+    /// for the call: its bytes, the nodes that gave them and why it stopped, if it did.
+    pub fn fetch_all_for(
+        &self,
+        ids: &[PieceId],
+        cancel: &Arc<AtomicBool>,
+        peers: Option<Arc<dyn PeerPieces>>,
+        why: &Why,
+    ) -> Result<()> {
         let mut left: Vec<PieceId> = Vec::new();
         let mut seen = HashSet::new();
         for id in ids {
@@ -362,7 +384,15 @@ impl PieceStore {
             return Ok(());
         }
         let started = Instant::now();
-        let mb = left.iter().filter_map(|id| self.piece_len(id)).sum::<u64>() >> 20;
+        let bytes = left.iter().filter_map(|id| self.piece_len(id)).sum::<u64>();
+        let mb = bytes >> 20;
+        let transfer = transfers::global().begin(
+            Kind::Pieces,
+            &format!("{} pieces", left.len()),
+            &self.manifest.model,
+            bytes,
+            why,
+        );
         let queue = Arc::new(Queue::new(left, self, cancel.clone(), peers));
         let (total, hosts) = (queue.total, &queue.hosts);
         tracing::info!(pieces = total, mb, sources = hosts.len(), "fetching pieces");
@@ -376,10 +406,14 @@ impl PieceStore {
                 queue.leave();
             }
         }
-        let outcome = queue.wait();
-        let (stats, left) = {
+        let outcome = queue.wait(&transfer);
+        let (stats, left, reason) = {
             let state = queue.state.lock().unwrap();
-            (state.per_source.clone(), state.left.len())
+            (
+                state.per_source.clone(),
+                state.left.len(),
+                state.last_reason,
+            )
         };
         let secs = started.elapsed().as_secs_f64().max(0.001);
         for (host, (pieces, bytes)) in hosts.iter().zip(stats) {
@@ -394,13 +428,24 @@ impl PieceStore {
         }
         let done = total - left;
         match &outcome {
-            Ok(()) => tracing::info!(took = ?started.elapsed(), "pieces fetched"),
-            Err(e) => tracing::warn!(
-                took = ?started.elapsed(),
-                done,
-                of = total,
-                "fetching pieces ended early: {e:#}"
-            ),
+            Ok(()) => {
+                tracing::info!(took = ?started.elapsed(), "pieces fetched");
+                transfer.done();
+            }
+            Err(e) => {
+                tracing::warn!(
+                    took = ?started.elapsed(),
+                    done,
+                    of = total,
+                    "fetching pieces ended early: {e:#}"
+                );
+                let (reason, status) = if cancel.load(Ordering::Relaxed) {
+                    (StopReason::Cancelled, None)
+                } else {
+                    reason.unwrap_or_else(|| StopReason::of(e, false))
+                };
+                transfer.stopped(reason, status);
+            }
         }
         outcome
     }
@@ -481,7 +526,10 @@ impl PieceStore {
     ) -> Result<()> {
         // A copy that lost its race must not store (it may come after an eviction).
         ensure!(!(halt.stop)(), "stopped");
-        self.manifest.verify(id, bytes).inspect_err(|_| on_bad())?;
+        self.manifest
+            .verify(id, bytes)
+            .inspect_err(|_| on_bad())
+            .map_err(|e| e.context(BadChecksum))?;
         self.store_gated(&self.bin(id), bytes, halt)
     }
 
@@ -507,12 +555,18 @@ impl PieceStore {
     /// named as the manifest's URLs say. The MTP's safetensors is not read: only a
     /// client fetches it. Returns how many pieces were imported. No network.
     pub fn import_file(&self, path: &Path) -> Result<usize> {
-        self.import_file_for(path, None)
+        self.import_file_for(path, None, None)
     }
 
     /// Like `import_file`, but only brings the pieces of `want`: a node that just
     /// made room must not refill the disk with pieces it does not need.
-    fn import_file_for(&self, path: &Path, want: Option<&HashSet<PieceId>>) -> Result<usize> {
+    /// With `why`, the pieces it brings show as one import row.
+    fn import_file_for(
+        &self,
+        path: &Path,
+        want: Option<&HashSet<PieceId>>,
+        why: Option<&Why>,
+    ) -> Result<usize> {
         let dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -545,12 +599,16 @@ impl PieceStore {
                 .get_mut(file as usize)
                 .with_context(|| format!("no file {file} in the manifest"))?;
             handle.seek(SeekFrom::Start(offset))?;
-            handle.read_exact(&mut bytes).with_context(|| {
-                format!(
-                    "reading {len} bytes at {offset} of {}",
-                    paths[file as usize].display()
-                )
-            })?;
+            // In chunks, so the import can say how far it is on a slow disk.
+            for chunk in bytes.chunks_mut(READ_CHUNK) {
+                handle.read_exact(chunk).with_context(|| {
+                    format!(
+                        "reading {len} bytes at {offset} of {}",
+                        paths[file as usize].display()
+                    )
+                })?;
+                crate::local_import::advance(chunk.len() as u64);
+            }
             Ok(bytes)
         };
         for (k, file) in files.iter().enumerate() {
@@ -559,7 +617,7 @@ impl PieceStore {
                 format!("{} is not {}", paths[k].display(), self.manifest.model)
             })?;
         }
-        let mut imported = 0;
+        let mut todo = Vec::new();
         for entry in &self.manifest.pieces {
             let id = PieceId::parse(&entry.key)
                 .with_context(|| format!("piece key {:?} does not parse", entry.key))?;
@@ -567,16 +625,52 @@ impl PieceStore {
             if id == PieceId::Mtp || self.has(&id) || want.is_some_and(|want| !want.contains(&id)) {
                 continue;
             }
-            let len = entry.ranges.iter().map(|r| r.len).sum::<u64>() as usize;
-            let mut bytes = Vec::with_capacity(len);
-            for r in &entry.ranges {
-                bytes.extend(read_at(r.file, r.offset, r.len)?);
-            }
-            self.import(&id, &bytes)
-                .with_context(|| format!("piece {} of {}", entry.key, path.display()))?;
-            imported += 1;
+            todo.push((id, entry));
         }
-        Ok(imported)
+        crate::local_import::phase(
+            crate::local_import::Phase::Importing,
+            todo.iter().map(|(_, entry)| entry.bytes()).sum(),
+        );
+        let transfer = why.filter(|_| !todo.is_empty()).map(|why| {
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            let total = todo.iter().map(|(_, entry)| entry.bytes()).sum();
+            let transfer =
+                transfers::global().begin(Kind::Import, &name, &self.manifest.model, total, why);
+            transfer.origin(Origin::LocalCopy, "");
+            transfer.advance(0);
+            transfer
+        });
+        let mut imported = 0;
+        let mut bytes_done = 0;
+        let result = (|| -> Result<()> {
+            for (id, entry) in &todo {
+                let len = entry.ranges.iter().map(|r| r.len).sum::<u64>() as usize;
+                let mut bytes = Vec::with_capacity(len);
+                for r in &entry.ranges {
+                    bytes.extend(read_at(r.file, r.offset, r.len)?);
+                }
+                self.import(id, &bytes)
+                    .with_context(|| format!("piece {} of {}", entry.key, path.display()))?;
+                imported += 1;
+                bytes_done += entry.bytes();
+                if let Some(transfer) = &transfer {
+                    transfer.advance(bytes_done);
+                }
+            }
+            Ok(())
+        })();
+        if let Some(transfer) = transfer {
+            match &result {
+                Ok(()) => transfer.done(),
+                Err(e) => {
+                    let (reason, status) = StopReason::of(e, false);
+                    transfer.stopped(reason, status);
+                }
+            }
+        }
+        result.map(|()| imported)
     }
 
     /// Imports pieces of the model from an exact GGUF in the local libraries and
@@ -586,15 +680,28 @@ impl PieceStore {
     /// and hashed once per store: a node can ask to grow at every memory sample.
     /// Returns how many pieces were imported.
     pub fn import_local(&self, want: Option<&[PieceId]>) -> Result<usize> {
+        self.import_local_for(want, &Why::client())
+    }
+
+    /// `import_local`, showing the pieces it brings as an import row for `why`.
+    pub fn import_local_for(&self, want: Option<&[PieceId]>, why: &Why) -> Result<usize> {
         let want: Option<HashSet<PieceId>> = want.map(|ids| ids.iter().copied().collect());
+        if !self.needs_local_import(want.as_ref()) || matches!(*self.local_copy(), Some(None)) {
+            return Ok(0);
+        }
+        // One reader of the copy at a time, also across processes: a disk that
+        // seeks between two readers is several times slower than either alone.
+        // The wait is for the file lock only: `local_copy` is not held, so the
+        // reads and fetches of this process go on while another one imports.
+        let _import = crate::local_import::Import::begin(&self.dir, &self.manifest.model);
         // The lock keeps other threads from fetching over the network pieces that
         // this one is importing.
         let mut cached = self.local_copy();
+        // The other reader may have brought what this one wanted.
         if !self.needs_local_import(want.as_ref()) {
             return Ok(0);
         }
         let path = match cached.clone() {
-            Some(None) => return Ok(0),
             Some(Some(path)) if path.exists() => path,
             // Not searched yet, or the verified copy is gone: search again.
             _ => {
@@ -606,7 +713,7 @@ impl PieceStore {
                 }
             }
         };
-        self.import_file_for(&path, want.as_ref())
+        self.import_file_for(&path, want.as_ref(), Some(why))
             .with_context(|| format!("importing the local copy {}", path.display()))
             .inspect_err(|e| {
                 tracing::warn!("could not import a local GGUF: {e:#}");
@@ -1245,12 +1352,39 @@ struct QueueState {
     per_source: Vec<(u32, u64)>,
     /// The threads still running.
     running: usize,
+    /// Bytes of the pieces under way, as each attempt has fetched them so far.
+    flying: HashMap<(PieceId, usize), u64>,
+    /// Pieces an HTTP source stored after the nodes failed them.
+    peer_fallbacks: u32,
+    /// Failed attempts, for the number of the next one.
+    failures: u32,
+    /// The reason (and HTTP status) of the last error, for the row of the call.
+    last_reason: Option<(StopReason, Option<u16>)>,
 }
 
 impl QueueState {
     /// Pieces stored first by some source.
     fn stored(&self) -> usize {
         self.per_source.iter().map(|s| s.0 as usize).sum()
+    }
+
+    /// Bytes stored plus the most any attempt has fetched of each piece left. The nodes
+    /// give a piece whole, so only the HTTP sources show bytes under way.
+    fn bytes_so_far(&self) -> u64 {
+        let stored: u64 = self.per_source.iter().map(|s| s.1).sum();
+        let flying: u64 = self
+            .left
+            .iter()
+            .map(|id| {
+                self.flying
+                    .iter()
+                    .filter(|((piece, _), _)| piece == id)
+                    .map(|(_, bytes)| *bytes)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .sum();
+        stored + flying
     }
 }
 
@@ -1300,6 +1434,10 @@ impl Queue {
                 causes: HashMap::new(),
                 per_source: vec![(0, 0); hosts.len()],
                 running: hosts.len(),
+                flying: HashMap::new(),
+                peer_fallbacks: 0,
+                failures: 0,
+                last_reason: None,
             }),
             changed: Condvar::new(),
             abort: AtomicBool::new(false),
@@ -1329,10 +1467,14 @@ impl Queue {
     }
 
     /// Waits until every piece is stored (`Ok`), one cannot be (its error) or `cancel`.
-    fn wait(&self) -> Result<()> {
+    /// `transfer` shows the bytes, the nodes and the retries as they come.
+    fn wait(&self, transfer: &Transfer) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         let mut cancelled = false;
         let mut last_progress = Instant::now();
+        let mut last_peers = Instant::now();
+        let mut shown_failures = 0;
+        let mut origin = None;
         let outcome = loop {
             if let Some(e) = state.error.take() {
                 break Err(e);
@@ -1354,6 +1496,17 @@ impl Queue {
                     cause.map_or(String::new(), |c| format!(" (last error: {c})"))
                 ));
             }
+            self.show(&state, transfer, &mut origin);
+            if state.failures != shown_failures {
+                shown_failures = state.failures;
+                transfer.retrying(shown_failures + 1);
+            }
+            if last_peers.elapsed() >= Duration::from_secs(1)
+                && let Some(peers) = &self.peers
+            {
+                last_peers = Instant::now();
+                transfer.peers(peers.given(), state.peer_fallbacks);
+            }
             if last_progress.elapsed() >= PROGRESS_EVERY {
                 last_progress = Instant::now();
                 let mb = state.per_source.iter().map(|s| s.1).sum::<u64>() >> 20;
@@ -1370,6 +1523,11 @@ impl Queue {
                 .unwrap()
                 .0;
         };
+        // The last state, whatever ended the call.
+        self.show(&state, transfer, &mut origin);
+        if let Some(peers) = &self.peers {
+            transfer.peers(peers.given(), state.peer_fallbacks);
+        }
         // On a failure the threads stop at their next chunk. On a cancel they take no more
         // pieces (`cancel` is set) but get `CANCEL_GRACE` to finish the ones under way,
         // which stay stored for the next call instead of being fetched again.
@@ -1394,6 +1552,47 @@ impl Queue {
         self.abort.store(true, Ordering::Relaxed);
         self.changed.notify_all();
         outcome
+    }
+
+    /// Shows the bytes so far and where they come from: the nodes once they have given
+    /// more than the HTTP sources.
+    fn show(&self, state: &QueueState, transfer: &Transfer, shown: &mut Option<Origin>) {
+        transfer.advance(state.bytes_so_far());
+        let http = state.per_source[..self.peers_k_or_all()]
+            .iter()
+            .map(|s| s.1)
+            .sum::<u64>();
+        let peers = state.per_source[self.peers_k_or_all()..]
+            .iter()
+            .map(|s| s.1)
+            .sum::<u64>();
+        let (origin, host) = if peers > http {
+            (Origin::Peers, "")
+        } else {
+            let url = self
+                .urls
+                .first()
+                .and_then(|u| u.first())
+                .map_or("", |u| u.as_str());
+            (models::origin_of(url).0, host_of(url))
+        };
+        if shown.replace(origin) != Some(origin) {
+            transfer.origin(origin, host);
+        }
+    }
+
+    /// How many sources are HTTP ones: the nodes, if there are, come after them.
+    fn peers_k_or_all(&self) -> usize {
+        if self.peers.is_some() {
+            self.peers_k()
+        } else {
+            self.hosts.len()
+        }
+    }
+
+    /// Source `k` has `bytes` of `id` so far.
+    fn flying(&self, id: &PieceId, k: usize, bytes: u64) {
+        self.state.lock().unwrap().flying.insert((*id, k), bytes);
     }
 
     /// The call is over, or cancelled: no more pieces are taken.
@@ -1421,10 +1620,12 @@ impl Queue {
                 ensure!(!stop(), "stopped");
                 step()
             };
+            let got = |bytes| self.flying(&id, k, bytes);
             let halt = Halt {
                 stop: &stop,
                 no_retry: &no_retry,
                 commit: &commit,
+                got: &got,
             };
             let fetched = match self.peers_of(k) {
                 Some(peers) => store.fetch_piece_from_peers(&id, peers.as_ref(), &halt),
@@ -1520,6 +1721,7 @@ impl Queue {
     fn finish(&self, id: &PieceId, k: usize, update: impl FnOnce(&mut QueueState)) {
         let mut state = self.state.lock().unwrap();
         state.active.retain(|a| a != &(*id, k));
+        state.flying.remove(&(*id, k));
         update(&mut state);
         self.changed.notify_all();
     }
@@ -1530,6 +1732,9 @@ impl Queue {
             // The copy that came second was a race lost: its bytes are not counted.
             if let Some(i) = state.left.iter().position(|l| l == id) {
                 state.left.remove(i);
+                if self.peers_of(k).is_none() && state.peer_fails.contains_key(id) {
+                    state.peer_fallbacks += 1;
+                }
                 state.per_source[k].0 += 1;
                 state.per_source[k].1 += bytes;
                 let done = state.stored();
@@ -1566,6 +1771,11 @@ impl Queue {
                 state.failed.insert((*id, k));
             }
             state.causes.insert(*id, format!("{error:#}"));
+            state.failures += 1;
+            let reason = StopReason::of(&error, false);
+            if reason.0 != StopReason::Other || state.last_reason.is_none() {
+                state.last_reason = Some(reason);
+            }
             let http = (0..self.sources[id]).all(|s| state.failed.contains(&(*id, s)));
             let peers = self.peers.as_ref().is_none_or(|peers| {
                 state.failed.contains(&(*id, self.peers_k())) || !peers.offers(id)
@@ -1645,6 +1855,9 @@ struct Halt<'a> {
     /// "stopped" error without running it. The queue does it under the lock its call takes
     /// to end, so once the call has returned nothing is stored.
     commit: &'a dyn Fn(&mut Step) -> Result<()>,
+    /// Told the bytes of the piece fetched so far, after each chunk (they are not stored
+    /// until the piece is whole and verified).
+    got: &'a dyn Fn(u64),
 }
 
 impl Halt<'static> {
@@ -1653,6 +1866,7 @@ impl Halt<'static> {
         stop: &|| false,
         no_retry: &|| false,
         commit: &|step| step(),
+        got: &|_| {},
     };
 }
 
@@ -1689,10 +1903,12 @@ fn fetch_range(
                     ensure!(!(halt.no_retry)(), "cancelled");
                     attempt += 1;
                 }
-                Err(Failure::Retry(e) | Failure::Fatal(e)) => return Err(e),
+                Err(Failure::Retry(e)) => return Err(e.context(Exhausted(ATTEMPTS))),
+                Err(Failure::Fatal(e)) => return Err(e),
             }
         }
         at += n;
+        (halt.got)(out.len() as u64);
     }
     Ok(())
 }
@@ -1750,7 +1966,7 @@ fn fetch_chunk(
     if let Err(e) = read {
         out.truncate(before);
         return Err(Failure::Retry(
-            anyhow::Error::new(e).context("the body was cut short"),
+            anyhow::Error::new(ureq::Error::Io(e)).context("the body was cut short"),
         ));
     }
     if got != len {
@@ -1858,6 +2074,91 @@ mod tests {
             vec![fx.file[..fx.manifest.files[0].header_len as usize].to_vec()]
         );
         assert_eq!(fx.server.starts.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn a_second_import_waits_for_the_reader_and_finds_the_pieces_there() {
+        let fx = fixture(0);
+        let root = crate::local_gguf::library_with(&fx.file);
+        let (first, second) = (fx.store(), fx.store());
+        let ids = all_pieces(&fx);
+        let wanted = ids.len();
+        let (a, b) = (root.path().to_path_buf(), root.path().to_path_buf());
+        // Two readers racing for the same copy: whoever gets the lock imports
+        // everything, the other waits and has nothing left to read.
+        let one = std::thread::spawn(move || {
+            crate::local_gguf::with_root(&a, || first.import_local(None).unwrap())
+        });
+        let two = std::thread::spawn(move || {
+            crate::local_gguf::with_root(&b, || second.import_local(None).unwrap())
+        });
+        let counts = [one.join().unwrap(), two.join().unwrap()];
+        assert_eq!(counts.iter().sum::<usize>(), wanted, "{counts:?}");
+        assert!(counts.contains(&0), "{counts:?}");
+        assert_all_stored(&fx, &fx.store(), &ids);
+    }
+
+    #[test]
+    fn an_import_waits_while_another_reader_holds_the_store() {
+        let fx = fixture(0);
+        let root = crate::local_gguf::library_with(&fx.file);
+        let (holder, waiter) = (fx.store(), fx.store());
+        let held = crate::local_import::Import::begin(holder.dir(), "other reader");
+        let a = root.path().to_path_buf();
+        let waiting = std::thread::spawn(move || {
+            crate::local_gguf::with_root(&a, || waiter.import_local(None).unwrap())
+        });
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(
+            !waiting.is_finished(),
+            "it read the copy while another held it"
+        );
+        drop(held);
+        assert!(waiting.join().unwrap() > 0);
+    }
+
+    #[test]
+    fn waiting_for_another_reader_does_not_hold_the_local_copy_lock() {
+        let fx = fixture(0);
+        let root = crate::local_gguf::library_with(&fx.file);
+        let holder = fx.store();
+        let waiter = Arc::new(holder.handle());
+        let held = crate::local_import::Import::begin(holder.dir(), "other reader");
+        let (a, w) = (root.path().to_path_buf(), waiter.clone());
+        let waiting = std::thread::spawn(move || {
+            crate::local_gguf::with_root(&a, || w.import_local(None).unwrap())
+        });
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(
+            !waiting.is_finished(),
+            "it did not wait for the other reader"
+        );
+        // A read that finds a damaged piece takes this lock: it must not wait.
+        let started = Instant::now();
+        drop(waiter.local_copy());
+        assert!(started.elapsed() < Duration::from_millis(300));
+        drop(held);
+        assert!(waiting.join().unwrap() > 0);
+    }
+
+    #[test]
+    fn an_import_leaves_no_progress_behind_and_shows_it_while_it_runs() {
+        let fx = fixture(0);
+        let root = crate::local_gguf::library_with(&fx.file);
+        let store = fx.store();
+        crate::local_gguf::with_root(root.path(), || store.import_local(None).unwrap());
+        assert!(crate::local_import::running(store.dir()).is_none());
+        let import = crate::local_import::Import::begin(store.dir(), "synthetic");
+        crate::local_import::phase(crate::local_import::Phase::Importing, 1000);
+        crate::local_import::advance(10);
+        let shown = crate::local_import::running(store.dir()).unwrap();
+        assert_eq!(
+            (shown.model.as_str(), shown.phase.as_str()),
+            ("synthetic", "importing")
+        );
+        assert_eq!(shown.total, 1000);
+        drop(import);
+        assert!(crate::local_import::running(store.dir()).is_none());
     }
 
     #[test]
@@ -2191,6 +2492,8 @@ mod tests {
         aside: Mutex<HashSet<PieceId>>,
         fetched: Mutex<Vec<PieceId>>,
         rejected: Mutex<Vec<PieceId>>,
+        /// What `given` reports.
+        report: Vec<PeerRow>,
     }
 
     impl FakePeers {
@@ -2204,7 +2507,13 @@ mod tests {
                 aside: Default::default(),
                 fetched: Default::default(),
                 rejected: Default::default(),
+                report: Vec::new(),
             })
+        }
+        fn reporting(fx: &Fixture, mode: Peer, report: Vec<PeerRow>) -> Arc<Self> {
+            let mut peers = Arc::try_unwrap(Self::new(fx, mode)).ok().unwrap();
+            peers.report = report;
+            Arc::new(peers)
         }
         fn fetched(&self) -> Vec<PieceId> {
             self.fetched.lock().unwrap().clone()
@@ -2243,6 +2552,9 @@ mod tests {
         fn rejected(&self, id: &PieceId) {
             self.aside.lock().unwrap().insert(*id);
             self.rejected.lock().unwrap().push(*id);
+        }
+        fn given(&self) -> Vec<PeerRow> {
+            self.report.clone()
         }
     }
 
@@ -2535,7 +2847,7 @@ mod tests {
             state.causes.insert(ids[0], "boom".to_string());
         }
         queue.leave();
-        let err = queue.wait().unwrap_err();
+        let err = queue.wait(&untracked()).unwrap_err();
         assert!(format!("{err:#}").contains("last error: boom"), "{err:#}");
     }
 
@@ -2604,7 +2916,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         cancel.store(true, Ordering::Relaxed);
         let started = Instant::now();
-        let err = queue.wait().unwrap_err();
+        let err = queue.wait(&untracked()).unwrap_err();
         assert!(format!("{err:#}").contains("cancelled"));
         assert!(started.elapsed() < Duration::from_secs(2));
         resting.join().unwrap();
@@ -3432,5 +3744,228 @@ mod tests {
         let rows = StoreRows::new(&store, &layout).unwrap();
         let err = rows.read(&[0]).unwrap_err();
         assert!(format!("{err:#}").contains("p0"), "{err:#}");
+    }
+
+    // The Downloads screen's rows. The registry is shared by every test, so each one
+    // names its rows with a `detail` of its own.
+
+    /// A transfer nobody looks at.
+    fn untracked() -> Transfer {
+        transfers::global().begin(Kind::Pieces, "untracked", "", 0, &Why::client())
+    }
+
+    fn serving(detail: &str) -> Why {
+        Why::new(crate::transfers::Purpose::Serving, detail)
+    }
+
+    fn row_with(detail: &str) -> crate::transfers::Row {
+        transfers::global()
+            .rows()
+            .into_iter()
+            .find(|r| r.detail == detail)
+            .unwrap_or_else(|| panic!("no row for {detail}"))
+    }
+
+    #[test]
+    fn fetching_pieces_shows_one_row_that_ends_done() {
+        use crate::transfers::{Purpose, State};
+        let fx = fixture(0);
+        let (store, ids) = (fx.store(), all_pieces(&fx));
+        let cancel = Arc::new(AtomicBool::new(false));
+        store
+            .fetch_all_for(&ids, &cancel, None, &serving("layers 0..2"))
+            .unwrap();
+        let row = row_with("layers 0..2");
+        assert_eq!((row.kind, row.purpose), (Kind::Pieces, Purpose::Serving));
+        assert_eq!(row.model, fx.manifest.model);
+        assert_eq!(row.state, State::Done);
+        assert_eq!(row.done, row.total);
+        assert!(row.total > 0);
+    }
+
+    #[test]
+    fn bytes_under_way_count_before_the_piece_is_stored() {
+        let fx = fixture(0);
+        let seen = Mutex::new(Vec::new());
+        let got = |n| seen.lock().unwrap().push(n);
+        let halt = Halt {
+            got: &got,
+            ..Halt::NEVER
+        };
+        range(&fx.manifest.files[0].url, 0, 3000, 1000, &halt).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [1000, 2000, 3000]);
+        // The queue adds them to what is stored, once per piece (the most any source has).
+        let (store, ids) = (fx.store(), all_pieces(&fx));
+        let queue = Queue::new(
+            ids[..1].to_vec(),
+            &store,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+        queue.flying(&ids[0], 0, 700);
+        queue.flying(&ids[0], 1, 300);
+        assert_eq!(queue.state.lock().unwrap().bytes_so_far(), 700);
+    }
+
+    #[test]
+    fn pieces_from_nodes_name_each_peer() {
+        use crate::transfers::Origin;
+        let fx = fixture(0);
+        let (store, _) = (fx.store(), ());
+        let report = |peer: &str, failed| PeerRow {
+            peer: peer.to_string(),
+            pieces: 1,
+            bytes: 10,
+            bytes_per_s: 5,
+            failed,
+        };
+        let peers = FakePeers::reporting(
+            &fx,
+            Peer::Good,
+            vec![report("aaaa1111", false), report("bbbb2222", true)],
+        );
+        let why = serving("via two peers");
+        let ids = all_pieces(&fx);
+        fx.server.hold();
+        let release = fx.server.releaser();
+        std::thread::scope(|s| {
+            let watched = peers.clone();
+            s.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while watched.fetched().len() < ids.len() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                release();
+            });
+            store
+                .fetch_all_for(
+                    &all_pieces(&fx),
+                    &Arc::new(AtomicBool::new(false)),
+                    Some(peers.clone()),
+                    &why,
+                )
+                .unwrap();
+        });
+        let row = row_with("via two peers");
+        assert_eq!(row.peers.len(), 2);
+        assert!(row.peers.iter().any(|p| p.peer == "bbbb2222" && p.failed));
+        assert_eq!(row.origin, Origin::Peers);
+    }
+
+    #[test]
+    fn a_peer_that_fails_is_counted_as_a_fallback_to_http() {
+        let fx = fixture(0);
+        let store = fx.store();
+        let peers = FakePeers::new(&fx, Peer::Fails);
+        fx.server.hold();
+        let release = fx.server.releaser();
+        let ids = all_pieces(&fx);
+        std::thread::scope(|s| {
+            let watched = peers.clone();
+            s.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while watched.fetched().is_empty() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                release();
+            });
+            store
+                .fetch_all_for(
+                    &ids,
+                    &Arc::new(AtomicBool::new(false)),
+                    Some(peers.clone()),
+                    &serving("fallback"),
+                )
+                .unwrap();
+        });
+        let row = row_with("fallback");
+        assert!(row.peer_fallbacks >= 1, "{}", row.peer_fallbacks);
+        assert_eq!(row.state, crate::transfers::State::Done);
+    }
+
+    #[test]
+    fn a_cancelled_fetch_is_a_stopped_row_that_says_cancelled() {
+        use crate::transfers::{State, StopReason};
+        let fx = fixture(0);
+        fx.server.hold();
+        let (store, ids) = (fx.store(), all_pieces(&fx));
+        let cancel = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            store
+                .fetch_all_for(&ids, &cancel, None, &serving("to cancel"))
+                .unwrap_err();
+        });
+        let row = row_with("to cancel");
+        assert_eq!(row.state, State::Stopped);
+        assert_eq!(row.reason, Some(StopReason::Cancelled));
+        fx.server.release();
+    }
+
+    #[test]
+    fn pieces_no_source_can_fetch_say_why() {
+        use crate::transfers::{State, StopReason};
+        let fx = fixture(0);
+        fx.server.set_mode(Mode::Gone);
+        let (store, ids) = (fx.store(), all_pieces(&fx));
+        let cancel = Arc::new(AtomicBool::new(false));
+        store
+            .fetch_all_for(&ids, &cancel, None, &serving("gone everywhere"))
+            .unwrap_err();
+        let row = row_with("gone everywhere");
+        assert_eq!(row.state, State::Stopped);
+        assert_eq!(row.reason, Some(StopReason::Server));
+        assert_eq!(row.http_status, Some(404));
+    }
+
+    #[test]
+    fn importing_from_a_local_gguf_is_a_row_of_its_own() {
+        use crate::transfers::{Origin, State};
+        let fx = fixture(0);
+        let root = crate::local_gguf::library_with(&fx.file);
+        let store = fx.store();
+        let imported = crate::local_gguf::with_root(root.path(), || {
+            store
+                .import_local_for(None, &serving("from a copy"))
+                .unwrap()
+        });
+        assert!(imported > 0);
+        let row = row_with("from a copy");
+        assert_eq!((row.kind, row.origin), (Kind::Import, Origin::LocalCopy));
+        assert_eq!(row.state, State::Done);
+        assert_eq!(row.done, row.total);
+    }
+
+    /// Importing the pieces a client keeps from a real GGUF shows every byte on the
+    /// Downloads screen: one import row, from a local copy, done, as long as the pieces.
+    #[test]
+    #[ignore = "needs IAMULE_TEST_MODEL (Qwen3-4B-Q4_K_M.gguf)"]
+    fn importing_the_client_pieces_of_a_real_gguf_reports_every_byte() {
+        use crate::transfers::{Origin, State};
+        let manifest = Manifest::builtin(ModelId::Qwen3_4b);
+        let gguf = models::test_model_path(ModelId::Qwen3_4b);
+        let library = gguf.parent().expect("the model has a folder").to_path_buf();
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PieceStore::open(tmp.path().join("pieces"), manifest).unwrap();
+        let ids = crate::client::embedding_pieces(manifest);
+        let total: u64 = ids.iter().filter_map(|id| store.piece_len(id)).sum();
+        let why = serving("real gguf import");
+        let started = Instant::now();
+        let imported = crate::local_gguf::with_root(&library, || {
+            store.import_local_for(Some(&ids), &why).unwrap()
+        });
+        eprintln!(
+            "imported {imported} pieces, {total} bytes, in {:?}",
+            started.elapsed()
+        );
+        assert_eq!(imported, ids.len());
+        let row = row_with("real gguf import");
+        assert_eq!((row.kind, row.origin), (Kind::Import, Origin::LocalCopy));
+        assert_eq!(row.state, State::Done);
+        assert_eq!((row.done, row.total), (total, total));
+        assert!(ids.iter().all(|id| store.has(id)));
     }
 }

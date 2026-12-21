@@ -124,6 +124,38 @@ pub struct Status {
     /// This build's versions, and a newer network seen about.
     #[serde(default)]
     pub versions: Versions,
+    /// A local GGUF being imported into a model's pieces, by any process of
+    /// this node: nothing when none is.
+    #[serde(default)]
+    pub importing: Option<Importing>,
+}
+
+/// The progress of importing a local GGUF (`verifying` it, then `importing` its pieces).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Importing {
+    pub model: String,
+    pub phase: String,
+    pub done: Memory,
+    pub total: Memory,
+    pub percent: f64,
+    pub bytes_per_s: u64,
+}
+
+impl Importing {
+    /// The import under way in the store of any of `ids`, from its progress file.
+    fn of(ids: impl IntoIterator<Item = ModelId>) -> Option<Self> {
+        let s = ids
+            .into_iter()
+            .find_map(|id| crate::local_import::running(&store::pieces_dir(id)))?;
+        Some(Self {
+            model: s.model,
+            phase: s.phase,
+            done: Memory::of(s.done),
+            total: Memory::of(s.total),
+            percent: percent(s.done, s.total),
+            bytes_per_s: s.bytes_per_s,
+        })
+    }
 }
 
 /// The app's version and the network's ([`iamule_net::NETWORK_VERSION`]), which
@@ -435,6 +467,11 @@ fn node_counters(json: &serde_json::Value) -> Option<NodeCounters> {
 /// API as one more peer, and this is how it is told apart from nodes of others.
 fn own_node_id(json: &serde_json::Value) -> Option<&str> {
     json.get("node")?.as_str()
+}
+
+/// Whether the node that writes `status_file` is running (its file is there and fresh).
+pub(crate) fn node_running(status_file: &Path) -> bool {
+    node_file(status_file).is_some()
 }
 
 /// The node's status file, read once per snapshot; `None` if it is missing or stale.
@@ -798,6 +835,7 @@ pub(crate) fn snapshot(
         models_dir: models_dir::current().clone(),
         network,
         votes,
+        importing: Importing::of(ladder.ids()),
     }
 }
 
@@ -1234,6 +1272,7 @@ pub fn offline_status() -> Status {
         clients: Vec::new(),
         network: Vec::new(),
         votes: Vec::new(),
+        importing: None,
     }
 }
 
@@ -1886,6 +1925,7 @@ mod tests {
             clients: Vec::new(),
             network: Vec::new(),
             votes: Vec::new(),
+            importing: None,
         }
     }
 

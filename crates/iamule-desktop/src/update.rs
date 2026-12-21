@@ -77,6 +77,61 @@ pub fn status_text(enabled: bool, checked: Option<Checked>) -> String {
     }
 }
 
+/// The most characters of the release notes the quick panel shows.
+pub const NOTES_MAX: usize = 600;
+
+/// The release notes (GitHub's Markdown `body`) as plain text for the quick panel: no `#`
+/// title marks, `•` for bullets, at most one blank line in a row, cut at [`NOTES_MAX`]
+/// characters with `…`.
+pub fn notes_summary(notes: &str) -> String {
+    let mut text = String::new();
+    let mut blank = true;
+    for line in notes.lines() {
+        let line = line.trim();
+        let line = match line.strip_prefix(['-', '*']) {
+            Some(item) if item.starts_with(' ') => format!("• {}", item.trim_start()),
+            _ => line.trim_start_matches('#').trim_start().to_string(),
+        };
+        if line.is_empty() {
+            if !blank {
+                text.push('\n');
+            }
+            blank = true;
+        } else {
+            text.push_str(&line);
+            text.push('\n');
+            blank = false;
+        }
+    }
+    let text = text.trim_end();
+    match text.char_indices().nth(NOTES_MAX) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_string(),
+    }
+}
+
+/// Whether `url` is safe to hand to the system: plain `https://`, no spaces or control
+/// characters.
+pub fn is_safe_page(url: &str) -> bool {
+    url.starts_with("https://") && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Opens `url` in the default browser (no shell), only if [`is_safe_page`]. A failure to
+/// launch is ignored: the link is a convenience.
+pub fn open_page(url: &str) {
+    if !is_safe_page(url) {
+        return;
+    }
+    let program = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(program).arg(url).spawn();
+}
+
 /// The line while an update is prepared.
 pub fn step_text(version: Version, step: Step) -> String {
     match step {
@@ -215,6 +270,44 @@ mod tests {
         assert_eq!(read_checked(&file), Some(without));
         std::fs::write(&file, "not a time").unwrap();
         assert_eq!(read_checked(&file), None);
+    }
+
+    #[test]
+    fn notes_summary_drops_markdown_marks_and_keeps_the_text() {
+        let notes = "## [0.12.1]\n\n\n### Added\n\n- Faster chat\n* Update icon\n";
+        assert_eq!(
+            notes_summary(notes),
+            "[0.12.1]\n\nAdded\n\n• Faster chat\n• Update icon"
+        );
+        assert_eq!(notes_summary("  \n "), "");
+    }
+
+    #[test]
+    fn notes_summary_cuts_long_notes_on_a_character() {
+        let long = "ñ".repeat(NOTES_MAX + 50);
+        let summary = notes_summary(&long);
+        assert_eq!(summary.chars().count(), NOTES_MAX + 1);
+        assert!(summary.ends_with('…'));
+        let exact = "a".repeat(NOTES_MAX);
+        assert_eq!(notes_summary(&exact), exact);
+    }
+
+    #[test]
+    fn only_plain_https_pages_are_opened() {
+        assert!(is_safe_page(
+            "https://github.com/dromeraarenas/iamule/releases/tag/v0.12.1"
+        ));
+        for bad in [
+            "http://github.com/x",
+            "file:///C:/Windows",
+            "https://a b",
+            "https://a\n/b",
+            "javascript:alert(1)",
+            "",
+            "HTTPS//x",
+        ] {
+            assert!(!is_safe_page(bad), "{bad:?}");
+        }
     }
 
     #[test]

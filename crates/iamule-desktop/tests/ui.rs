@@ -9,6 +9,7 @@ use iamule_desktop::bridge::{Models, no_data};
 use iamule_desktop::chat::Event;
 use iamule_desktop::chats::{ChatStore, Usage};
 use iamule_desktop::client::Fetch;
+use iamule_desktop::downloads::Downloads;
 use iamule_desktop::library::Library;
 use iamule_desktop::session::{ChatSession, loading};
 use iamule_desktop::status::Status;
@@ -17,6 +18,7 @@ use slint::{ComponentHandle, Model};
 
 const FIXTURE: &str = include_str!("fixtures/status.json");
 const LIBRARY: &str = include_str!("fixtures/library.json");
+const DOWNLOADS: &str = include_str!("fixtures/downloads.json");
 
 fn window() -> AppWindow {
     i_slint_backend_testing::init_no_event_loop();
@@ -1472,4 +1474,335 @@ fn a_copy_icon_says_it_copied() {
         ElementHandle::find_by_accessible_label(&window, "Copiar mensaje").count(),
         before - 1
     );
+}
+
+fn downloads_fixture() -> Downloads {
+    serde_json::from_str(DOWNLOADS).expect("the downloads fixture parses")
+}
+
+/// The Downloads screen with the transfers of the fixture shown.
+fn downloads_window() -> (AppWindow, Models) {
+    let window = window();
+    // Tall enough for every row: the scroll view only offers what it shows.
+    window
+        .window()
+        .set_size(slint::PhysicalSize::new(1100, 3000));
+    window.set_page(Page::Downloads);
+    let models = attach(&window);
+    models.show_library(&window, Some(&library_fixture()));
+    models.show_downloads(&window, Some(&downloads_fixture()));
+    (window, models)
+}
+
+/// The entry of the sidebar for Downloads, with what a screen reader is told of it.
+fn downloads_entry(window: &AppWindow) -> Option<String> {
+    // "Descargas" also names the page's own title and tab: the entry is the one told something.
+    ElementHandle::find_by_accessible_label(window, "Descargas")
+        .filter_map(|entry| entry.accessible_description())
+        .map(|d| d.to_string())
+        .find(|d| !d.is_empty())
+}
+
+#[test]
+fn the_downloads_page_shows_each_transfer_with_its_purpose_origin_and_progress() {
+    let (window, _models) = downloads_window();
+    let rows = window.get_transfers();
+    assert_eq!(rows.row_count(), 6);
+    let first = rows.row_data(0).unwrap();
+    assert_eq!(first.purpose, "Uso como cliente");
+    assert_eq!(first.origin, "Hugging Face");
+    assert!(first.title.starts_with("tokenizer.json · "));
+    assert!(first.progress.contains("faltan"), "{}", first.progress);
+    // What the page paints: the title and its line of purpose and origin.
+    find(&window, &first.title);
+    find(&window, "Uso como cliente · Hugging Face");
+    let serving = rows.row_data(2).unwrap();
+    assert!(
+        serving.purpose.contains("layers 12..18"),
+        "{}",
+        serving.purpose
+    );
+    assert!(serving.peers.contains("…abcd1234"));
+}
+
+#[test]
+fn a_stopped_download_shows_its_reason_and_a_resume_button_that_orders_it() {
+    let (window, _models) = downloads_window();
+    let ordered = recorder();
+    window.on_download_resume({
+        let ordered = ordered.clone();
+        move |id| ordered.borrow_mut().push(id.to_string())
+    });
+    let stopped = window.get_transfers().row_data(4).unwrap();
+    assert!(stopped.reason.contains("503"), "{}", stopped.reason);
+    find(&window, &stopped.reason);
+    click(&window, &format!("Reanudar {}", stopped.title));
+    assert_eq!(ordered.borrow().as_slice(), &["qwen3-4b"]);
+}
+
+#[test]
+fn a_download_that_cannot_be_resumed_has_no_resume_button() {
+    let (window, _models) = downloads_window();
+    let rows = window.get_transfers();
+    let mut downloads = downloads_fixture();
+    downloads.rows[4].resume = None;
+    downloads.rows[4].by = "node".into();
+    let models = attach(&window);
+    models.show_downloads(&window, Some(&downloads));
+    let stopped = window.get_transfers().row_data(4).unwrap();
+    assert_eq!(stopped.resume, "");
+    assert_eq!(stopped.hint, "El nodo lo reintenta al arrancar.");
+    find(&window, &stopped.hint);
+    assert!(
+        ElementHandle::find_by_accessible_label(&window, &format!("Reanudar {}", stopped.title))
+            .next()
+            .is_none()
+    );
+    drop(rows);
+}
+
+#[test]
+fn the_sidebar_marks_downloads_while_one_runs_on_every_page() {
+    let window = window();
+    for page in [
+        Page::Home,
+        Page::Network,
+        Page::Models,
+        Page::Downloads,
+        Page::Credits,
+        Page::Settings,
+        Page::About,
+    ] {
+        window.set_page(page);
+        window.set_downloads_active(true);
+        assert_eq!(
+            downloads_entry(&window).as_deref(),
+            Some("Hay una descarga en marcha")
+        );
+        window.set_downloads_active(false);
+        assert_eq!(downloads_entry(&window), None);
+    }
+}
+
+#[test]
+fn the_page_lights_the_sidebar_only_while_something_runs() {
+    let (window, models) = downloads_window();
+    assert!(window.get_downloads_active());
+    let mut idle = downloads_fixture();
+    idle.active = false;
+    models.show_downloads(&window, Some(&idle));
+    assert!(!window.get_downloads_active());
+    // Without an answer the dot goes out and the rows are cleared.
+    models.show_downloads(&window, Some(&downloads_fixture()));
+    models.show_downloads(&window, None);
+    assert!(!window.get_downloads_active());
+    assert_eq!(window.get_transfers().row_count(), 0);
+}
+
+#[test]
+fn the_sent_tab_lists_what_this_node_gave() {
+    let (window, _models) = downloads_window();
+    click(&window, "Enviado");
+    assert_eq!(window.get_sent().row_count(), 1);
+    find(&window, &window.get_sent_total());
+    find(&window, "…abcd1234");
+    // The transfers are not drawn on this tab.
+    assert!(
+        ElementHandle::find_by_accessible_label(&window, "Uso como cliente · Hugging Face")
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn the_finished_download_says_what_it_is_ready_for() {
+    let (window, _models) = downloads_window();
+    let banner = window.get_downloads_banner();
+    assert!(
+        banner.starts_with("Listo para usar como cliente"),
+        "{banner}"
+    );
+    find(&window, &banner);
+}
+
+#[test]
+fn read_only_hides_the_resume_button() {
+    let (window, _models) = downloads_window();
+    let stopped = window.get_transfers().row_data(4).unwrap();
+    let label = format!("Reanudar {}", stopped.title);
+    find(&window, &label);
+    window.set_read_only(true);
+    assert!(
+        ElementHandle::find_by_accessible_label(&window, &label)
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn the_disk_summary_is_still_on_the_page() {
+    let window = window();
+    window
+        .window()
+        .set_size(slint::PhysicalSize::new(1100, 3000));
+    window.set_page(Page::Downloads);
+    let models = attach(&window);
+    models.apply(&window, &fixture());
+    models.show_downloads(&window, Some(&Downloads::default()));
+    click(&window, "En disco");
+    let first = window.get_downloads().row_data(0).unwrap();
+    find(&window, &first.key);
+    find(&window, "Aún no hay descargas.");
+}
+
+#[test]
+fn without_data_the_page_says_so_and_keeps_the_disk_summary() {
+    let window = window();
+    window.set_page(Page::Downloads);
+    window.set_data_state(no_data().into());
+    let models = attach(&window);
+    models.show_downloads(&window, None);
+    find(&window, &no_data());
+    click(&window, "En disco");
+    find(&window, &no_data());
+}
+
+/// A window whose updater offers `version` (the switch on).
+fn update_window(version: &str) -> AppWindow {
+    let window = window();
+    window.set_check_updates(true);
+    window.set_update_version(version.into());
+    window
+}
+
+fn has(window: &AppWindow, label: &str) -> bool {
+    ElementHandle::find_by_accessible_label(window, label)
+        .next()
+        .is_some()
+}
+
+#[test]
+fn the_update_icon_appears_only_with_a_newer_version() {
+    let window = window();
+    window.set_check_updates(true);
+    assert!(!has(&window, "Actualización disponible: 0.12.1"));
+    window.set_update_version("0.12.1".into());
+    assert!(has(&window, "Actualización disponible: 0.12.1"));
+    // The panel is closed: its button is not there yet.
+    assert!(!has(&window, "Actualizar a 0.12.1"));
+}
+
+#[test]
+fn the_update_icon_is_absent_with_updates_switched_off() {
+    let window = update_window("0.12.1");
+    window.set_update_network("0.13.0".into());
+    window.set_check_updates(false);
+    assert!(!has(&window, "Actualización disponible: 0.12.1"));
+    assert!(!has(&window, "Hay una versión de red más nueva: 0.13.0"));
+}
+
+#[test]
+fn the_update_icon_hides_when_updates_are_switched_off_even_while_busy() {
+    let window = update_window("0.12.1");
+    window.set_update_busy(true);
+    window.set_check_updates(false);
+    assert!(!has(&window, "Actualización disponible: 0.12.1"));
+}
+
+#[test]
+fn clicking_the_update_icon_opens_the_panel_with_versions_notes_and_the_button() {
+    let window = update_window("0.12.1");
+    window.set_version("0.12.0".into());
+    window.set_update_notes("• Faster chat".into());
+    click(&window, "Actualización disponible: 0.12.1");
+    assert!(has(&window, "IAMule 0.12.0 → 0.12.1"));
+    assert!(has(&window, "• Faster chat"));
+    assert!(has(&window, "Actualizar a 0.12.1"));
+    assert!(has(&window, "Novedades"));
+}
+
+#[test]
+fn the_panel_button_asks_for_the_same_confirmation_as_settings() {
+    let window = update_window("0.12.1");
+    let started = counter();
+    window.on_update_confirmed({
+        let started = started.clone();
+        move || started.set(started.get() + 1)
+    });
+    click(&window, "Actualización disponible: 0.12.1");
+    click(&window, "Actualizar a 0.12.1");
+    assert!(window.get_confirm_update(), "the #175 dialog opens");
+    assert_eq!(started.get(), 0, "nothing starts before the confirmation");
+    click(&window, "Actualizar");
+    assert_eq!(started.get(), 1);
+}
+
+#[test]
+fn the_release_notes_button_opens_the_release_page() {
+    let window = update_window("0.12.1");
+    let page = "https://github.com/dromeraarenas/iamule/releases/tag/v0.12.1";
+    window.set_update_page(page.into());
+    let opened = recorder();
+    window.on_update_page_opened({
+        let opened = opened.clone();
+        move |url| opened.borrow_mut().push(url.to_string())
+    });
+    click(&window, "Actualización disponible: 0.12.1");
+    click(&window, "Novedades");
+    assert_eq!(*opened.borrow(), [page]);
+}
+
+#[test]
+fn while_downloading_the_panel_shows_the_progress_and_the_button_waits() {
+    let window = update_window("0.12.1");
+    window.set_update_busy(true);
+    window.set_update_status("Descargando IAMule 0.12.1: 40 %".into());
+    click(&window, "Actualización disponible: 0.12.1");
+    assert!(has(&window, "Descargando IAMule 0.12.1: 40 %"));
+    assert!(
+        !find(&window, "Actualizar a 0.12.1")
+            .accessible_enabled()
+            .unwrap_or(true)
+    );
+}
+
+#[test]
+fn a_failed_update_shows_why_and_offers_a_retry() {
+    let window = update_window("0.12.1");
+    let why = "No se ha actualizado: la firma de la versión no es válida";
+    window.set_update_failed(true);
+    window.set_update_status(why.into());
+    let icon = find(&window, "Actualización disponible: 0.12.1");
+    assert_eq!(icon.accessible_description().unwrap(), why);
+    click(&window, "Actualización disponible: 0.12.1");
+    assert!(has(&window, why));
+    assert!(
+        find(&window, "Actualizar a 0.12.1")
+            .accessible_enabled()
+            .unwrap_or(false)
+    );
+}
+
+#[test]
+fn a_newer_network_alone_shows_the_icon_without_an_update_button() {
+    let window = window();
+    window.set_check_updates(true);
+    window.set_update_network("0.13.0".into());
+    click(&window, "Hay una versión de red más nueva: 0.13.0");
+    assert!(has(&window, "Novedades"));
+    assert!(!has(&window, "Actualizar a 0.13.0"));
+}
+
+#[test]
+fn the_update_icon_is_reached_with_tab_and_opened_with_space() {
+    let window = update_window("0.12.1");
+    window.set_page(Page::About);
+    for _ in 0..60 {
+        press(&window, slint::platform::Key::Tab);
+        press(&window, " ");
+        if has(&window, "Actualizar a 0.12.1") {
+            return;
+        }
+    }
+    panic!("Tab never reached the update icon");
 }

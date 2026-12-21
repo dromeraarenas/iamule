@@ -169,32 +169,56 @@ fn release_url_at(origin: &str, version: Version, file: &str) -> String {
     format!("{origin}/{REPO}/releases/download/v{version}/{file}")
 }
 
+/// A release on GitHub: its version and its notes (the release `body`, as written).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub version: Version,
+    pub notes: String,
+}
+
 /// The release in GitHub's answer: its `tag_name`, unless it is a draft or a pre-release
-/// or the tag is not `vX.Y.Z`. Anything else in the answer (its links) is ignored.
-pub fn latest_from_json(body: &str) -> Option<Version> {
+/// or the tag is not `vX.Y.Z`, and its `body` (empty if missing or not text). Anything
+/// else in the answer (its links) is ignored.
+pub fn release_from_json(body: &str) -> Option<Release> {
     let json: serde_json::Value = serde_json::from_str(body).ok()?;
     let flag = |name| json.get(name).and_then(serde_json::Value::as_bool);
     if flag("draft") == Some(true) || flag("prerelease") == Some(true) {
         return None;
     }
-    Version::parse(json.get("tag_name")?.as_str()?)
+    Some(Release {
+        version: Version::parse(json.get("tag_name")?.as_str()?)?,
+        notes: json
+            .get("body")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    })
+}
+
+/// The web page of the release of `version`, or the list of releases with `None`.
+/// Always on github.com: it is a page for people, not data a test build redirects.
+pub fn release_page(version: Option<Version>) -> String {
+    match version {
+        Some(version) => format!("https://github.com/{REPO}/releases/tag/v{version}"),
+        None => format!("https://github.com/{REPO}/releases"),
+    }
 }
 
 /// The latest release on GitHub. A failure (no network, an error status, an answer
 /// that does not parse) is an error for the caller to ignore.
-pub fn latest(agent: &ureq::Agent) -> Result<Version, Error> {
+pub fn latest(agent: &ureq::Agent) -> Result<Release, Error> {
     latest_at(agent, &latest_url())
 }
 
-fn latest_at(agent: &ureq::Agent, url: &str) -> Result<Version, Error> {
+fn latest_at(agent: &ureq::Agent, url: &str) -> Result<Release, Error> {
     let body = get_small(agent, url, &[("Accept", "application/vnd.github+json")])?;
     let text = String::from_utf8(body).map_err(download_error)?;
-    latest_from_json(&text).ok_or_else(|| Error::Download("GitHub's answer has no release".into()))
+    release_from_json(&text).ok_or_else(|| Error::Download("GitHub's answer has no release".into()))
 }
 
 /// The latest release if it is newer than this build.
 pub fn available(agent: &ureq::Agent) -> Result<Option<Version>, Error> {
-    let latest = latest(agent)?;
+    let latest = latest(agent)?.version;
     Ok((latest > Version::current()).then_some(latest))
 }
 
@@ -778,7 +802,10 @@ mod tests {
     fn the_latest_release_is_its_tag_and_nothing_else() {
         let body = r#"{"tag_name":"v0.13.0","draft":false,"prerelease":false,
             "assets":[{"browser_download_url":"https://evil.example/x.zip"}]}"#;
-        assert_eq!(latest_from_json(body), Version::parse("0.13.0"));
+        assert_eq!(
+            release_from_json(body).map(|release| release.version),
+            Version::parse("0.13.0")
+        );
         for broken in [
             "",
             "not json",
@@ -789,8 +816,40 @@ mod tests {
             r#"{"tag_name":13}"#,
             r#"{"message":"API rate limit exceeded"}"#,
         ] {
-            assert_eq!(latest_from_json(broken), None, "{broken}");
+            assert_eq!(release_from_json(broken), None, "{broken}");
         }
+    }
+
+    #[test]
+    fn a_good_answer_gives_the_latest_release_with_its_notes() {
+        let body = r####"{"tag_name":"v0.13.0","draft":false,"prerelease":false,
+            "body":"### Added\n- Faster"}"####;
+        let release = release_from_json(body).unwrap();
+        assert_eq!(release.version, Version::parse("0.13.0").unwrap());
+        assert_eq!(release.notes, "### Added\n- Faster");
+    }
+
+    #[test]
+    fn a_release_without_a_text_body_has_empty_notes() {
+        for body in [
+            r#"{"tag_name":"v0.13.0"}"#,
+            r#"{"tag_name":"v0.13.0","body":null}"#,
+            r#"{"tag_name":"v0.13.0","body":7}"#,
+        ] {
+            assert_eq!(release_from_json(body).unwrap().notes, "");
+        }
+    }
+
+    #[test]
+    fn the_release_page_is_on_github_over_https() {
+        assert_eq!(
+            release_page(Version::parse("0.12.1")),
+            "https://github.com/dromeraarenas/iamule/releases/tag/v0.12.1"
+        );
+        assert_eq!(
+            release_page(None),
+            "https://github.com/dromeraarenas/iamule/releases"
+        );
     }
 
     #[test]
@@ -1122,7 +1181,7 @@ mod tests {
             br#"{"tag_name":"v9.9.9","prerelease":false}"#.to_vec(),
         )]));
         let latest = latest_at(&client(false), &latest_url_at(&server.origin)).unwrap();
-        assert_eq!(latest, Version::parse("9.9.9").unwrap());
+        assert_eq!(latest.version, Version::parse("9.9.9").unwrap());
     }
 
     #[test]

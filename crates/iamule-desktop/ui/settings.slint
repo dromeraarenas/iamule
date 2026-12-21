@@ -130,6 +130,11 @@ export component SettingsPage inherits Rectangle {
     in property <string> update-version;
     in property <string> update-status;
     in property <bool> update-busy;
+    // llama.cpp's CUDA libraries: the line that says how they stand ("" hides the section),
+    // the label of its button ("" for none), and whether they are being downloaded.
+    in property <string> cuda-status;
+    in property <string> cuda-button;
+    in property <bool> cuda-busy;
 
     callback share-toggled(bool);
     callback tray-toggled(bool);
@@ -147,6 +152,7 @@ export component SettingsPage inherits Rectangle {
     callback memory-shares-chosen(int, int);
     callback updates-toggled(bool);
     callback update-clicked();
+    callback cuda-clicked();
 
     in-out property <string> folder-text: root.models-folder;
     changed models-folder => { root.folder-text = root.models-folder; }
@@ -378,6 +384,30 @@ export component SettingsPage inherits Rectangle {
                             enabled: !root.read-only && (round(root.ram-draft) != root.ram-share || round(root.gpu-draft) != root.gpu-share);
                             clicked => {
                                 root.memory-shares-chosen(round(root.ram-draft), round(root.gpu-draft));
+                            }
+                        }
+                    }
+                }
+
+                if root.cuda-status != "": SettingsSection {
+                    title: @tr("NVIDIA acceleration");
+
+                    HorizontalLayout {
+                        spacing: Theme.space-m;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.cuda-status;
+                            font-size: Theme.font-body;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                        if root.cuda-button != "": Button {
+                            text: root.cuda-button;
+                            primary: true;
+                            enabled: !root.cuda-busy;
+                            clicked => {
+                                root.cuda-clicked();
                             }
                         }
                     }

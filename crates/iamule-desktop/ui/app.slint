@@ -9,9 +9,9 @@ import { HomePage, ChatRow } from "home.slint";
 import { ChatMessageRow, ChatBlock, BlockKind } from "chat.slint";
 import { ModelsPage, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow } from "models.slint";
 import { SettingsPage } from "settings.slint";
-import { FolderHint } from "folder_hint.slint";
+import { DownloadsPage, TransferRow } from "downloads.slint";
 
-export { Page, Theme, KeyValue, PeerRow, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, ChatBlock, BlockKind }
+export { Page, Theme, KeyValue, TransferRow, PeerRow, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, ChatBlock, BlockKind }
 
 export component AppWindow inherits Window {
     title: "IAMule";
@@ -66,6 +66,14 @@ export component AppWindow inherits Window {
     in property <[SegmentRow]> model-segments;
     in property <[VoteRow]> votes;
     in property <[KeyValue]> downloads;
+    // The Downloads screen: every transfer, how the last download ended, and what this node sent.
+    in property <[TransferRow]> transfers;
+    in property <string> downloads-banner;
+    in property <bool> downloads-banner-warn;
+    in property <[KeyValue]> sent;
+    in property <string> sent-total;
+    in property <bool> downloads-active;
+    callback download-resume(string);
     in property <[KeyValue]> credit-rows;
     in-out property <int> selected-model: -1;
     // The catalogue of the Models screen.
@@ -144,6 +152,13 @@ export component AppWindow inherits Window {
     in property <string> update-version;
     in property <string> update-status;
     in property <bool> update-busy;
+    in property <string> cuda-status;
+    in property <string> cuda-button;
+    in property <bool> cuda-busy;
+    in property <bool> update-failed;
+    in property <string> update-notes;
+    in property <string> update-page;
+    in property <string> update-network;
     in-out property <bool> confirm-update;
     in property <bool> folder-hint;
     property <bool> folder-picker-enabled: !root.read-only && !root.models-folder-locked;
@@ -161,6 +176,8 @@ export component AppWindow inherits Window {
     callback memory-shares-chosen(int, int);
     callback updates-toggled(bool);
     callback update-confirmed();
+    callback cuda-clicked();
+    callback update-page-opened(string);
 
     function apply-theme() {
         Theme.mode = root.theme;
@@ -316,20 +333,19 @@ export component AppWindow inherits Window {
                     download(id) => { root.model-download(id); }
                     delete(id) => { root.model-delete(id); }
                 }
-                if root.page == Page.downloads: VerticalLayout {
-                    spacing: Theme.space-m;
-                    if root.folder-hint: FolderHint {
-                        picker-enabled: root.folder-picker-enabled;
-                        pick-models-folder => {
-                            root.pick-models-folder();
-                        }
-                    }
-                    KeyValueList {
-                        vertical-stretch: 1;
-                        title: @tr("Downloads");
-                        rows: root.downloads;
-                        empty-text: root.data-state != "" ? root.data-state : @tr("No data.");
-                    }
+                if root.page == Page.downloads: DownloadsPage {
+                    transfers: root.transfers;
+                    banner: root.downloads-banner;
+                    banner-warn: root.downloads-banner-warn;
+                    sent: root.sent;
+                    sent-total: root.sent-total;
+                    disk: root.downloads;
+                    data-state: root.data-state;
+                    read-only: root.read-only;
+                    folder-hint: root.folder-hint;
+                    folder-picker-enabled: root.folder-picker-enabled;
+                    resume(id) => { root.download-resume(id); }
+                    pick-models-folder => { root.pick-models-folder(); }
                 }
                 if root.page == Page.credits: KeyValueList {
                     title: @tr("Credits");
@@ -366,6 +382,10 @@ export component AppWindow inherits Window {
                     update-version: root.update-version;
                     update-status: root.update-status;
                     update-busy: root.update-busy;
+                    cuda-status: root.cuda-status;
+                    cuda-button: root.cuda-button;
+                    cuda-busy: root.cuda-busy;
+                    cuda-clicked => { root.cuda-clicked(); }
                     updates-toggled(v) => { root.updates-toggled(v); }
                     update-clicked => { root.confirm-update = true; }
                     share-toggled(v) => { root.share-toggled(v); }
@@ -398,6 +418,7 @@ export component AppWindow inherits Window {
         can-stop: root.can-stop;
         connection: root.connection;
         connecting: root.connecting;
+        downloads-active: root.downloads-active;
         start-clicked => {
             root.start-clicked();
         }
@@ -412,6 +433,21 @@ export component AppWindow inherits Window {
         language-current: root.language-current;
         language-chosen(code) => {
             root.language-chosen(code);
+        }
+        app-version: root.version;
+        check-updates: root.check-updates;
+        update-version: root.update-version;
+        update-status: root.update-status;
+        update-notes: root.update-notes;
+        update-page: root.update-page;
+        update-network: root.update-network;
+        update-busy: root.update-busy;
+        update-failed: root.update-failed;
+        update-clicked => {
+            root.confirm-update = true;
+        }
+        update-page-opened(url) => {
+            root.update-page-opened(url);
         }
     }
 

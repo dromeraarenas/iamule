@@ -414,6 +414,24 @@ msgstr "Once a day the app asks GitHub for the latest release, so GitHub sees th
 msgid "Update to {}"
 msgstr "Update to {}"
 
+msgid "Update available: {}"
+msgstr "Update available: {}"
+
+msgid "A newer network version is out: {}"
+msgstr "A newer network version is out: {}"
+
+msgid "IAMule {} → {}"
+msgstr "IAMule {} → {}"
+
+msgid "Nodes are running a newer network version: {}"
+msgstr "Nodes are running a newer network version: {}"
+
+msgid "Update IAMule when a release with it is out."
+msgstr "Update IAMule when a release with it is out."
+
+msgid "Release notes"
+msgstr "Release notes"
+
 msgid "Update IAMule to {}?"
 msgstr "Update IAMule to {}?"
 
@@ -1088,3 +1106,217 @@ msgstr "The update failed and IAMule {} was kept: {}"
 msgctxt "rust"
 msgid "Closing IAMule to install the update…"
 msgstr "Closing IAMule to install the update…"
+
+msgctxt "rust"
+msgid "Download CUDA libraries ({})"
+msgstr "Download CUDA libraries ({})"
+
+msgctxt "rust"
+msgid "llama.cpp's CUDA libraries are installed for your {}."
+msgstr "llama.cpp's CUDA libraries are installed for your {}."
+
+msgctxt "rust"
+msgid "Remove CUDA libraries"
+msgstr "Remove CUDA libraries"
+
+msgctxt "rust"
+msgid "Your {} computes faster with llama.cpp's CUDA libraries ({}), which are not here yet."
+msgstr "Your {} computes faster with llama.cpp's CUDA libraries ({}), which are not here yet."
+
+msgctxt "rust"
+msgid "Downloading the CUDA libraries: {} %"
+msgstr "Downloading the CUDA libraries: {} %"
+
+msgctxt "rust"
+msgid "the libraries could not be removed"
+msgstr "the libraries could not be removed"
+
+msgctxt "rust"
+msgid "The CUDA libraries were not changed: {}"
+msgstr "The CUDA libraries were not changed: {}"
+
+msgctxt "rust"
+msgid "The node restarted to load the CUDA libraries again."
+msgstr "The node restarted to load the CUDA libraries again."
+
+msgid "NVIDIA acceleration"
+msgstr "NVIDIA acceleration"
+
+msgctxt "rust"
+msgid "Removing the CUDA libraries…"
+msgstr "Removing the CUDA libraries…"
+
+msgid "Sent"
+msgstr "Sent"
+
+msgid "Resume"
+msgstr "Resume"
+
+msgid "Resume {}"
+msgstr "Resume {}"
+
+msgid "No downloads yet."
+msgstr "No downloads yet."
+
+msgid "On disk"
+msgstr "On disk"
+
+msgid "Nothing sent yet."
+msgstr "Nothing sent yet."
+
+msgid "A download is running"
+msgstr "A download is running"
+
+msgctxt "rust"
+msgid "Use as a client"
+msgstr "Use as a client"
+
+msgctxt "rust"
+msgid "Layers this node serves"
+msgstr "Layers this node serves"
+
+msgctxt "rust"
+msgid "Layers this node serves ({})"
+msgstr "Layers this node serves ({})"
+
+msgctxt "rust"
+msgid "Draft model"
+msgstr "Draft model"
+
+msgctxt "rust"
+msgid "GPU libraries"
+msgstr "GPU libraries"
+
+msgctxt "rust"
+msgid "Hugging Face"
+msgstr "Hugging Face"
+
+msgctxt "rust"
+msgid "Mirror ({})"
+msgstr "Mirror ({})"
+
+msgctxt "rust"
+msgid "Other nodes of the network"
+msgstr "Other nodes of the network"
+
+msgctxt "rust"
+msgid "Local copy on this PC"
+msgstr "Local copy on this PC"
+
+msgctxt "rust"
+msgid "Downloading"
+msgstr "Downloading"
+
+msgctxt "rust"
+msgid "Downloading (attempt {})"
+msgstr "Downloading (attempt {})"
+
+msgctxt "rust"
+msgid "Verifying"
+msgstr "Verifying"
+
+msgctxt "rust"
+msgid "Done"
+msgstr "Done"
+
+msgctxt "rust"
+msgid "Stopped"
+msgstr "Stopped"
+
+msgctxt "rust"
+msgid "No connection: the server could not be reached."
+msgstr "No connection: the server could not be reached."
+
+msgctxt "rust"
+msgid "The server answered {}."
+msgstr "The server answered {}."
+
+msgctxt "rust"
+msgid "It gave up after {} attempts."
+msgstr "It gave up after {} attempts."
+
+msgctxt "rust"
+msgid "Not enough disk space."
+msgstr "Not enough disk space."
+
+msgctxt "rust"
+msgid "Cancelled: the node or the app was stopped."
+msgstr "Cancelled: the node or the app was stopped."
+
+msgctxt "rust"
+msgid "The file did not pass its check and was discarded."
+msgstr "The file did not pass its check and was discarded."
+
+msgctxt "rust"
+msgid "This node is set not to download."
+msgstr "This node is set not to download."
+
+msgctxt "rust"
+msgid "Interrupted: IAMule was closed while it ran."
+msgstr "Interrupted: IAMule was closed while it ran."
+
+msgctxt "rust"
+msgid "The node is not running."
+msgstr "The node is not running."
+
+msgctxt "rust"
+msgid "It failed; the node's log has the details."
+msgstr "It failed; the node's log has the details."
+
+msgctxt "rust"
+msgid "Press Resume: it goes on from where it stopped."
+msgstr "Press Resume: it goes on from where it stopped."
+
+msgctxt "rust"
+msgid "Free some space, then press Resume."
+msgstr "Free some space, then press Resume."
+
+msgctxt "rust"
+msgid "The node tries again when it starts."
+msgstr "The node tries again when it starts."
+
+msgctxt "rust"
+msgid "It tries again the next time IAMule needs it."
+msgstr "It tries again the next time IAMule needs it."
+
+msgctxt "rust"
+msgid "{} {}/s"
+msgstr "{} {}/s"
+
+msgctxt "rust"
+msgid "{} did not answer"
+msgstr "{} did not answer"
+
+msgctxt "rust"
+msgid "{} pieces came from Hugging Face instead"
+msgstr "{} pieces came from Hugging Face instead"
+
+msgctxt "rust"
+msgid "Ready to use as a client ({}). The network serves the layers."
+msgstr "Ready to use as a client ({}). The network serves the layers."
+
+msgctxt "rust"
+msgid "The whole model is on this PC."
+msgstr "The whole model is on this PC."
+
+msgctxt "rust"
+msgid "The last download stopped: {}"
+msgstr "The last download stopped: {}"
+
+msgctxt "rust"
+msgid "Sent to other nodes since the node started"
+msgstr "Sent to other nodes since the node started"
+
+msgctxt "rust"
+msgid "{} of {} · {}/s · {} left"
+msgstr "{} of {} · {}/s · {} left"
+
+msgctxt "rust"
+msgid "{} of {}"
+msgstr "{} of {}"
+
+msgctxt "rust"
+msgid "{} piece"
+msgid_plural "{} pieces"
+msgstr[0] "{} piece"
+msgstr[1] "{} pieces"
