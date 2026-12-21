@@ -5445,7 +5445,7 @@ mod tests {
         worker.ask(b, 1, 0, 2000).await.unwrap();
         worker.ask(b, 2, 0, 600).await.unwrap();
         let held = worker.caches().await.held;
-        assert_eq!(held, 21 * granule); // grown a chunk of positions at a time
+        assert_eq!(held, 19 * granule); // each rounded up to the granule: 8 + 8 + 3
 
         let dial = Arc::new(Dial::default());
         dial.free.store(1 << 30, Ordering::Relaxed);

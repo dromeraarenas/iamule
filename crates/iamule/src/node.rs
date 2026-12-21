@@ -392,7 +392,7 @@ impl Sessions {
             return Ok(None); // its room is kept
         }
         let target = if announced { call.until.max(end) } else { end };
-        let grown = grown_by(session, call, target, announced);
+        let grown = grown_by(session, call, target);
         // Starting over gives back what the caches held.
         let (kept, kept_gpu) = match session {
             Some(s) if call.offset > 0 => (s.bytes(), s.gpu_bytes(&self.on_gpu)),
@@ -533,6 +533,18 @@ impl Sessions {
         }
     }
 
+    /// Whether some part of the trunk runs on a GPU.
+    fn uses_gpu(&self) -> bool {
+        self.on_gpu.iter().any(|&on| on)
+    }
+
+    /// Gives the GPU's memory pool back to the driver, if this node has a GPU trunk.
+    fn trim_gpu_pool(&self) {
+        if self.uses_gpu() {
+            iamule_model::cuda::trim_memory_pool();
+        }
+    }
+
     /// Every session as the admission policy sees it, by its caches in `memory`.
     fn cached(&self, memory: Memory) -> Vec<Cached> {
         self.map
@@ -627,20 +639,14 @@ impl Sessions {
 }
 
 /// The positions the caches of a session (`session`, if it exists) grow by to
-/// reach `target`, as `LayerKv` does: exactly, when `call` alone takes them there;
-/// at most, when the calls of an `announced` turn do, in steps nobody knows yet. A
-/// call at 0 starts over.
-fn grown_by(session: Option<&Session>, call: &Call, target: usize, announced: bool) -> u64 {
+/// reach `target`, as `LayerKv` does: `target` rounded up to the granule, however
+/// the calls of the turn get there. A call at 0 starts over.
+fn grown_by(session: Option<&Session>, call: &Call, target: usize) -> u64 {
     let capacity = match session {
         Some(session) if call.offset > 0 => session.capacity(),
         _ => 0,
     };
-    let grows_to = if announced {
-        kv::capacity_bound
-    } else {
-        kv::capacity_after
-    };
-    (grows_to(capacity, target, call.max_positions) - capacity) as u64
+    (kv::capacity_to(capacity, target, call.max_positions) - capacity) as u64
 }
 
 /// What this node loaded: a run of layers (the trunk) with whatever experts of them
@@ -1849,6 +1855,7 @@ async fn work(
                         cache_memory_mb = memory >> 20,
                         "less cache memory: caches dropped"
                     );
+                    sessions.trim_gpu_pool();
                 }
                 status_due = publish_caches(&sessions, cache_memory, &peers);
             }
@@ -1861,6 +1868,7 @@ async fn work(
                         gpu_cache_memory_mb = trimmed.memory >> 20,
                         "less cache memory on the GPU: caches dropped"
                     );
+                    sessions.trim_gpu_pool();
                     status_due = publish_caches(&sessions, cache_memory, &peers);
                 }
             }
@@ -1883,6 +1891,8 @@ async fn work(
                         "the client left the turn: its cache and its room are released"
                     );
                 }
+                // What the turn freed on the GPU goes back to the driver.
+                sessions.trim_gpu_pool();
                 reply_later(&rtt, reply, Ok(Activations::default()));
                 status_due = publish_caches(&sessions, cache_memory, &peers);
             }
@@ -2309,6 +2319,76 @@ pub(crate) mod tests {
         assert_eq!(sessions.taken() + sessions.gpu_taken(), reserved);
     }
 
+    /// Issue #189: an announced turn reserves its `until` rounded up to the granule,
+    /// not one and a half times it.
+    #[test]
+    fn an_announced_turn_reserves_exact_granule_not_one_and_a_half() {
+        let call = Call {
+            key: (PeerId::random(), 1, 0),
+            offset: 0,
+            rows: 0,
+            until: 0,
+            per_position: 1,
+            gpu_per_position: 1,
+            max_positions: 40960,
+        };
+        let granule = kv::GRANULE;
+        assert_eq!(grown_by(None, &call, 50 * granule), 50 * granule as u64);
+        assert_eq!(grown_by(None, &call, 50 * granule + 1), 51 * granule as u64);
+    }
+
+    /// Issue #189: the commitment of an announced turn is exactly its `until` rounded up
+    /// to the granule, from an empty cache and after a tool call (`offset > 0`, where
+    /// it adds only the exact delta to what the session holds).
+    #[test]
+    fn an_announced_turn_commits_exact_bytes_from_empty_and_after_a_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let trunk = stage(&path, 0..TINY_LAYERS as usize, 0..TINY_EXPERTS, false);
+        let per_position = trunk.cache_bytes_per_position(0..TINY_LAYERS as usize);
+        let granule = kv::GRANULE;
+        let key = (PeerId::random(), 1, 0);
+        let call = |offset, rows, until| Call {
+            key,
+            offset,
+            rows,
+            until,
+            per_position,
+            gpu_per_position: 0,
+            max_positions: 40960,
+        };
+        let mut sessions = Sessions::default();
+        let now = Instant::now();
+
+        // From an empty cache: `until` rounded up to the granule, not 1.5 times it.
+        let first = sessions
+            .admit(&call(0, 5, 12 * granule), None, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.bytes, per_position * 12 * granule as u64);
+        sessions.commit(key, first);
+
+        // The turn's first call fills the cache to its announced room.
+        let hidden = rows(5, TINY_HIDDEN, 1).unsqueeze(0).unwrap();
+        let mut cache = trunk.new_cache();
+        trunk.forward(&hidden, 0, &mut cache, &NoExperts).unwrap();
+        sessions.session(key, || vec![cache]);
+        let held = sessions.map[&key].bytes();
+        let capacity = sessions.map[&key].capacity();
+        assert!(capacity >= 5);
+
+        // After a tool: a longer `until` past the session's capacity reserves only the
+        // exact delta to the next granule, on top of what it holds.
+        let until = capacity + 1;
+        let after = sessions
+            .admit(&call(5, 1, until), None, now)
+            .unwrap()
+            .unwrap();
+        let delta = kv::capacity_to(capacity, until, 40960) - capacity;
+        assert_eq!(delta, granule);
+        assert_eq!(after.bytes, held + per_position * delta as u64);
+    }
+
     /// Issue #182: a node with its whole trunk on the GPU admits a turn against the GPU's
     /// cache memory, however small the RAM's is (its caches are not in RAM), and refuses
     /// it once the GPU's has no room for it.
@@ -2329,7 +2409,7 @@ pub(crate) mod tests {
             gpu_per_position: per_position,
             max_positions: 4096,
         };
-        let needs = per_position * kv::capacity_bound(0, 2_000, 4096) as u64;
+        let needs = per_position * kv::capacity_to(0, 2_000, 4096) as u64;
         let now = Instant::now();
         let gpu = |sessions: &mut Sessions, room: u64| {
             let set = GpuCacheMemory {
