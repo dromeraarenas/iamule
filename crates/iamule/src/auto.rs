@@ -6210,10 +6210,10 @@ mod tests {
         assert_eq!(server.starts.try_iter().count(), 0);
     }
 
-    /// After making room, the local copy only brings back what will be served: it
-    /// does not reimport freshly evicted pieces, so the disk budget still holds.
+    /// After making room, the local copy brings the pieces back without writing
+    /// them: the store reads them from the GGUF, so the disk budget still holds.
     #[test]
-    fn a_local_copy_after_an_eviction_fetches_only_the_wanted_piece() {
+    fn a_local_copy_after_an_eviction_costs_no_disk() {
         let dir = tempfile::tempdir().unwrap();
         let path = tiny_file(&dir);
         let (server, manifest) = online(&path);
@@ -6224,13 +6224,15 @@ mod tests {
         let wanted: BTreeSet<PieceId> = [first].into();
         let cancel = Arc::new(AtomicBool::new(false));
         let library = crate::local_gguf::library_with(&std::fs::read(&path).unwrap());
+        // An older node's copied pieces, evicted to make room.
+        store.import_file(&path).unwrap();
+        store.evict_until(0, &BTreeSet::new()).unwrap();
+        assert_eq!(store.disk_bytes(), 0);
         crate::local_gguf::with_root(library.path(), || {
-            store.import_local(None).unwrap();
-            store.evict_until(0, &BTreeSet::new()).unwrap();
             fetch_missing(&store, &wanted, &cancel, false, None, &Why::client()).unwrap();
         });
         assert!(store.has(&first));
-        assert_eq!(store.disk_bytes(), layout.piece_bytes(&first));
+        assert_eq!(store.disk_bytes(), 0, "nothing is written back");
         assert_eq!(server.starts.try_iter().count(), 0);
     }
 

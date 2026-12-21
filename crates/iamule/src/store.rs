@@ -193,6 +193,172 @@ fn stale_part(path: &Path) -> bool {
     }
 }
 
+/// Name of the file in a store's folder that says which GGUFs back it.
+const LINK: &str = "gguf-link.txt";
+
+/// The GGUF files of a model a store reads its pieces from, instead of keeping a
+/// second copy of them in its folder. They were verified whole (size and SHA-256,
+/// see `local_gguf::is_exact`) when the store was linked to them, and each is
+/// remembered with its size and modification time: while both still match, its
+/// bytes are the verified ones, so no piece is hashed again to be served. One
+/// listed in the link file per line: `<size> <modified nanos> <path>`, in the
+/// order of the manifest's GGUF files.
+struct Backing {
+    files: Vec<BackedFile>,
+}
+
+struct BackedFile {
+    path: PathBuf,
+    len: u64,
+    nanos: u128,
+}
+
+impl BackedFile {
+    /// `meta` is of the file that was verified: its size and modification time.
+    fn is(&self, meta: &fs::Metadata) -> bool {
+        meta.is_file()
+            && meta.len() == self.len
+            && crate::local_gguf::modified_nanos(meta) == Some(self.nanos)
+    }
+
+    /// The file is there with the size and modification time that were verified.
+    fn unchanged(&self) -> bool {
+        fs::metadata(&self.path).is_ok_and(|meta| self.is(&meta))
+    }
+
+    /// The file opened for reading, if it is still the verified one. Checked on
+    /// the open handle: the file that is read is the file that was checked, even
+    /// if another takes its path meanwhile.
+    fn open(&self) -> std::io::Result<File> {
+        let file = File::open(&self.path)?;
+        if !self.is(&file.metadata()?) {
+            return Err(std::io::Error::other(format!(
+                "{} changed since it was verified",
+                self.path.display()
+            )));
+        }
+        Ok(file)
+    }
+}
+
+impl Backing {
+    /// The link file of the store at `dir`, if it has one that parses and names
+    /// the GGUFs of `manifest`: as many files, of the sizes it pins. A link left by
+    /// a version that pinned other files for the model is not this manifest's.
+    fn load(dir: &Path, manifest: &Manifest) -> Option<Self> {
+        let text = fs::read_to_string(dir.join(LINK)).ok()?;
+        let files = text
+            .lines()
+            .map(|line| {
+                let mut parts = line.splitn(3, ' ');
+                Some(BackedFile {
+                    len: parts.next()?.parse().ok()?,
+                    nanos: parts.next()?.parse().ok()?,
+                    path: PathBuf::from(parts.next()?),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let pinned = manifest.gguf_files().map(|f| f.size);
+        (!files.is_empty() && files.iter().map(|f| f.len).eq(pinned)).then_some(Self { files })
+    }
+
+    /// The content of the link file. A path that would not read back the same
+    /// (not Unicode, or with a line break) cannot be linked.
+    fn text(&self) -> Result<String> {
+        self.files
+            .iter()
+            .map(|f| {
+                let path = f
+                    .path
+                    .to_str()
+                    .filter(|path| !path.contains(['\n', '\r']))
+                    .with_context(|| {
+                        format!("{} cannot be written in a link file", f.path.display())
+                    })?;
+                Ok(format!("{} {} {path}\n", f.len, f.nanos))
+            })
+            .collect()
+    }
+
+    /// Whether every file `entry` is read from is one of these and `ok` accepts it
+    /// (by its number; asked once per run of ranges in the same file).
+    fn holds(&self, entry: &crate::manifest::PieceEntry, ok: impl Fn(usize) -> bool) -> bool {
+        let mut last = None;
+        !entry.ranges.is_empty()
+            && entry.ranges.iter().all(|r| {
+                let k = r.file as usize;
+                last.replace(k) == Some(k) || (k < self.files.len() && ok(k))
+            })
+    }
+
+    /// `entry` opened for reading: its ranges, in order, each in its file.
+    fn open(&self, entry: &crate::manifest::PieceEntry) -> std::io::Result<PieceReader> {
+        let mut opened: Vec<(u16, Arc<File>)> = Vec::new();
+        let mut parts = Vec::with_capacity(entry.ranges.len());
+        for r in &entry.ranges {
+            let file = match opened.iter().find(|(k, _)| *k == r.file) {
+                Some((_, file)) => file.clone(),
+                None => {
+                    let backed = self
+                        .files
+                        .get(r.file as usize)
+                        .ok_or(std::io::ErrorKind::NotFound)?;
+                    let file = Arc::new(backed.open()?);
+                    opened.push((r.file, file.clone()));
+                    file
+                }
+            };
+            parts.push((file, r.offset, r.len));
+        }
+        if parts.is_empty() {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        Ok(PieceReader { parts })
+    }
+}
+
+/// A piece open for reading: the parts of one or more files that make it up, in order.
+struct PieceReader {
+    /// Each part: its file, where it starts there and how long it is.
+    parts: Vec<(Arc<File>, u64, u64)>,
+}
+
+impl PieceReader {
+    /// A piece stored whole in a file of its own.
+    fn whole(file: File, len: u64) -> Self {
+        Self {
+            parts: vec![(Arc::new(file), 0, len)],
+        }
+    }
+
+    /// Fill `dest` with the bytes of the piece from `offset` on.
+    fn read_at(&self, dest: &mut [u8], offset: u64) -> std::io::Result<()> {
+        let end = offset + dest.len() as u64;
+        let mut start = 0;
+        for (file, at, len) in &self.parts {
+            let (from, to) = (offset.max(start), end.min(start + len));
+            if from < to {
+                let out = &mut dest[(from - offset) as usize..(to - offset) as usize];
+                read_exact_at(file, out, at + (from - start))?;
+            }
+            start += len;
+        }
+        if end > start {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+}
+
+/// What a store holds, from one read of its folder and one look at each backing
+/// GGUF: with [`PieceStore::has_in`] it answers for many pieces at once.
+pub(crate) struct Stored {
+    /// The size of every file in the folder, by name.
+    sizes: HashMap<String, u64>,
+    /// The store's link and, for each of its files, whether it is unchanged.
+    backing: Option<(Arc<Backing>, Vec<bool>)>,
+}
+
 pub struct PieceStore {
     dir: PathBuf,
     manifest: &'static Manifest,
@@ -201,6 +367,9 @@ pub struct PieceStore {
     /// that grows at every memory sample must not hash the GGUFs again. The lock
     /// keeps other threads waiting while the copy is imported.
     local_copy: Arc<Mutex<Option<Option<PathBuf>>>>,
+    /// The GGUF files whose bytes serve the pieces that have no `.bin` of their own
+    /// (see [`Backing`]), shared by every handle on the directory.
+    backing: Arc<Mutex<Option<Arc<Backing>>>>,
     /// Every piece `read`, in order: lets tests count reads.
     #[cfg(test)]
     reads: std::sync::Mutex<Vec<PieceId>>,
@@ -211,6 +380,7 @@ impl PieceStore {
     /// directory and removes no temporary file. For read-only status snapshots.
     pub(crate) fn inspect(dir: PathBuf, manifest: &'static Manifest) -> Self {
         Self {
+            backing: Default::default(),
             dir,
             manifest,
             local_copy: Arc::new(Mutex::new(None)),
@@ -231,6 +401,7 @@ impl PieceStore {
             }
         }
         Ok(Self {
+            backing: Default::default(),
             dir,
             manifest,
             local_copy: Arc::new(Mutex::new(None)),
@@ -258,70 +429,176 @@ impl PieceStore {
         Some(self.manifest.piece(id)?.bytes())
     }
 
-    /// The piece is stored, with the size the manifest gives. Its content is checked on `read`.
+    /// The piece is stored, with the size the manifest gives, or the backing GGUFs
+    /// hold it. Its content is checked on `read`.
     pub fn has(&self, id: &PieceId) -> bool {
-        let Some(want) = self.piece_len(id) else {
+        let Some(entry) = self.manifest.piece(id) else {
             return false;
         };
-        fs::metadata(self.bin(id)).is_ok_and(|m| m.is_file() && m.len() == want)
+        fs::metadata(self.bin(id)).is_ok_and(|m| m.is_file() && m.len() == entry.bytes())
+            || self.backed(entry)
     }
 
-    /// The size of every file in the store, by name, from one directory read.
-    /// With [`PieceStore::has_in`] it answers for many pieces at once.
-    pub(crate) fn stored_sizes(&self) -> HashMap<String, u64> {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return HashMap::new();
-        };
-        entries
+    /// What the store holds now, read once: see [`Stored`].
+    pub(crate) fn stored_sizes(&self) -> Stored {
+        let sizes: HashMap<String, u64> = fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
             .flatten()
             .filter_map(|entry| {
                 let meta = entry.metadata().ok().filter(|m| m.is_file())?;
                 Some((entry.file_name().into_string().ok()?, meta.len()))
             })
-            .collect()
+            .collect();
+        let backing = sizes
+            .contains_key(LINK)
+            .then(|| self.with_backing(|backing| Some(backing.clone())))
+            .flatten()
+            .map(|backing| {
+                let unchanged = backing.files.iter().map(BackedFile::unchanged).collect();
+                (backing, unchanged)
+            });
+        Stored { sizes, backing }
     }
 
-    /// [`PieceStore::has`], against the sizes [`PieceStore::stored_sizes`] read.
-    pub(crate) fn has_in(&self, sizes: &HashMap<String, u64>, id: &PieceId) -> bool {
-        let name = format!("{}.bin", id.key());
-        self.piece_len(id)
-            .is_some_and(|want| sizes.get(&name) == Some(&want))
+    /// [`PieceStore::has`], against what [`PieceStore::stored_sizes`] read.
+    pub(crate) fn has_in(&self, stored: &Stored, id: &PieceId) -> bool {
+        let Some(entry) = self.manifest.piece(id) else {
+            return false;
+        };
+        stored.sizes.get(&format!("{}.bin", id.key())) == Some(&entry.bytes())
+            || (stored.backing.as_ref())
+                .is_some_and(|(backing, unchanged)| backing.holds(entry, |k| unchanged[k]))
     }
 
-    /// The bytes of a stored piece, checked again against the manifest. A piece that
-    /// fails the check is deleted, so it is fetched afresh next time.
+    fn lock_backing(&self) -> std::sync::MutexGuard<'_, Option<Arc<Backing>>> {
+        self.backing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// What `f` makes of the store's link to its GGUFs (see [`Backing`]). With no
+    /// link, or one that `f` refuses, the link file is read again: another handle
+    /// or process may have linked the store, or linked it to another GGUF, since
+    /// this one looked.
+    fn with_backing<T>(&self, f: impl Fn(&Arc<Backing>) -> Option<T>) -> Option<T> {
+        let cached = self.lock_backing().clone();
+        if let Some(found) = cached.as_ref().and_then(&f) {
+            return Some(found);
+        }
+        let fresh = Backing::load(&self.dir, self.manifest).map(Arc::new);
+        *self.lock_backing() = fresh.clone();
+        fresh.as_ref().and_then(f)
+    }
+
+    /// Whether the backing GGUFs hold the piece `entry` and each one it is read
+    /// from is still the file that was verified: the same size and modification
+    /// time. A GGUF that was moved, deleted or changed makes its pieces absent,
+    /// exactly as a missing `.bin` would.
+    fn backed(&self, entry: &crate::manifest::PieceEntry) -> bool {
+        self.with_backing(|backing| {
+            backing
+                .holds(entry, |k| backing.files[k].unchanged())
+                .then_some(())
+        })
+        .is_some()
+    }
+
+    /// The piece `entry` opened in the backing GGUFs, each checked as it is opened.
+    fn open_backed(
+        &self,
+        entry: &crate::manifest::PieceEntry,
+    ) -> Option<(Arc<Backing>, PieceReader)> {
+        self.with_backing(|backing| Some((backing.clone(), backing.open(entry).ok()?)))
+    }
+
+    /// Forgets the link to `backing`: the GGUFs behind `entry` no longer hold the
+    /// verified bytes, although their size and modification time say they do. Their
+    /// verified marks go too, so nothing trusts them again without hashing them.
+    fn unlink(&self, backing: &Backing, entry: &crate::manifest::PieceEntry) {
+        for r in &entry.ranges {
+            if let Some(file) = backing.files.get(r.file as usize) {
+                crate::local_gguf::forget_verified(&file.path);
+            }
+        }
+        if let Ok(text) = backing.text() {
+            remove_if_unchanged(&self.dir.join(LINK), text.as_bytes());
+        }
+        *self.lock_backing() = None;
+    }
+
+    /// The bytes of a piece, checked again against the manifest: its stored copy
+    /// or else, from the backing GGUFs, its ranges. A stored piece that fails the
+    /// check is deleted, so it is fetched afresh next time; a backing GGUF that
+    /// fails it is unlinked.
     pub fn read(&self, id: &PieceId) -> Result<Vec<u8>> {
         #[cfg(test)]
         self.reads.lock().unwrap().push(*id);
         let path = self.bin(id);
-        let bytes = fs::read(&path).with_context(|| format!("piece {} is not stored", id.key()))?;
+        let stored = fs::read(&path)
+            .with_context(|| format!("piece {} is not stored", id.key()))
+            .and_then(|bytes| {
+                if let Err(e) = self.manifest.verify(id, &bytes) {
+                    remove_if_unchanged(&path, &bytes);
+                    // The local copy may have changed too: search for it again.
+                    *self.local_copy() = None;
+                    return Err(e.context("the stored piece is damaged and was deleted"));
+                }
+                Ok(bytes)
+            });
+        let not_stored = match stored {
+            Ok(bytes) => {
+                // Access time, kept in the mtime: the filesystem's own atime is often not updated.
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(&path) {
+                    let _ = f.set_modified(SystemTime::now());
+                }
+                return Ok(bytes);
+            }
+            Err(e) => e,
+        };
+        // No good copy of its own (a damaged one must not hide the GGUF's).
+        let entry = self.manifest.piece(id);
+        let Some((entry, (backing, reader))) =
+            entry.and_then(|entry| Some((entry, self.open_backed(entry)?)))
+        else {
+            return Err(not_stored);
+        };
+        // Hashed like a stored piece: the piece is read whole anyway.
+        let mut bytes = vec![0; entry.bytes() as usize];
+        reader
+            .read_at(&mut bytes, 0)
+            .with_context(|| format!("reading piece {} from the backing GGUF", id.key()))?;
         if let Err(e) = self.manifest.verify(id, &bytes) {
-            remove_if_unchanged(&path, &bytes);
-            // The local copy may have changed too: search for it again.
+            self.unlink(&backing, entry);
             *self.local_copy() = None;
-            return Err(e.context("the stored piece is damaged and was deleted"));
-        }
-        // Access time, kept in the mtime: the filesystem's own atime is often not updated.
-        if let Ok(f) = fs::OpenOptions::new().write(true).open(&path) {
-            let _ = f.set_modified(SystemTime::now());
+            return Err(e.context("the backing GGUF no longer holds this piece: unlinked"));
         }
         Ok(bytes)
     }
 
-    /// A stored piece opened for reading, checked only by its size.
-    fn open_trusted(&self, id: &PieceId) -> Result<File> {
-        let want = self
-            .piece_len(id)
+    /// A piece opened for reading, checked only by its size: its stored file, or
+    /// else the backing GGUFs, checked by their size and modification time.
+    fn open_trusted(&self, id: &PieceId) -> Result<PieceReader> {
+        let entry = self
+            .manifest
+            .piece(id)
             .with_context(|| format!("piece {} is not in the manifest", id.key()))?;
-        let file = File::open(self.bin(id))
-            .with_context(|| format!("piece {} is not stored", id.key()))?;
-        let len = file.metadata()?.len();
-        ensure!(
-            len == want,
-            "piece {}: {len} bytes stored, the manifest says {want}",
-            id.key()
-        );
-        Ok(file)
+        let want = entry.bytes();
+        let stored = File::open(self.bin(id))
+            .with_context(|| format!("piece {} is not stored", id.key()))
+            .and_then(|file| {
+                let len = file.metadata()?.len();
+                ensure!(
+                    len == want,
+                    "piece {}: {len} bytes stored, the manifest says {want}",
+                    id.key()
+                );
+                Ok(file)
+            });
+        match stored {
+            Ok(file) => Ok(PieceReader::whole(file, want)),
+            Err(e) => self.open_backed(entry).map(|(_, reader)| reader).ok_or(e),
+        }
     }
 
     /// Bytes `range` of a stored piece, the piece checked only by its size: for the
@@ -332,15 +609,14 @@ impl PieceStore {
         let want = self
             .piece_len(id)
             .with_context(|| format!("piece {} is not in the manifest", id.key()))?;
-        let mut file = self.open_trusted(id)?;
+        let file = self.open_trusted(id)?;
         ensure!(
             range.start <= range.end && range.end <= want,
             "bytes {range:?} of piece {}, which has {want}",
             id.key()
         );
         let mut bytes = vec![0; (range.end - range.start) as usize];
-        file.seek(SeekFrom::Start(range.start))?;
-        file.read_exact(&mut bytes)
+        file.read_at(&mut bytes, range.start)
             .with_context(|| format!("reading piece {}", id.key()))?;
         Ok(bytes)
     }
@@ -493,6 +769,7 @@ impl PieceStore {
             dir: self.dir.clone(),
             manifest: self.manifest,
             local_copy: self.local_copy.clone(),
+            backing: self.backing.clone(),
             #[cfg(test)]
             reads: Default::default(),
         }
@@ -585,6 +862,73 @@ impl PieceStore {
         self.store(&self.bin(id), bytes)
     }
 
+    /// The path of each GGUF of the model, given the one that `path` names: a split
+    /// model's others sit beside it, named as the manifest's URLs say.
+    fn gguf_paths(&self, path: &Path) -> Result<Vec<PathBuf>> {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let files: Vec<&crate::manifest::SourceFile> = self.manifest.gguf_files().collect();
+        files
+            .iter()
+            .enumerate()
+            .map(|(k, f)| {
+                // A generated manifest in a test may pin no URL: then the one
+                // file it has is the one `path` names.
+                if files.len() == 1 {
+                    // A single GGUF is the one the caller named, whatever its
+                    // manifest URL says (tests and local copies rename it).
+                    return Ok(path.to_path_buf());
+                }
+                let name = Some(f.local_name())
+                    .filter(|n| !n.is_empty())
+                    .with_context(|| format!("file {k} has no name in the manifest"))?;
+                Ok(dir.join(name))
+            })
+            .collect()
+    }
+
+    /// Makes the pieces of the model readable from the GGUF at `path` (and, for a
+    /// split model, its siblings) without copying them: every GGUF is verified whole
+    /// (a verified mark makes that free after the first time), the headers are
+    /// stored, and the link file that names the GGUFs is written last, so a start
+    /// interrupted before it leaves nothing half done. Pieces already stored keep
+    /// their own file.
+    fn link_local(&self, path: &Path) -> Result<()> {
+        let mut files = Vec::new();
+        for (k, (file, gguf)) in self
+            .manifest
+            .gguf_files()
+            .zip(self.gguf_paths(path)?)
+            .enumerate()
+        {
+            ensure!(
+                crate::local_gguf::is_exact(&gguf, &self.model_file(file)),
+                "{} is not the file the manifest pins",
+                gguf.display()
+            );
+            let mut handle = File::open(&gguf)?;
+            let meta = handle.metadata()?;
+            let mut header = vec![0; file.header_len as usize];
+            handle
+                .read_exact(&mut header)
+                .with_context(|| format!("reading the header of {}", gguf.display()))?;
+            self.import_header(k, &header)?;
+            files.push(BackedFile {
+                // Absolute: the node may start from another folder next time.
+                path: std::path::absolute(&gguf)?,
+                len: meta.len(),
+                nanos: crate::local_gguf::modified_nanos(&meta).context("no modification time")?,
+            });
+        }
+        ensure!(!files.is_empty(), "the manifest has no GGUF");
+        let backing = Backing { files };
+        self.store(&self.dir.join(LINK), backing.text()?.as_bytes())?;
+        *self.lock_backing() = Some(Arc::new(backing));
+        Ok(())
+    }
+
     /// Stores every piece and header of a complete local copy of the model, checked
     /// against the manifest as a download would be; pieces already stored are skipped.
     /// A model split into several GGUFs is read from all of them, beside `path` and
@@ -603,28 +947,8 @@ impl PieceStore {
         want: Option<&HashSet<PieceId>>,
         why: Option<&Why>,
     ) -> Result<usize> {
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
         let files: Vec<&crate::manifest::SourceFile> = self.manifest.gguf_files().collect();
-        let paths: Vec<PathBuf> = files
-            .iter()
-            .enumerate()
-            .map(|(k, f)| {
-                // A generated manifest in a test may pin no URL: then the one
-                // file it has is the one `path` names.
-                if files.len() == 1 {
-                    // A single GGUF is the one the caller named, whatever its
-                    // manifest URL says (tests and local copies rename it).
-                    return Ok(path.to_path_buf());
-                }
-                let name = Some(f.local_name())
-                    .filter(|n| !n.is_empty())
-                    .with_context(|| format!("file {k} has no name in the manifest"))?;
-                Ok(dir.join(name))
-            })
-            .collect::<Result<_>>()?;
+        let paths = self.gguf_paths(path)?;
         let mut handles = paths
             .iter()
             .map(|p| File::open(p).with_context(|| format!("opening {}", p.display())))
@@ -746,6 +1070,14 @@ impl PieceStore {
                 }
             }
         };
+        // Reading the pieces from the GGUF costs no disk, so nothing is copied; only
+        // if it cannot be (a GGUF of a split model is not the pinned one, say) are
+        // the pieces that still verify.
+        let missing = self.lacking(want.as_ref()).count();
+        match self.link_local(&path) {
+            Ok(()) => return Ok(missing),
+            Err(e) => tracing::warn!("could not read the pieces from {}: {e:#}", path.display()),
+        }
         self.import_file_for(&path, want.as_ref(), Some(why))
             .with_context(|| format!("importing the local copy {}", path.display()))
             .inspect_err(|e| {
@@ -758,33 +1090,28 @@ impl PieceStore {
     /// The exact local copy of the GGUF, searched for in the local libraries.
     fn find_local(&self) -> Result<Option<PathBuf>> {
         let gguf = self.manifest.files.first().context("empty manifest")?;
-        Ok(crate::local_gguf::find(
-            &ModelFile {
-                name: &self.manifest.model,
-                url: &gguf.url,
-                size: gguf.size,
-                sha256: &gguf.sha256,
-            },
-            None,
-        ))
+        Ok(crate::local_gguf::find(&self.model_file(gguf), None))
     }
 
-    /// Imports every piece of the model from an exact local GGUF into a store at `dir`
-    /// that does not exist yet, if there is one and the disk has room for the copy.
-    /// Unlike `open` plus `import_local`, it creates no folder for a model that has no
-    /// local copy. An existing store is left alone: what a node evicted from it must
-    /// not come back at the next start.
-    fn adopt_local(dir: PathBuf, manifest: &'static Manifest) -> Result<usize> {
-        if dir.exists() {
-            return Ok(0);
+    /// File `file` of the manifest, as the search for local copies names it.
+    fn model_file<'a>(&'a self, file: &'a crate::manifest::SourceFile) -> ModelFile<'a> {
+        ModelFile {
+            name: &self.manifest.model,
+            url: &file.url,
+            size: file.size,
+            sha256: &file.sha256,
         }
+    }
+
+    /// Makes the pieces of the model readable from an exact local GGUF in the store at
+    /// `dir`, if there is one: nothing of it is copied (see `link_local`). A store that
+    /// already serves its pieces, from its own files or from a GGUF, is left alone;
+    /// one that an earlier start left without them (an old copy cut short, say) is
+    /// completed. Unlike `open` plus `import_local`, it creates no folder for a model
+    /// that has no local copy.
+    fn adopt_local(dir: PathBuf, manifest: &'static Manifest) -> Result<usize> {
         let probe = Self::inspect(dir.clone(), manifest);
-        let Some(size) = manifest.files.first().map(|gguf| gguf.size) else {
-            return Ok(0);
-        };
-        if probe.find_local()?.is_none()
-            || crate::library::free_space(&dir).is_some_and(|free| free < size)
-        {
+        if probe.has_node_pieces() || probe.find_local()?.is_none() {
             return Ok(0);
         }
         Self::open(dir, manifest)?.import_local_for(None, &Why::new(Purpose::Adopted, ""))
@@ -879,17 +1206,20 @@ impl PieceStore {
                 Err(_) => true,
             }
         });
-        header
-            || self
-                .manifest
-                .pieces
-                .iter()
-                .filter_map(|p| PieceId::parse(&p.key))
-                .any(|id| {
-                    id != PieceId::Mtp
-                        && want.is_none_or(|want| want.contains(&id))
-                        && !self.has(&id)
-                })
+        header || self.lacking(want).next().is_some()
+    }
+
+    /// The pieces of `want` (all, without it) that a GGUF holds and the store
+    /// lacks. The MTP lives in the safetensors: only a client asks for it.
+    fn lacking<'a>(
+        &'a self,
+        want: Option<&'a HashSet<PieceId>>,
+    ) -> impl Iterator<Item = PieceId> + 'a {
+        (self.manifest.pieces.iter())
+            .filter_map(|p| PieceId::parse(&p.key))
+            .filter(move |id| {
+                *id != PieceId::Mtp && want.is_none_or(|want| want.contains(id)) && !self.has(id)
+            })
     }
 
     /// The first `header_len` bytes of every GGUF file, checked against `header_sha256`.
@@ -1241,7 +1571,7 @@ struct StoreRows {
     dtype: GgmlDType,
     /// The pieces opened so far (each when first read): a token's rows fall in
     /// as many different pieces, so they stay open from token to token.
-    open: Mutex<BTreeMap<PieceId, File>>,
+    open: Mutex<BTreeMap<PieceId, PieceReader>>,
 }
 
 impl StoreRows {
@@ -1296,7 +1626,7 @@ impl RowTable for StoreRows {
                 btree_map::Entry::Occupied(e) => e.into_mut(),
                 btree_map::Entry::Vacant(e) => e.insert(self.store.open_trusted(&id)?),
             };
-            read_exact_at(file, dest, offset)
+            file.read_at(dest, offset)
                 .with_context(|| format!("reading row {row} of piece {}", id.key()))?;
         }
         Ok(out)
@@ -2225,8 +2555,24 @@ mod tests {
         assert!(crate::local_import::running(store.dir()).is_none());
     }
 
+    /// The names of the files in the fixture's pieces folder.
+    fn stored_names(fx: &Fixture) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(fx.dir.path().join("pieces"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.retain(|name| name != "import.lock");
+        names.sort();
+        names
+    }
+
+    /// The fixture's GGUF in the library `root`.
+    fn library_file(root: &tempfile::TempDir) -> PathBuf {
+        root.path().join("sha256-local")
+    }
+
     #[test]
-    fn adopting_imports_a_local_copy_and_leaves_a_model_without_one_alone() {
+    fn adopting_links_a_local_copy_and_leaves_a_model_without_one_alone() {
         let fx = fixture(0);
         let pieces = fx.dir.path().join("pieces");
 
@@ -2243,30 +2589,260 @@ mod tests {
         });
         assert!(imported > 0);
         assert_all_stored(&fx, &fx.store(), &all_pieces(&fx));
-        // Other tests import the same fixture model for their own purposes.
-        assert!(
-            transfers::global().rows().into_iter().any(|r| {
-                r.kind == Kind::Import
-                    && r.model == fx.manifest.model
-                    && r.purpose == Purpose::Adopted
-            }),
-            "adopting at start is not a client's request"
+        assert_eq!(
+            stored_names(&fx),
+            ["gguf-link.txt", "header-0.bin"],
+            "the layers are not written: only the header and the link"
         );
 
         let again = crate::local_gguf::with_root(root.path(), || {
             PieceStore::adopt_local(pieces.clone(), fx.manifest).unwrap()
         });
-        assert_eq!(again, 0, "a complete store imports nothing");
-
-        let evicted = all_pieces(&fx).into_iter().find(|id| fx.bin(id).exists());
-        let evicted = evicted.expect("the store holds a piece");
-        fs::remove_file(fx.bin(&evicted)).unwrap();
-        let refilled = crate::local_gguf::with_root(root.path(), || {
-            PieceStore::adopt_local(pieces.clone(), fx.manifest).unwrap()
-        });
-        assert_eq!(refilled, 0, "an existing store is not refilled");
-        assert!(!fx.bin(&evicted).exists());
+        assert_eq!(again, 0, "a linked store adopts nothing more");
         assert_eq!(fx.server.starts.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn a_linked_store_serves_the_ranges_of_the_gguf_without_writing_them() {
+        let fx = fixture(0);
+        let root = crate::local_gguf::library_with(&fx.file);
+        let store = fx.store();
+        crate::local_gguf::with_root(root.path(), || store.import_local(None).unwrap());
+        assert_eq!(stored_names(&fx), ["gguf-link.txt", "header-0.bin"]);
+        assert_eq!(store.disk_bytes(), 0, "linked pieces take no disk");
+        assert!(store.has_node_pieces());
+        for id in all_pieces(&fx) {
+            let whole = fx.expected(&id);
+            assert!(store.has(&id));
+            assert_eq!(store.read(&id).unwrap(), whole);
+            let len = whole.len() as u64;
+            assert_eq!(store.read_trusted(&id, 0..len).unwrap(), whole);
+            let (from, to) = (len / 3, len);
+            assert_eq!(
+                store.read_trusted(&id, from..to).unwrap(),
+                whole[from as usize..to as usize]
+            );
+            assert!(store.read_trusted(&id, 0..len + 1).is_err());
+        }
+        // A new process sees the link.
+        let reopened = fx.store();
+        assert!(all_pieces(&fx).iter().all(|id| reopened.has(id)));
+        let rows = PieceStore::inspect(fx.dir.path().join("pieces"), fx.manifest);
+        let sizes = rows.stored_sizes();
+        assert!(all_pieces(&fx).iter().all(|id| rows.has_in(&sizes, id)));
+    }
+
+    #[test]
+    fn a_linked_gguf_that_disappears_or_changes_leaves_the_pieces_absent() {
+        let fx = fixture(0);
+        let root = crate::local_gguf::library_with(&fx.file);
+        let store = fx.store();
+        crate::local_gguf::with_root(root.path(), || store.import_local(None).unwrap());
+        let id = *all_pieces(&fx).first().unwrap();
+        let file = library_file(&root);
+
+        // Same size, other time: it is not the verified file any more.
+        let handle = fs::OpenOptions::new().write(true).open(&file).unwrap();
+        handle
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        drop(handle);
+        assert!(!store.has(&id));
+        assert!(store.read(&id).is_err());
+        assert!(store.read_trusted(&id, 0..1).is_err());
+
+        fs::remove_file(&file).unwrap();
+        assert!(!store.has(&id));
+        assert!(store.read(&id).is_err());
+        assert!(!store.has_node_pieces());
+        assert!(!fx.store().has(&id), "a new process finds it absent too");
+        let rows = PieceStore::inspect(fx.dir.path().join("pieces"), fx.manifest);
+        assert!(!rows.has_in(&rows.stored_sizes(), &id));
+    }
+
+    /// Links the fixture's store to the GGUF of a new library and returns both.
+    fn linked(fx: &Fixture) -> (tempfile::TempDir, PieceStore) {
+        let root = crate::local_gguf::library_with(&fx.file);
+        let store = fx.store();
+        crate::local_gguf::with_root(root.path(), || store.import_local(None).unwrap());
+        assert!(store.dir().join(LINK).exists());
+        (root, store)
+    }
+
+    #[test]
+    fn a_damaged_stored_copy_does_not_hide_the_linked_gguf() {
+        let fx = fixture(0);
+        let (_root, store) = linked(&fx);
+        let ids = all_pieces(&fx);
+        // The right size, other bytes: `read` notices, deletes it and reads the GGUF.
+        let whole = fx.expected(&ids[0]);
+        fs::write(fx.bin(&ids[0]), vec![0u8; whole.len()]).unwrap();
+        assert_eq!(store.read(&ids[0]).unwrap(), whole);
+        assert!(!fx.bin(&ids[0]).exists(), "the damaged copy is deleted");
+        // Another size: it is not the piece, for any reader.
+        let whole = fx.expected(&ids[1]);
+        fs::write(fx.bin(&ids[1]), b"cut short").unwrap();
+        assert!(store.has(&ids[1]));
+        let len = whole.len() as u64;
+        assert_eq!(store.read_trusted(&ids[1], 0..len).unwrap(), whole);
+        assert_eq!(store.read(&ids[1]).unwrap(), whole);
+    }
+
+    #[test]
+    fn a_linked_gguf_with_other_bytes_under_the_same_size_and_time_is_unlinked() {
+        let fx = fixture(0);
+        let (root, store) = linked(&fx);
+        let id = all_pieces(&fx)[0];
+        let file = fs::canonicalize(library_file(&root)).unwrap();
+        let mark = PathBuf::from(format!("{}.verified", file.display()));
+        assert!(mark.exists());
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        let mut changed = fx.file.clone();
+        changed[fx.manifest.piece(&id).unwrap().ranges[0].offset as usize] ^= 0xFF;
+        fs::write(&file, changed).unwrap();
+        let handle = fs::OpenOptions::new().write(true).open(&file).unwrap();
+        handle.set_modified(modified).unwrap();
+        drop(handle);
+
+        // Nothing but a hash can tell; `read` computes one.
+        assert!(store.has(&id));
+        assert!(store.read(&id).is_err());
+        assert!(!store.dir().join(LINK).exists(), "the link is gone");
+        assert!(
+            !mark.exists(),
+            "and so is the mark that vouched for the file"
+        );
+        assert!(!store.has(&id), "so the piece can be fetched");
+        assert!(store.read_trusted(&id, 0..1).is_err());
+        assert!(!fx.store().has(&id));
+        // The copy is hashed again, and rejected: it is not linked back.
+        let again = crate::local_gguf::with_root(root.path(), || store.import_local(None).unwrap());
+        assert_eq!(again, 0);
+        assert!(!store.has(&id));
+    }
+
+    #[test]
+    fn a_link_to_files_of_other_sizes_is_not_this_manifests() {
+        let fx = fixture(0);
+        let store = fx.store();
+        let id = all_pieces(&fx)[0];
+        // What a version that pinned another GGUF for the model would have left.
+        let other = fx.dir.path().join("other.gguf");
+        let mut longer = fx.file.clone();
+        longer.extend_from_slice(b"another file");
+        fs::write(&other, &longer).unwrap();
+        let meta = fs::metadata(&other).unwrap();
+        let nanos = crate::local_gguf::modified_nanos(&meta).unwrap();
+        let line = |len: usize| format!("{len} {nanos} {}\n", other.display());
+        fs::write(store.dir().join(LINK), line(longer.len())).unwrap();
+        assert!(!store.has(&id));
+        assert!(store.read_trusted(&id, 0..1).is_err());
+        let rows = PieceStore::inspect(store.dir().to_path_buf(), fx.manifest);
+        assert!(!rows.has_in(&rows.stored_sizes(), &id));
+        // Two files where the manifest has one.
+        fs::write(store.dir().join(LINK), line(fx.file.len()).repeat(2)).unwrap();
+        assert!(!store.has(&id));
+    }
+
+    #[test]
+    fn a_link_keeps_a_path_with_spaces_and_other_alphabets() {
+        let fx = fixture(0);
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("mis modelos  ñ 模型");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("el modelo é.gguf"), &fx.file).unwrap();
+        crate::local_gguf::with_root(&root, || fx.store().import_local(None).unwrap());
+        assert_eq!(stored_names(&fx), ["gguf-link.txt", "header-0.bin"]);
+        // Read back by a new process.
+        let store = fx.store();
+        for id in all_pieces(&fx) {
+            assert_eq!(store.read(&id).unwrap(), fx.expected(&id));
+        }
+
+        // A path that a line of the link file cannot hold is not linked.
+        let broken = Backing {
+            files: vec![BackedFile {
+                path: PathBuf::from("two\nlines.gguf"),
+                len: 1,
+                nanos: 1,
+            }],
+        };
+        assert!(broken.text().is_err());
+    }
+
+    #[test]
+    fn a_piece_across_two_ggufs_is_read_from_both_and_needs_both_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let backed = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            let meta = fs::metadata(&path).unwrap();
+            BackedFile {
+                len: meta.len(),
+                nanos: crate::local_gguf::modified_nanos(&meta).unwrap(),
+                path,
+            }
+        };
+        let backing = Backing {
+            files: vec![
+                backed("a.gguf", b"0123456789"),
+                backed("b.gguf", b"abcdefghij"),
+            ],
+        };
+        let range = |file, offset, len| RangeEntry { file, offset, len };
+        let piece = |ranges| crate::manifest::PieceEntry {
+            key: String::new(),
+            sha256: String::new(),
+            ranges,
+        };
+        let across = piece(vec![range(0, 6, 4), range(1, 0, 3), range(1, 5, 2)]);
+        let unchanged = |k: usize| backing.files[k].unchanged();
+        assert!(backing.holds(&across, unchanged));
+        let reader = backing.open(&across).unwrap();
+        let mut whole = [0; 9];
+        reader.read_at(&mut whole, 0).unwrap();
+        assert_eq!(&whole, b"6789abcfg");
+        // A range that starts in one file and ends in the other.
+        let mut middle = [0; 5];
+        reader.read_at(&mut middle, 2).unwrap();
+        assert_eq!(&middle, b"89abc");
+        assert!(reader.read_at(&mut [0; 4], 6).is_err(), "past the end");
+
+        let only_first = piece(vec![range(0, 0, 4)]);
+        assert!(!backing.holds(&piece(vec![range(2, 0, 1)]), unchanged));
+        assert!(!backing.holds(&piece(Vec::new()), unchanged));
+        // The second file changes: what the first holds alone is still served.
+        let handle = fs::OpenOptions::new()
+            .write(true)
+            .open(&backing.files[1].path)
+            .unwrap();
+        handle
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        drop(handle);
+        assert!(!backing.holds(&across, unchanged));
+        assert!(backing.open(&across).is_err());
+        assert!(backing.holds(&only_first, unchanged));
+        assert!(backing.open(&only_first).is_ok());
+    }
+
+    #[test]
+    fn a_stored_copy_is_preferred_and_completes_an_unfinished_adoption() {
+        let fx = fixture(0);
+        let root = crate::local_gguf::library_with(&fx.file);
+        let store = fx.store();
+        let first = *all_pieces(&fx).first().unwrap();
+        store.import(&first, &fx.expected(&first)).unwrap();
+        // The copy on disk is read while the GGUF is gone.
+        assert_eq!(store.read(&first).unwrap(), fx.expected(&first));
+        assert!(!store.has_node_pieces(), "one piece is a half adoption");
+        crate::local_gguf::with_root(root.path(), || {
+            PieceStore::adopt_local(fx.dir.path().join("pieces"), fx.manifest).unwrap()
+        });
+        assert_all_stored(&fx, &store, &all_pieces(&fx));
+        fs::remove_file(library_file(&root)).unwrap();
+        assert_eq!(store.read(&first).unwrap(), fx.expected(&first));
+        assert!(!store.has_node_pieces());
     }
 
     #[test]
@@ -2307,10 +2883,8 @@ mod tests {
         let imported =
             crate::local_gguf::with_root(root.path(), || store.import_local(None).unwrap());
         assert!(imported > 0);
-        let before: Vec<_> = all_pieces(&fx)
-            .iter()
-            .map(|id| fs::metadata(store.bin(id)).unwrap().modified().unwrap())
-            .collect();
+        let link = store.dir().join(LINK);
+        let before = fs::metadata(&link).unwrap().modified().unwrap();
         // Another handle shares the cached copy: no search, no overwritten pieces.
         assert_eq!(
             crate::local_gguf::with_root(root.path(), || store
@@ -2319,11 +2893,8 @@ mod tests {
                 .unwrap()),
             0
         );
-        let after: Vec<_> = all_pieces(&fx)
-            .iter()
-            .map(|id| fs::metadata(store.bin(id)).unwrap().modified().unwrap())
-            .collect();
-        assert_eq!(before, after);
+        let after = fs::metadata(&link).unwrap().modified().unwrap();
+        assert_eq!(before, after, "the link is not written again");
         assert_eq!(fx.server.starts.try_iter().count(), 0);
     }
 
@@ -2335,7 +2906,8 @@ mod tests {
         let ids = all_pieces(&fx);
         crate::local_gguf::with_root(root.path(), || {
             assert_eq!(store.import_local(Some(&ids[..1])).unwrap(), 1);
-            assert_eq!(store.import_local(Some(&ids[1..2])).unwrap(), 1);
+            // The first call linked the GGUF: every piece is there already.
+            assert_eq!(store.import_local(Some(&ids[1..2])).unwrap(), 0);
         });
         assert!(store.has(&ids[0]) && store.has(&ids[1]));
         assert_eq!(fx.server.starts.try_iter().count(), 0);
@@ -2347,9 +2919,9 @@ mod tests {
         let root = crate::local_gguf::library_with(&fx.file);
         let store = fx.store();
         let ids = all_pieces(&fx);
-        let imported =
-            crate::local_gguf::with_root(root.path(), || store.import_local(None).unwrap());
-        assert!(imported > 0);
+        // Copied pieces (an older node's) are evicted; the GGUF brings them back.
+        assert!(store.import_file(&library_file(&root)).unwrap() > 0);
+        assert!(store.disk_bytes() > 0);
         store.evict_until(0, &BTreeSet::new()).unwrap();
         assert!(!store.has(&ids[0]));
         let again = crate::local_gguf::with_root(root.path(), || store.import_local(None).unwrap());
@@ -2415,7 +2987,7 @@ mod tests {
         let store = fx.store();
         let id = all_pieces(&fx)[0];
         crate::local_gguf::with_root(root.path(), || {
-            assert!(store.import_local(None).unwrap() > 0);
+            assert!(store.import_file(&library_file(&root)).unwrap() > 0);
             let len = fs::metadata(store.bin(&id)).unwrap().len() as usize;
             fs::write(store.bin(&id), vec![0u8; len]).unwrap();
             assert!(store.read(&id).is_err());
@@ -4000,11 +4572,9 @@ mod tests {
         let fx = fixture(0);
         let root = crate::local_gguf::library_with(&fx.file);
         let store = fx.store();
-        let imported = crate::local_gguf::with_root(root.path(), || {
-            store
-                .import_local_for(None, &serving("from a copy"))
-                .unwrap()
-        });
+        let imported = store
+            .import_file_for(&library_file(&root), None, Some(&serving("from a copy")))
+            .unwrap();
         assert!(imported > 0);
         let row = row_with("from a copy");
         assert_eq!((row.kind, row.origin), (Kind::Import, Origin::LocalCopy));

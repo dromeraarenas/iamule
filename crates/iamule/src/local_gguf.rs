@@ -208,6 +208,8 @@ fn search(
             Ok(hash) if hash == file.sha256 => {
                 info!(path = %path.display(), size = file.size, sha256 = %hash,
                     "found an exact local GGUF");
+                // Whoever uses the copy next asks `is_exact`: not hashed twice.
+                mark_verified(&path, file);
                 return Some(path);
             }
             Ok(hash) => info!(path = %path.display(), size = file.size, sha256 = %hash,
@@ -227,20 +229,37 @@ pub(crate) fn is_part(path: &Path) -> bool {
         .is_some_and(|ext| ext == "part" || ext.to_string_lossy().starts_with("part-"))
 }
 
-/// The mark kept beside a verified file: size, modification time and SHA-256.
-fn verified_mark(path: &Path, meta: &fs::Metadata, file: &ModelFile) -> Option<(PathBuf, String)> {
-    let nanos = meta
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
+/// The modification time of a file in nanoseconds since the epoch.
+pub(crate) fn modified_nanos(meta: &fs::Metadata) -> Option<u128> {
+    Some(
+        meta.modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos(),
+    )
+}
+
+/// Where the mark of a verified file is kept: beside it.
+fn mark_path(path: &Path) -> PathBuf {
     let mut mark = path.as_os_str().to_owned();
     mark.push(".verified");
+    mark.into()
+}
+
+/// The mark kept beside a verified file: size, modification time and SHA-256.
+fn verified_mark(path: &Path, meta: &fs::Metadata, file: &ModelFile) -> Option<(PathBuf, String)> {
+    let nanos = modified_nanos(meta)?;
     Some((
-        mark.into(),
+        mark_path(path),
         format!("{} {nanos} {}", meta.len(), file.sha256),
     ))
+}
+
+/// Removes the mark of `path`: its bytes were found not to be the verified ones
+/// (changed with the same size and modification time), so it is hashed again.
+pub(crate) fn forget_verified(path: &Path) {
+    let _ = fs::remove_file(mark_path(path));
 }
 
 /// Records that `path` was just verified as `file`, so `is_exact` need not hash
@@ -408,6 +427,28 @@ mod tests {
             found,
             Some(fs::canonicalize(blob_root.path().join("sha256-abcdef")).unwrap())
         );
+    }
+
+    #[test]
+    fn a_found_copy_is_marked_so_it_is_not_hashed_again() {
+        let (bytes, hash) = sample();
+        let root = library_with(&bytes);
+        let file = declared(&bytes, &hash);
+        let found = with_root(root.path(), || find(&file, None)).unwrap();
+        // Same size and modification time but other bytes: only a reread would notice.
+        let modified = fs::metadata(&found).unwrap().modified().unwrap();
+        let mut other = bytes.clone();
+        other[5] ^= 0xFF;
+        fs::write(&found, &other).unwrap();
+        let handle = fs::File::options().write(true).open(&found).unwrap();
+        handle.set_modified(modified).unwrap();
+        drop(handle);
+        assert!(
+            is_exact(&found, &file),
+            "the mark of the search vouches for it"
+        );
+        forget_verified(&found);
+        assert!(!is_exact(&found, &file), "without the mark it is hashed");
     }
 
     #[test]

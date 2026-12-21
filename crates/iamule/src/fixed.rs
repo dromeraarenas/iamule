@@ -209,12 +209,12 @@ mod tests {
                 unreachable!()
             };
             let last = share(5..6, false);
-            // Nothing to ask the person: the pieces come from the local file.
+            // Nothing to ask the person: the pieces are read from the local file.
             assert!(weights.prepare(&last, false).unwrap());
             for id in pieces_of(layout, &last) {
                 assert!(store.has(&id), "{}", id.key());
             }
-            assert!(!store.has(&PieceId::Trunk(0)), "only the share is imported");
+            assert_eq!(store.disk_bytes(), 0, "the pieces are read from the file");
         });
         assert_eq!(server.sent(), 0, "the server was never asked");
     }
