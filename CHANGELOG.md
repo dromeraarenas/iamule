@@ -7,6 +7,21 @@ All notable changes to IAMule are recorded here. The format follows
 moves only when nodes of the previous release could not follow. The release notes
 of each tag are its section below.
 
+## [0.12.1] - Unreleased
+
+### Added
+
+- API: `tool_choice: "required"` and a named function force a tool call (#195). The answer is prefilled with the opening of a call in the model's own format (and the function's name), and read back as `tool_calls`; small models with a long agent prompt no longer answer with the code as text. Asking for it without `tools`, or naming a function that is not offered, is a 400. A coordinator of an earlier version does not prefill: there it acts as `auto`.
+
+### Changed
+
+- API: a conversation whose last message is an `assistant` one is continued from that text (a prefill), instead of answered in a new turn.
+
+### Fixed
+
+- API: every chunk of a streamed answer names the model that writes it, also when the network changed model before the first word (#195).
+- A turn cut by its client, or one that ends, no longer holds its cache memory on the nodes for a minute: the client tells each node of the chain that the turn is over (a stage call with no rows, same stage protocol; an older node answers `bad activations: no rows`, which is ignored). A cut conversation is forgotten at once and one that ends gives back only its reserved room, so the next question is no longer refused with `no-room-memory … can free 0` (#193).
+
 ## [0.12.0] - 2026-12-20
 
 ### Added

@@ -508,6 +508,7 @@ impl Coordinator {
         // a client that went away cancels the generation instead of waiting for
         // it to finish a turn nobody will read.
         let done = if gone {
+            info!("the client went away: its turn is cancelled");
             let _ = cancel.send(());
             generating.await.map_err(Refusal::internal)?
         } else {
@@ -1619,6 +1620,15 @@ pub(crate) mod tests {
         jobs: mpsc::UnboundedSender<Job>,
         #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
         peers: Arc<Mutex<PeerTable>>,
+    }
+
+    impl Coordinating {
+        /// How many conversations the node holds caches for.
+        pub(crate) async fn conversations(&self) -> usize {
+            let (reply, status) = oneshot::channel();
+            self.jobs.send(Job::Caches(reply)).unwrap();
+            status.await.unwrap().conversations
+        }
     }
 
     impl Drop for Coordinating {

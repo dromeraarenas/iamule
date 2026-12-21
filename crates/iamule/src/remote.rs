@@ -397,6 +397,13 @@ pub struct RemoteTarget {
     pub whole: WholeRun,
 }
 
+impl Drop for RemoteTarget {
+    /// A conversation that goes away (cut, failed or evicted) leaves nothing on its nodes.
+    fn drop(&mut self) {
+        self.turn_over(false);
+    }
+}
+
 /// What runs a call: the llama.cpp session of the node, or the chain of stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ran {
@@ -464,7 +471,39 @@ fn waves(chunks: usize, hops: usize) -> Vec<Vec<(usize, usize)>> {
         .collect()
 }
 
+/// How long the "turn over" notice may take to reach a node: it only frees memory,
+/// nothing waits for it.
+const TURN_OVER_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl RemoteTarget {
+    /// Tells the nodes of the chain that the turn in hand is over, without waiting:
+    /// with `kept` the conversation goes on and they only give back the room they
+    /// reserved for the turn; otherwise they forget its caches too. A node that
+    /// cannot take the notice (an older one, or gone) is left as it is, to expire.
+    pub fn turn_over(&self, kept: bool) {
+        // Dropped outside a runtime (a synchronous test): nobody to send it.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        for hop in &self.chain {
+            let request = StageRequest {
+                asker: self.asker,
+                model: self.model.clone(),
+                layers: hop.layers.clone(),
+                session: self.session,
+                visit: u8::from(hop.detached),
+                offset: u32::from(kept),
+                until: 0,
+                hidden: Activations::default(),
+            };
+            let (stages, peer) = (self.stages.clone(), hop.peer);
+            runtime.spawn(async move {
+                let _ =
+                    tokio::time::timeout(TURN_OVER_TIMEOUT, stages.forward(peer, request)).await;
+            });
+        }
+    }
+
     /// Whether its next call would run whole in llama.cpp.
     pub fn runs_whole(&self) -> bool {
         self.stages.whole.as_ref().is_some_and(|whole| {
@@ -507,6 +546,8 @@ impl RemoteTarget {
         // the positions they hold from before. Coming back to the chain needs nothing: its
         // nodes answer `CACHE_LOST` for the positions they lack.
         if self.whole.ran == Some(Ran::Chain) {
+            // The old session's nodes forget it now: nothing reaches it by its id later.
+            self.turn_over(false);
             self.session = new_session();
         }
         let seat = self.whole.seat.as_mut().expect("fit left a session");

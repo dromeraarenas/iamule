@@ -29,6 +29,13 @@
 //! its KV cache. The stage drops anything beyond it before running, which is how
 //! a client rolls back tokens a draft model proposed and the target rejected.
 //!
+//! A request with `rows == 0` and no values tells the node a turn is over (the client
+//! finished it, or cut it): `offset == 0` means nothing of the session is wanted any
+//! more and the node forgets it; `offset > 0` means the conversation goes on, and the
+//! node only gives back the room reserved for the turn. The node answers it with an
+//! empty `Activations`. A node that predates it answers `bad activations: no rows`,
+//! which the client ignores.
+//!
 //! `until` is the position the conversation will reach in this turn (prompt plus
 //! requested answer). The client sends it with the first call of a turn to each
 //! stage, so the node can refuse a turn it has no room for before computing it;
@@ -107,7 +114,7 @@ pub(crate) const MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_MODEL_BYTES: usize = 256;
 
 /// A row-major `rows × cols` matrix of hidden states, one row per position.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Activations {
     pub rows: u32,
     pub cols: u32,
@@ -508,6 +515,25 @@ mod tests {
                 compute_micros: 0,
             },
         }
+    }
+
+    /// The "turn over" notice (issue #193) carries no rows and must survive the wire.
+    #[tokio::test]
+    async fn a_stage_request_without_rows_round_trips() {
+        let mut notice = sample_request();
+        notice.until = 0;
+        notice.hidden = Activations::default();
+        let mut wire = futures::io::Cursor::new(Vec::new());
+        StageCodec
+            .write_request(&STAGE_PROTOCOL, &mut wire, notice.clone())
+            .await
+            .unwrap();
+        wire.set_position(0);
+        let back = StageCodec
+            .read_request(&STAGE_PROTOCOL, &mut wire)
+            .await
+            .unwrap();
+        assert_eq!(back, notice);
     }
 
     #[tokio::test]

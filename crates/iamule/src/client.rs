@@ -726,12 +726,15 @@ impl Prepared {
             looked_up_accepted = completion.stats.looked_up_accepted,
             "answered a turn"
         );
-        if keep {
-            lock(&parts.pool).put(chat);
-        } else if sent_tokens > 0 {
+        if !keep && sent_tokens > 0 {
             // A stop text cut the answer: keep the conversation, but only the
             // prefix the client saw, not the tokens generated after it.
             chat.keep_prefix(prompt.len() + sent_tokens);
+        }
+        if keep || sent_tokens > 0 {
+            // The turn is over but the conversation goes on: its nodes give back
+            // the room they reserved for it instead of holding it for a minute.
+            chat.target.inner.turn_over(true);
             lock(&parts.pool).put(chat);
         }
         Ok(completion)
@@ -1939,15 +1942,35 @@ fn llama_serves(config: &ModelConfig, mtp: bool) -> bool {
 
 /// The conversation in `model`'s chat format, ready for the assistant's turn.
 /// For a model that `thinks`, the empty think block asks for a direct answer.
+/// A last `assistant` message is a prefill: its turn stays open after its text,
+/// untrimmed and without an end mark, for the model to continue.
 pub(crate) fn chat_prompt(messages: &[Message], model: ModelId) -> String {
-    let mut text = written(messages, model);
+    let (earlier, prefill) = match open_turn(messages, model) {
+        Some((last, earlier)) => (earlier, last.content.as_str()),
+        None => (messages, ""),
+    };
+    let mut text = written(earlier, model);
     text.push_str(generation_header(model));
+    text.push_str(prefill);
     text
+}
+
+/// The last message and the ones before it, when that message is an
+/// `assistant` one left open for the model to continue. Inkling's template
+/// opens no assistant turn, and MiniCPM5's header leaves its `<think>` open
+/// (a prefill would continue as reasoning), so there it is written as a past one.
+fn open_turn(messages: &[Message], model: ModelId) -> Option<(&Message, &[Message])> {
+    let (last, earlier) = messages.split_last()?;
+    let closed = matches!(model, ModelId::Inkling2Mini | ModelId::MiniCpm5_15bA2_5b);
+    (last.role == "assistant" && !closed).then_some((last, earlier))
 }
 
 /// The conversation in `model`'s chat format up to where the text of its last
 /// message begins, after that message's header.
 fn before_last_message(messages: &[Message], model: ModelId) -> String {
+    if let Some((_, earlier)) = open_turn(messages, model) {
+        return chat_prompt(earlier, model);
+    }
     let Some((last, earlier)) = messages.split_last() else {
         return String::new();
     };
@@ -2828,6 +2851,62 @@ mod tests {
             role: role.into(),
             content: content.into(),
             reasoning_content: None,
+        }
+    }
+
+    #[test]
+    fn a_last_assistant_message_is_left_open_for_the_model_to_continue() {
+        let open = |text: &str| [says("user", "Hi"), says("assistant", text)];
+        assert_eq!(
+            chat_prompt(&open("<tool_call>\n"), ModelId::Qwen3_4b),
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n"
+        );
+        let qwen4 = chat_prompt(&open("<tool_call>\n<function="), ModelId::Qwen4_35bA3b);
+        assert!(
+            qwen4.ends_with("<|im_start|>assistant\n<think></think><tool_call>\n<function="),
+            "{qwen4}"
+        );
+        assert_eq!(
+            chat_prompt(&open("<tool_call>"), ModelId::Glm47Flash),
+            "[gMASK]<sop><|user|>Hi<|assistant|></think><tool_call>"
+        );
+        // An empty one is the prompt without it.
+        assert_eq!(
+            chat_prompt(&open(""), ModelId::Qwen3_4b),
+            chat_prompt(&[says("user", "Hi")], ModelId::Qwen3_4b)
+        );
+        // Inkling's template opens no assistant turn: it is written as a past one.
+        let inkling = open("So");
+        assert_eq!(
+            chat_prompt(&inkling, ModelId::Inkling2Mini),
+            inkling_written(&inkling)
+        );
+        // MiniCPM5's header leaves `<think>` open: the prefill would be reasoning.
+        let minicpm = open("So");
+        assert_eq!(
+            chat_prompt(&minicpm, ModelId::MiniCpm5_15bA2_5b),
+            format!(
+                "{}{}",
+                written(&minicpm, ModelId::MiniCpm5_15bA2_5b),
+                generation_header(ModelId::MiniCpm5_15bA2_5b)
+            )
+        );
+    }
+
+    #[test]
+    fn an_open_last_turn_begins_where_the_prompt_without_it_ends() {
+        for model in [
+            ModelId::Qwen3_4b,
+            ModelId::Qwen4_35bA3b,
+            ModelId::Glm47Flash,
+        ] {
+            let messages = [says("user", "Hi"), says("assistant", "<tool_call>")];
+            let before = before_last_message(&messages, model);
+            assert_eq!(before, chat_prompt(&messages[..1], model), "{model}");
+            assert!(
+                chat_prompt(&messages, model).starts_with(&before),
+                "{model}"
+            );
         }
     }
 

@@ -578,6 +578,21 @@ impl Sessions {
         self.map.remove(&key);
     }
 
+    /// Ends the turn of session `key`, as its client announced. When `kept` the
+    /// conversation goes on: its cache stays, only its room is given back. Otherwise
+    /// nothing of it is left: the session is forgotten, and the bytes it held (RAM
+    /// and GPU) are answered.
+    pub fn end_turn(&mut self, key: Key, kept: bool) -> Option<u64> {
+        if kept {
+            if let Some(session) = self.map.get_mut(&key) {
+                session.commitment = None;
+            }
+            return None;
+        }
+        let session = self.map.remove(&key)?;
+        Some(session.bytes())
+    }
+
     /// Forgets the sessions unused for more than `ttl` as of `now`.
     pub fn expire(&mut self, now: Instant, ttl: Duration) {
         self.map
@@ -1854,6 +1869,21 @@ async fn work(
             }
             // Its caller gave up waiting (timed out, or went away): nobody to compute it for.
             Job::Stage { reply, .. } if reply.is_closed() => {}
+            // No rows: the client announces its turn is over (see `protocol.rs`).
+            // Nothing to compute, so it neither takes a thread nor the GPU.
+            Job::Stage { request, reply } if request.hidden.rows == 0 => {
+                let key = (request.asker, request.session, request.visit);
+                if let Some(freed) = sessions.end_turn(key, request.offset > 0) {
+                    info!(
+                        asker = %key.0,
+                        session = key.1,
+                        freed_mb = freed >> 20,
+                        "the client left the turn: its cache and its room are released"
+                    );
+                }
+                reply_later(&rtt, reply, Ok(Activations::default()));
+                status_due = publish_caches(&sessions, cache_memory, &peers);
+            }
             Job::Stage { request, reply } => {
                 let (held, remote) = (held.clone(), remote.clone());
                 let mut lent = sessions.lend();
@@ -2589,8 +2619,9 @@ pub(crate) mod tests {
         ask(3, 0, 2).await.unwrap();
     }
 
-    /// A call of no positions, of more than a prefill chunk, of another width or
-    /// with values no model computes is refused, and starts no session.
+    /// A call of more than a prefill chunk, of another width or with values no model
+    /// computes is refused, and starts no session. (One of no positions is the
+    /// "turn over" notice, which starts none either.)
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stage_call_with_hostile_hidden_states_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -2600,7 +2631,7 @@ pub(crate) mod tests {
         let mut odd = hidden(2, 1);
         odd.data[1] = f32::NAN;
         let narrow = rows_to_activations(&rows(2, TINY_HIDDEN - 1, 1)).unwrap();
-        for bad in [hidden(0, 1), hidden(CHUNK + 1, 1), narrow, odd] {
+        for bad in [hidden(CHUNK + 1, 1), narrow, odd] {
             let shape = (bad.rows, bad.cols);
             let answer = worker.stage(peer, request_for(0..1, 1, 0, bad)).await;
             assert!(answer.is_err(), "{shape:?}");
@@ -2968,6 +2999,37 @@ pub(crate) mod tests {
         node.call(a, 1, 250, 3, 400).unwrap();
         assert!(node.holds(b, 1), "nothing had to go");
         assert_eq!(node.sessions.bytes(), node.memory);
+    }
+
+    /// Issue #193: a client that cut its turn leaves nothing behind: the node
+    /// forgets the session, so the room it reserved is there for the next turn.
+    #[test]
+    fn an_abandoned_turn_frees_its_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = Admitting::new(&tiny_file(&dir), 3);
+        let (a, b) = (PeerId::random(), PeerId::random());
+        node.call(a, 1, 0, 3, 300).unwrap();
+        assert!(is_no_room_memory(&node.call(b, 1, 0, 3, 300).unwrap_err()));
+        let held = node.sessions.map[&(a, 1, 0)].bytes();
+        assert_eq!(node.sessions.end_turn((a, 1, 0), false), Some(held));
+        node.call(b, 1, 0, 3, 300).unwrap();
+        assert!(!node.holds(a, 1));
+        assert_eq!(node.sessions.len(), 1);
+    }
+
+    /// A turn that ended and whose conversation goes on gives back its room and
+    /// keeps its cache, which is a candidate to go like any other.
+    #[test]
+    fn a_finished_turn_keeps_its_cache_but_no_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = Admitting::new(&tiny_file(&dir), 3);
+        let (a, b) = (PeerId::random(), PeerId::random());
+        node.call(a, 1, 0, 3, 300).unwrap();
+        assert_eq!(node.sessions.end_turn((a, 1, 0), true), None);
+        assert!(node.holds(a, 1));
+        let status = node.sessions.status(Some(node.memory));
+        assert_eq!(status.droppable, status.held);
+        node.call(b, 1, 0, 3, 300).unwrap();
     }
 
     #[test]
@@ -4108,6 +4170,24 @@ pub(crate) mod tests {
         assert!(is_cache_lost(&worker.ask(a, 1, 3, 1).await.unwrap_err()));
         assert!(is_cache_lost(&worker.ask(b, 1, 300, 1).await.unwrap_err()));
         worker.ask(a, 2, 3, 1).await.unwrap();
+    }
+
+    /// Issue #193: a call without rows ends a turn: the session goes, and the status
+    /// published to the table says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_over_call_frees_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (worker, _) = tiny_worker(&dir);
+        let peer = PeerId::random();
+        let mut turn = request(1, 0, hidden(3, 1));
+        turn.until = 300;
+        worker.stage(peer, turn).await.unwrap();
+        assert_eq!(worker.caches().await.conversations, 1);
+
+        let over = request(1, 0, Activations::default());
+        let answer = worker.stage(peer, over).await.unwrap();
+        assert_eq!(answer.rows, 0);
+        assert_eq!(worker.caches().await.conversations, 0);
     }
 
     /// A moment's dip (`Untrimmed`) lowers the cache memory no further than what
@@ -5280,6 +5360,63 @@ pub(crate) mod tests {
         })
         .await
         .expect("in time");
+    }
+
+    /// A node serving the whole tiny model and a client of it that has answered
+    /// a turn announced up to `until`; `Running` keeps its peers table, where the
+    /// work loop publishes how its caches stand.
+    async fn after_a_turn(dir: &tempfile::TempDir, until: usize) -> (Running, RemoteTarget) {
+        let path = tiny_file(dir);
+        let layers = TINY_LAYERS as usize;
+        let trunk = Running::start(
+            Held::trunk(stage(&path, 0..layers, 0..TINY_EXPERTS, false)),
+            TINY,
+            tramo(0..TINY_LAYERS, true, 0..TINY_EXPERTS),
+            vec![],
+        )
+        .await;
+        let mut client = client(stage(&path, 0..0, 0..0, true), &trunk, 1).await;
+        client.turn.announce(until);
+        generate(&mut client, &[3u32, 14, 15, 9, 2], 4, &[])
+            .await
+            .unwrap();
+        (trunk, client)
+    }
+
+    /// Waits until what the node published of its caches satisfies `want`.
+    async fn caches_become(peers: &Mutex<PeerTable>, want: impl Fn(CacheStatus) -> bool) {
+        timeout(Duration::from_secs(10), async {
+            while !lock(peers).caches().is_some_and(&want) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the node publishes the caches it should hold");
+    }
+
+    /// Issue #193: a conversation that goes away (cut, failed, evicted) makes
+    /// its nodes forget its cache at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_conversation_tells_its_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (trunk, client) = after_a_turn(&dir, 300).await;
+        caches_become(&trunk.peers, |c| c.conversations == 1).await;
+        drop(client);
+        caches_become(&trunk.peers, |c| c.conversations == 0 && c.held == 0).await;
+    }
+
+    /// Issue #193: a turn that ends gives its room back, and the conversation's
+    /// cache stays for the next turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_turn_gives_back_its_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let (trunk, client) = after_a_turn(&dir, 300).await;
+        caches_become(&trunk.peers, |c| c.conversations == 1 && c.droppable == 0).await;
+        client.turn_over(true);
+        caches_become(&trunk.peers, |c| {
+            c.conversations == 1 && c.held > 0 && c.droppable == c.held
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
