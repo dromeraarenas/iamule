@@ -144,9 +144,12 @@ models:
     apiKey: iam-continue-…
     roles: [chat, edit, apply]
     capabilities: [tool_use]
+    defaultCompletionOptions:
+      contextLength: 32768
+      maxTokens: 1024
 ```
 
-`capabilities: [tool_use]` permite que el modo *Agent* de Continue ofrezca sus herramientas a un modelo que no conoce.
+`capabilities: [tool_use]` permite que el modo *Agent* de Continue ofrezca sus herramientas a un modelo que no conoce; `maxTokens` evita que Continue pida 4096 tokens de respuesta por defecto, cuya caché, sumada al prompt largo del modo *Agent*, no cabe en una GPU de 8 GB (el nodo responde `no-room-memory`).
 
 <p align="center"><img src="docs/img/clients/continue.png" width="640" alt="Continue en VS Code respondiendo con IAMule Auto"></p>
 

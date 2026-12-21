@@ -4,7 +4,8 @@
 //! Formats checked on 2026-12-20 against https://opencode.ai/docs/providers/ and
 //! https://opencode.ai/docs/config/ (OpenCode 2.x: `providers.<id>` with `package`
 //! and `settings`; OpenCode v2.6.6 run against it) and
-//! https://docs.continue.dev/reference (`config.yaml`).
+//! https://docs.continue.dev/reference (`config.yaml`; `defaultCompletionOptions`
+//! of a model checked on 2026-12-21, also against Continue's `config-yaml` schema).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,13 +16,14 @@ use serde_json::{Map, Value, json};
 pub const MODEL_NAME: &str = "iamule/auto";
 
 const OPENCODE_SCHEMA: &str = "https://opencode.ai/config.json";
-/// The context OpenCode is told the model has. The API does not advertise one;
-/// 32k is the native context of the Qwen3 models at the base of the ladder.
-const OPENCODE_CONTEXT: u32 = 32_768;
-/// The answer OpenCode may ask for. Without it OpenCode asks for 32k tokens and the
-/// node reserves their cache (6 GB for the 4B), more than an 8 GB card has free;
-/// 1024 leaves room for OpenCode's ~6000-token prompt and still writes a file.
-const OPENCODE_OUTPUT: u32 = 1024;
+/// The context an agent (OpenCode, Continue) is told the model has. The API does not
+/// advertise one; 32k is the native context of the Qwen3 models at the base of the ladder.
+const AGENT_CONTEXT: u32 = 32_768;
+/// The answer an agent may ask for. Without it OpenCode asks for 32k tokens (Continue
+/// for 4096) and the node reserves their cache (6 GB for the 4B at 32k), more than an
+/// 8 GB card has free; 1024 leaves room for OpenCode's ~6000-token prompt and still
+/// writes a file.
+const AGENT_OUTPUT: u32 = 1024;
 const NOT_PLAIN_JSON: &str =
     "the OpenCode configuration is not plain JSON: copy the configuration by hand";
 
@@ -57,7 +59,8 @@ pub fn config_text(kind: ConfigKind, base_url: &str, key: &str) -> String {
         ConfigKind::Continue => format!(
             "models:\n  - name: IAMule Auto\n    provider: openai\n    model: {MODEL_NAME}\n    \
              apiBase: {base_url}\n    apiKey: {key}\n    roles: [chat, edit, apply]\n    \
-             capabilities: [tool_use]\n"
+             capabilities: [tool_use]\n    defaultCompletionOptions:\n      \
+             contextLength: {AGENT_CONTEXT}\n      maxTokens: {AGENT_OUTPUT}\n"
         ),
         ConfigKind::Generic => {
             format!("Base URL: {base_url}\nAPI key:  {key}\nModel:    {MODEL_NAME}\n")
@@ -104,7 +107,7 @@ pub fn merged_opencode(
             "settings": { "baseURL": base_url, "apiKey": key },
             "models": { "auto": {
                 "name": "IAMule Auto",
-                "limit": { "context": OPENCODE_CONTEXT, "output": OPENCODE_OUTPUT },
+                "limit": { "context": AGENT_CONTEXT, "output": AGENT_OUTPUT },
             } },
         }),
     );
@@ -174,8 +177,8 @@ mod tests {
         assert_eq!(provider["settings"]["baseURL"], BASE);
         assert_eq!(provider["settings"]["apiKey"], KEY);
         let limit = &provider["models"]["auto"]["limit"];
-        assert_eq!(limit["context"], OPENCODE_CONTEXT);
-        assert_eq!(limit["output"], OPENCODE_OUTPUT);
+        assert_eq!(limit["context"], AGENT_CONTEXT);
+        assert_eq!(limit["output"], AGENT_OUTPUT);
         assert_eq!(value["model"], "iamule/auto");
         assert_eq!(value["small_model"], "iamule/auto");
     }
@@ -216,6 +219,28 @@ mod tests {
             continue_text.contains("capabilities: [tool_use]"),
             "Continue's agent mode needs tool use declared for a custom model"
         );
+        assert!(
+            continue_text.contains(&format!(
+                "    defaultCompletionOptions:\n      contextLength: {AGENT_CONTEXT}\n      \
+                 maxTokens: {AGENT_OUTPUT}\n"
+            )),
+            "Continue asks for 4096 answer tokens unless limited: {continue_text}"
+        );
+    }
+
+    #[test]
+    fn both_readmes_show_the_continue_text_as_it_is_copied() {
+        let copied = config_text(ConfigKind::Continue, BASE, "iam-continue-…");
+        for (name, readme) in [
+            ("README.md", include_str!("../../../README.md")),
+            ("README.es.md", include_str!("../../../README.es.md")),
+        ] {
+            let shown = readme.replace("\r\n", "\n");
+            assert!(
+                shown.contains(&format!("```yaml\n{copied}```\n")),
+                "{name} does not show:\n{copied}"
+            );
+        }
     }
 
     #[test]

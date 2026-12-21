@@ -19,6 +19,7 @@ of each tag are its section below.
 
 ### Fixed
 
+- Desktop: the Continue configuration that «Copiar configuración» gives (and the README) limits the answer with `defaultCompletionOptions` (`maxTokens: 1024`, `contextLength: 32768`), like OpenCode's `limit`, so Continue's Agent mode no longer fails with `no-room-memory` on an 8 GB GPU; the `no-room-memory` error now suggests asking for fewer response tokens (#231).
 - Desktop: the Downloads screen shows an import from a local copy as an import, not a download (#233). It says «Importando», its cut reads «Interrumpida: IAMule se cerró mientras importaba» and its origin «Copia local en este equipo: no usa internet»; the models adopted at start (new transfer purpose `adopted`, «Ya estaba en este equipo») no longer say «Uso como cliente».
 - Memory: the KV cache grows to the exact granule (no more one and a half times), an announced turn reserves exactly that, and the GPU memory pool is trimmed when a turn ends (#189).
 - API and Desktop: the errors of the API reach a log and the screen (#235). The supervisor appends to `iamule-node.log` and `iamule-api.log` (up to 4 MiB, then starts over) instead of truncating them at every start, so a restart no longer wipes the warning of a failed local import; a failed import row keeps the root cause (`error`, no path), and the Downloads screen shows it and names the API's log, not the node's, for rows run by the API. (#235)

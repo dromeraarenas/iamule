@@ -95,7 +95,8 @@ impl fmt::Display for Refused {
         match self {
             Refused::Memory { needed, room } => write!(
                 f,
-                "{NO_ROOM_MEMORY}: the turn needs {needed} bytes of cache and this node can free {room}"
+                "{NO_ROOM_MEMORY}: the turn needs {needed} bytes of cache and this node can free {room}; \
+                 ask for fewer response tokens (max_tokens) or a shorter prompt"
             ),
             Refused::Quota { needed, share } => write!(
                 f,
@@ -323,6 +324,12 @@ mod tests {
         let refused = make_room(&held, &ask(a, 1, 5.0, true), MEMORY).unwrap_err();
         assert!(matches!(refused, Refused::Memory { .. }), "{refused}");
         assert!(refused.to_string().starts_with(NO_ROOM_MEMORY));
+    }
+
+    #[test]
+    fn the_memory_refusal_hints_at_asking_for_fewer_tokens() {
+        let text = Refused::Memory { needed: 9, room: 4 }.to_string();
+        assert!(text.contains("fewer response tokens"), "{text}");
     }
 
     #[test]
