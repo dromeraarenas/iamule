@@ -1026,18 +1026,6 @@ msgid "System"
 msgstr ""
 
 msgctxt "rust"
-msgid "{} node"
-msgid_plural "{} nodes"
-msgstr[0] ""
-msgstr[1] ""
-
-msgctxt "rust"
-msgid "{} peer"
-msgid_plural "{} peers"
-msgstr[0] ""
-msgstr[1] ""
-
-msgctxt "rust"
 msgid "{} request"
 msgid_plural "{} requests"
 msgstr[0] ""
@@ -1048,6 +1036,16 @@ msgid "{} peer connected"
 msgid_plural "{} peers connected"
 msgstr[0] ""
 msgstr[1] ""
+
+msgctxt "rust"
+msgid "Connected to {} node (none serves layers)"
+msgid_plural "Connected to {} nodes (none serves layers)"
+msgstr[0] ""
+msgstr[1] ""
+
+msgctxt "rust"
+msgid "{} ({} serving layers)"
+msgstr ""
 
 msgctxt "rust"
 msgid "Network"
@@ -1346,3 +1344,60 @@ msgid "{} piece"
 msgid_plural "{} pieces"
 msgstr[0] ""
 msgstr[1] ""
+
+msgctxt "rust"
+msgid "Auto"
+msgstr ""
+
+msgctxt "rust"
+msgid "Auto (picks: {})"
+msgstr ""
+
+msgctxt "rust"
+msgid "Does not fit and the network does not serve it"
+msgstr ""
+
+msgctxt "rust"
+msgid "Not downloaded: {} to download"
+msgstr ""
+
+msgctxt "rust"
+msgid "Preparing the model…"
+msgstr ""
+
+msgctxt "rust"
+msgid "Importing the model…"
+msgstr ""
+
+msgctxt "rust"
+msgid "Spreading the layers…"
+msgstr ""
+
+msgid "See downloads"
+msgstr ""
+
+msgid "Waiting to send: {}"
+msgstr ""
+
+msgid "Search models"
+msgstr ""
+
+msgctxt "rust"
+msgid "The network can serve it (offers {} of {})"
+msgstr ""
+
+msgctxt "rust"
+msgid "The network falls short (offers {} of {}): it waits for more nodes"
+msgstr ""
+
+msgctxt "rust"
+msgid "The network falls short (offers {} of {}): it runs only here"
+msgstr ""
+
+msgctxt "rust"
+msgid "{} connected, {} serve layers"
+msgstr ""
+
+msgctxt "rust"
+msgid "no layers"
+msgstr ""

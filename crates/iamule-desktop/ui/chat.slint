@@ -1,4 +1,4 @@
-import { Button, ComboBox, ScrollView } from "std-widgets.slint";
+import { Button, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { NameInput, Confirm } from "agents.slint";
 import { EmptyState } from "empty.slint";
@@ -56,6 +56,12 @@ export struct ChatBlock {
     lang: string,
 }
 
+// A row of the model selector: its place in the full list (what a choice sends) and its label.
+export struct ModelChoice {
+    index: int,
+    label: string,
+}
+
 // One message of the open chat. `model` is the one that wrote it; empty for the person's.
 export struct ChatMessageRow {
     mine: bool,
@@ -72,6 +78,81 @@ export struct ChatMessageRow {
     search: string,
 }
 
+// The model selector: a search field over the list of models, each with its state.
+// Esc closes; Enter takes the first of the list.
+component ModelPicker inherits Rectangle {
+    in property <[ModelChoice]> rows;
+    in property <int> current;
+    callback query(string);
+    callback choose(int);
+    callback close();
+    init => {
+        root.query("");
+        search.focus();
+    }
+    height: min(300px, 44px + root.rows.length * 36px + 2 * Theme.space-m);
+    background: Theme.surface;
+    border-color: Theme.border;
+    border-width: 1px;
+    border-radius: Theme.radius-m;
+    FocusScope {
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.close();
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            padding: Theme.space-m;
+            spacing: Theme.space-m;
+            search := LineEdit {
+                placeholder-text: @tr("Search models");
+                accessible-label: @tr("Search models");
+                edited(text) => {
+                    root.query(text);
+                }
+                accepted => {
+                    // Nothing typed: Enter only closes, so the chat keeps its model.
+                    if (self.text == "" || root.rows.length == 0) {
+                        root.close();
+                    } else {
+                        root.choose(root.rows[0].index);
+                    }
+                }
+            }
+            ScrollView {
+                VerticalLayout {
+                    // Room for the scrollbar, so it never covers the content.
+                    padding-right: Theme.scrollbar;
+                    for row in root.rows: Rectangle {
+                        height: 36px;
+                        background: rowtouch.has-hover ? Theme.hover : transparent;
+                        accessible-role: button;
+                        accessible-label: row.label;
+                        accessible-action-default => {
+                            root.choose(row.index);
+                        }
+                        Text {
+                            x: Theme.space-m;
+                            width: parent.width - 2 * Theme.space-m;
+                            text: row.label;
+                            color: row.index == root.current ? Theme.accent : Theme.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        rowtouch := TouchArea {
+                            clicked => {
+                                root.choose(row.index);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // The open chat: its messages, the model it talks to and the box to write in.
 export component ChatPanel inherits Rectangle {
     in property <[ChatMessageRow]> messages;
@@ -80,8 +161,22 @@ export component ChatPanel inherits Rectangle {
     in property <bool> busy;
     // Why the answer waits, or why it failed; empty for none.
     in property <string> notice;
+    // What the wait for the chosen model is doing (downloading, importing, spreading layers); empty for none.
+    in property <string> action;
+    // The question waiting for the model, and a dropped one to put back in the field.
+    in property <string> pending;
+    in property <string> restore;
+    // The full list (Auto first, each with its state), the one chosen, and what the search shows.
     in property <[string]> model-options;
     in-out property <int> model-index;
+    in property <[ModelChoice]> model-rows;
+    callback model-query(string);
+    // The chat the panel shows: another one (or a new one) closes the selector.
+    in property <string> chat-id;
+    property <bool> picking;
+    changed chat-id => {
+        root.picking = false;
+    }
     in property <string> model-label;
     in property <string> context;
     // A saved chat can be deleted; a new one has nothing to delete.
@@ -89,7 +184,8 @@ export component ChatPanel inherits Rectangle {
     callback send(string);
     callback stop();
     callback retry();
-    callback model-chosen(string);
+    callback model-chosen(int);
+    callback see-downloads();
     callback delete();
 
     // The dialog is a property of the panel, so a poll never closes it.
@@ -108,6 +204,22 @@ export component ChatPanel inherits Rectangle {
         copier.copy();
     }
 
+    changed restore => {
+        if (root.restore != "") {
+            // What the person is typing now is not lost: the dropped question goes before it.
+            message.text = message.text == "" ? root.restore : root.restore + "\n" + message.text;
+        }
+    }
+
+    function choose(index: int) {
+        root.picking = false;
+        root.model-chosen(index);
+    }
+
+    function open-picker() {
+        root.picking = !root.picking;
+    }
+
     function submit() {
         if (message.text != "" && !root.busy) {
             root.send(message.text);
@@ -115,6 +227,15 @@ export component ChatPanel inherits Rectangle {
         }
     }
 
+    // Esc closes the selector wherever the focus is inside the chat.
+    FocusScope {
+      capture-key-pressed(event) => {
+        if (root.picking && event.text == Key.Escape) {
+            root.picking = false;
+            return accept;
+        }
+        reject
+      }
     VerticalLayout {
         padding: Theme.space-xl;
         spacing: Theme.space-m;
@@ -128,12 +249,11 @@ export component ChatPanel inherits Rectangle {
                 vertical-alignment: center;
                 horizontal-stretch: 1;
             }
-            ComboBox {
-                model: root.model-options;
-                current-index <=> root.model-index;
+            Button {
+                text: root.model-index >= 0 && root.model-index < root.model-options.length ? root.model-options[root.model-index] : "Auto";
                 accessible-label: @tr("Chat model");
-                selected(value) => {
-                    root.model-chosen(value);
+                clicked => {
+                    root.open-picker();
                 }
             }
             if root.messages.length > 0: Button {
@@ -147,6 +267,19 @@ export component ChatPanel inherits Rectangle {
                 clicked => {
                     root.confirm-delete = true;
                 }
+            }
+        }
+        if root.picking: ModelPicker {
+            rows: root.model-rows;
+            current: root.model-index;
+            query(text) => {
+                root.model-query(text);
+            }
+            choose(index) => {
+                root.choose(index);
+            }
+            close => {
+                root.picking = false;
             }
         }
         HorizontalLayout {
@@ -167,6 +300,34 @@ export component ChatPanel inherits Rectangle {
                 font-size: Theme.font-small;
                 accessible-role: text;
                 accessible-label: root.context;
+            }
+        }
+        if root.pending != "": Text {
+            text: @tr("Waiting to send: {}", root.pending);
+            color: Theme.muted;
+            font-size: Theme.font-small;
+            wrap: word-wrap;
+            accessible-role: text;
+            accessible-label: @tr("Waiting to send: {}", root.pending);
+        }
+        if root.action != "": HorizontalLayout {
+            spacing: Theme.space-m;
+            Text {
+                text: root.action;
+                color: Theme.muted;
+                font-size: Theme.font-small;
+                vertical-alignment: center;
+                accessible-role: text;
+                accessible-label: root.action;
+            }
+            Button {
+                text: @tr("See downloads");
+                clicked => {
+                    root.see-downloads();
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
             }
         }
         Rectangle {
@@ -364,6 +525,7 @@ export component ChatPanel inherits Rectangle {
                 }
             }
         }
+    }
     }
 
     if root.confirm-delete: Confirm {

@@ -18,7 +18,7 @@ use crate::status::Status;
 use crate::view::{self, BusyKind, SegmentKind, StateKind, TransferKind};
 use crate::{
     ActivityRow, AgentRow, AppWindow, BlockKind, CatalogueRow, ChatBlock, ChatMessageRow, ChatRow,
-    KeyValue, ModelRow, NodeRow, PeerRow, SegmentRow, TransferRow, VoteRow,
+    KeyValue, ModelChoice, ModelRow, NodeRow, PeerRow, SegmentRow, TransferRow, VoteRow,
 };
 
 /// What the window says when the API does not give a status.
@@ -99,6 +99,12 @@ pub struct Models {
     /// change keeps its own and its row is left alone.
     chat_blocks: RefCell<Vec<(bool, String, ModelRc<ChatBlock>)>>,
     chat_model_options: Rc<VecModel<SharedString>>,
+    /// The selector's options (the model id of each row of `chat_model_options`): the labels
+    /// carry the state, which changes, so a choice is resolved by position.
+    chat_options: RefCell<Vec<view::ChatModelOption>>,
+    /// What is typed in the selector's search, and the rows it leaves.
+    chat_model_query: RefCell<String>,
+    chat_model_rows: Rc<VecModel<ModelChoice>>,
     node_summary: Rc<VecModel<KeyValue>>,
     api_http: &'static str,
 }
@@ -169,6 +175,9 @@ impl Models {
             chat_messages: Rc::default(),
             chat_blocks: RefCell::default(),
             chat_model_options: Rc::default(),
+            chat_options: RefCell::default(),
+            chat_model_query: RefCell::default(),
+            chat_model_rows: Rc::default(),
             node_summary: Rc::default(),
             api_http,
         };
@@ -189,6 +198,7 @@ impl Models {
         window.set_chats(ModelRc::from(me.chats.clone()));
         window.set_chat_messages(ModelRc::from(me.chat_messages.clone()));
         window.set_chat_model_options(ModelRc::from(me.chat_model_options.clone()));
+        window.set_chat_model_rows(ModelRc::from(me.chat_model_rows.clone()));
         window.set_node_summary(ModelRc::from(me.node_summary.clone()));
         me
     }
@@ -436,6 +446,32 @@ impl Models {
         window.set_agent_base_url(base_url.into());
     }
 
+    /// The model id of the chat selector's row `index`; `auto` for a row that is not there.
+    pub fn chat_model_id(&self, index: i32) -> String {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| self.chat_options.borrow().get(index).map(|o| o.id.clone()))
+            .unwrap_or_else(|| "auto".into())
+    }
+
+    /// The person typed in the selector's search: shows the models that match.
+    pub fn search_chat_models(&self, query: &str) {
+        *self.chat_model_query.borrow_mut() = query.to_string();
+        self.show_chat_model_rows();
+    }
+
+    fn show_chat_model_rows(&self) {
+        let options = self.chat_options.borrow();
+        let rows = view::filter_chat_models(&options, &self.chat_model_query.borrow())
+            .into_iter()
+            .map(|index| ModelChoice {
+                index: index as i32,
+                label: options[index].label.as_str().into(),
+            })
+            .collect();
+        sync_model(&self.chat_model_rows, rows);
+    }
+
     /// Shows the chats list, the open chat, its model selector and its context. The
     /// agent selection is not touched: the chat waits behind the agent's detail.
     pub fn show_chat(
@@ -443,6 +479,7 @@ impl Models {
         window: &AppWindow,
         session: &ChatSession,
         status: Option<&Status>,
+        library: Option<&Library>,
         now: u64,
     ) {
         let open = session.open();
@@ -502,16 +539,23 @@ impl Models {
         window.set_chat_transcript(transcript.into());
         window.set_chat_busy(session.busy());
         window.set_chat_notice(session.notice().into());
+        window.set_chat_action(session.action().into());
+        window.set_chat_pending(session.pending().into());
         let fixed = open.model.as_deref();
-        let options = view::model_options(status, fixed);
+        let options = view::chat_model_options(library, status, fixed);
         let index = options
             .iter()
-            .position(|option| option == fixed.unwrap_or("Auto"))
+            .position(|option| option.id == fixed.unwrap_or("auto"))
             .unwrap_or(0);
         sync_model(
             &self.chat_model_options,
-            options.into_iter().map(SharedString::from).collect(),
+            options
+                .iter()
+                .map(|option| SharedString::from(option.label.as_str()))
+                .collect(),
         );
+        *self.chat_options.borrow_mut() = options;
+        self.show_chat_model_rows();
         window.set_chat_model_index(index as i32);
         window.set_chat_model_label(view::model_label(fixed, session.answering()).into());
         window.set_chat_context(view::context_text(open.usage.as_ref()).into());

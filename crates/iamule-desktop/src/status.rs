@@ -64,7 +64,29 @@ pub struct ModelState {
 #[serde(default)]
 pub struct Nodes {
     pub local: NodeStatus,
+    /// The nodes that serve layers.
     pub peers: Vec<NodeStatus>,
+    /// Nodes connected, serving or not. Absent in a node of an earlier version.
+    pub connected: u32,
+    /// The connected nodes that serve no layers: with `peers`, all of `connected`.
+    pub idle: Vec<IdlePeer>,
+}
+
+/// A node connected to this one that serves no layers.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct IdlePeer {
+    pub peer: String,
+    pub rtt_ms: Option<f64>,
+    pub link: Option<String>,
+}
+
+impl Nodes {
+    /// Connected nodes: never fewer than the ones listed as serving (an earlier node
+    /// does not say how many are connected).
+    pub fn connected_count(&self) -> usize {
+        (self.connected as usize).max(self.peers.len())
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

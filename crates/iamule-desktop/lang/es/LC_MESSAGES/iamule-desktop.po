@@ -1026,18 +1026,6 @@ msgid "System"
 msgstr "Del sistema"
 
 msgctxt "rust"
-msgid "{} node"
-msgid_plural "{} nodes"
-msgstr[0] "{} nodo"
-msgstr[1] "{} nodos"
-
-msgctxt "rust"
-msgid "{} peer"
-msgid_plural "{} peers"
-msgstr[0] "{} par"
-msgstr[1] "{} pares"
-
-msgctxt "rust"
 msgid "{} request"
 msgid_plural "{} requests"
 msgstr[0] "{} petición"
@@ -1048,6 +1036,16 @@ msgid "{} peer connected"
 msgid_plural "{} peers connected"
 msgstr[0] "{} par conectado"
 msgstr[1] "{} pares conectados"
+
+msgctxt "rust"
+msgid "Connected to {} node (none serves layers)"
+msgid_plural "Connected to {} nodes (none serves layers)"
+msgstr[0] "Conectado a {} nodo (ninguno sirve capas)"
+msgstr[1] "Conectado a {} nodos (ninguno sirve capas)"
+
+msgctxt "rust"
+msgid "{} ({} serving layers)"
+msgstr "{} ({} sirven capas)"
 
 msgctxt "rust"
 msgid "Network"
@@ -1346,3 +1344,60 @@ msgid "{} piece"
 msgid_plural "{} pieces"
 msgstr[0] "{} pieza"
 msgstr[1] "{} piezas"
+
+msgctxt "rust"
+msgid "Auto"
+msgstr "Auto"
+
+msgctxt "rust"
+msgid "Auto (picks: {})"
+msgstr "Auto (elige: {})"
+
+msgctxt "rust"
+msgid "Does not fit and the network does not serve it"
+msgstr "No cabe y la red no lo sirve"
+
+msgctxt "rust"
+msgid "Not downloaded: {} to download"
+msgstr "Sin descargar: se bajan {}"
+
+msgctxt "rust"
+msgid "Preparing the model…"
+msgstr "Preparando modelo…"
+
+msgctxt "rust"
+msgid "Importing the model…"
+msgstr "Importando modelo…"
+
+msgctxt "rust"
+msgid "Spreading the layers…"
+msgstr "Repartiendo capas…"
+
+msgid "See downloads"
+msgstr "Ver descargas"
+
+msgid "Waiting to send: {}"
+msgstr "Pendiente de enviar: {}"
+
+msgid "Search models"
+msgstr "Buscar modelos"
+
+msgctxt "rust"
+msgid "The network can serve it (offers {} of {})"
+msgstr "La red puede servirlo (ofrece {} de {})"
+
+msgctxt "rust"
+msgid "The network falls short (offers {} of {}): it waits for more nodes"
+msgstr "La red no llega (ofrece {} de {}): la pregunta espera a que se unan más nodos"
+
+msgctxt "rust"
+msgid "The network falls short (offers {} of {}): it runs only here"
+msgstr "La red no llega (ofrece {} de {}): solo funcionará aquí"
+
+msgctxt "rust"
+msgid "{} connected, {} serve layers"
+msgstr "{} conectados, {} sirven capas"
+
+msgctxt "rust"
+msgid "no layers"
+msgstr "sin capas"

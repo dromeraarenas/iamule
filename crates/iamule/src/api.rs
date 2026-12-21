@@ -925,7 +925,10 @@ fn library_id(id: &str) -> std::result::Result<Option<ModelId>, Response> {
 /// The rung and the offers that count for fixing `model`. The three rungs use
 /// the peer table; one outside the ladder (the test MoE) has no rung mask, so
 /// only whoever announces that model counts.
-fn rung_offers(table: &PeerTable, model: ModelId) -> (Cow<'static, Ladder>, usize, Vec<Offer>) {
+pub(crate) fn rung_offers(
+    table: &PeerTable,
+    model: ModelId,
+) -> (Cow<'static, Ladder>, usize, Vec<Offer>) {
     let built = Ladder::builtin();
     if let Some(i) = built.rungs.iter().position(|r| r.id == model) {
         // `Ladder::offered` and `lacks_coordinator` already keep only what counts for `i`.

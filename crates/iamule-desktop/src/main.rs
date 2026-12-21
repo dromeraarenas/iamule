@@ -46,7 +46,8 @@ use iamule_desktop::update::{
     CHECKED_FILE, Checked, UPDATES_FILE, due, failure_text, notes_summary, offered, open_page,
     read_checked, result_text, status_text, step_text, write_checked,
 };
-use iamule_desktop::{AppWindow, Tray};
+use iamule_desktop::view;
+use iamule_desktop::{AppWindow, Page, Tray};
 use iamule_update::{InstallerOptions, Release, Step, Version, release_page};
 use slint::{
     CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
@@ -291,6 +292,11 @@ struct State {
     last_poll: RefCell<Option<Poll>>,
     /// The last catalogue the API gave, drawn again when the language changes.
     library: RefCell<Option<Library>>,
+    /// A model picked in the chat that was not ready: the node is told to choose it once it is.
+    choose_when_ready: RefCell<Option<String>>,
+    /// The model the chat last ordered what it needs for (see `prepare_chat_model`), so a
+    /// reopened or restarted chat, which never went through the selector, does it once.
+    chat_picked: RefCell<Option<String>>,
     /// An agent just created: selected as soon as the list has it.
     wanted: RefCell<Option<String>>,
     /// The open chat and the answer being written into it.
@@ -352,6 +358,8 @@ impl State {
             status: RefCell::new(None),
             last_poll: RefCell::new(None),
             library: RefCell::new(None),
+            choose_when_ready: RefCell::new(None),
+            chat_picked: RefCell::new(None),
             wanted: RefCell::new(None),
             session: RefCell::new(session),
             cancel: RefCell::default(),
@@ -584,11 +592,60 @@ impl State {
         restart_notice(&result)
     }
 
+    /// The id of the open chat's fixed model while it is not ready to answer.
+    fn chat_waits(&self) -> Option<String> {
+        let session = self.session.borrow();
+        let id = session.open().model.as_deref()?;
+        (!view::chat_model_ready(self.library.borrow().as_ref(), id)).then(|| id.to_string())
+    }
+
+    /// Orders what the chat needs of `id` (see `view::chat_model_step`): the download, the
+    /// node's choice now or once it is downloaded, or a warning for a model that cannot be had.
+    fn prepare_chat_model(&self, id: &str, orders: &mpsc::Sender<Order>) {
+        *self.chat_picked.borrow_mut() = Some(id.to_string());
+        let library = self.library.borrow();
+        let step = view::chat_model_step(library.as_ref(), id);
+        let waits = !view::chat_model_ready(library.as_ref(), id);
+        drop(library);
+        let later = match step {
+            view::ChatModelStep::Download => {
+                let _ = orders.send(Order::Download(id.to_string()));
+                true
+            }
+            view::ChatModelStep::Choose => {
+                let _ = orders.send(Order::Choose(id.to_string()));
+                false
+            }
+            view::ChatModelStep::Unavailable => {
+                let text = tr("Does not fit and the network does not serve it");
+                self.session.borrow_mut().set_notice(&text);
+                false
+            }
+            view::ChatModelStep::Nothing => waits,
+        };
+        *self.choose_when_ready.borrow_mut() = later.then(|| id.to_string());
+    }
+
+    /// Another chat is open: what the last one ordered for its model is not this one's to do.
+    fn forget_chat_orders(&self) {
+        *self.choose_when_ready.borrow_mut() = None;
+        *self.chat_picked.borrow_mut() = None;
+    }
+
     /// Writes into the window the chats, the open chat and its model selector.
     fn show_chat(&self, window: &AppWindow, models: &Models) {
         let now = unix_now().as_secs();
+        // A queued question that was dropped goes back to the text field.
+        let restore = self.session.borrow_mut().take_discarded();
+        window.set_chat_restore(restore.unwrap_or_default().into());
         let session = self.session.borrow();
-        models.show_chat(window, &session, self.status.borrow().as_ref(), now);
+        models.show_chat(
+            window,
+            &session,
+            self.status.borrow().as_ref(),
+            self.library.borrow().as_ref(),
+            now,
+        );
     }
 
     /// The session changed: if no answer counts any more the thread that may still be
@@ -745,7 +802,10 @@ impl State {
             // The same figure as the "Pares" row, not the file's list of links.
             .map(|facts| {
                 let api = self.status.borrow();
-                facts.counting(api.as_ref().map(|status| status.nodes.peers.len()))
+                facts.counting(
+                    api.as_ref()
+                        .map(|status| (status.nodes.connected_count(), status.nodes.peers.len())),
+                )
             });
         if facts.is_none() {
             self.node_seen.set(None);
@@ -1076,10 +1136,23 @@ fn run(
     window.on_config_kind_chosen(move |_| show_again());
     window.on_chat_send({
         let (state, weak, models) = (state.clone(), weak.clone(), models.clone());
-        let chat_tx = chat_tx.clone();
+        let (chat_tx, orders) = (chat_tx.clone(), orders_tx.clone());
         move |text| {
             let Some(window) = weak.upgrade() else { return };
-            let sent = state.session.borrow_mut().send(&text, unix_now().as_secs());
+            let now = unix_now().as_secs();
+            let sent = if state.chat_waits().is_some() {
+                // One question waits at a time: a second one goes back to the field.
+                state.session.borrow_mut().queue_send(&text);
+                // Its orders, if nobody gave them yet (the chat came from disk).
+                if let Some(id) = state.chat_waits()
+                    && state.chat_picked.borrow().as_deref() != Some(id.as_str())
+                {
+                    state.prepare_chat_model(&id, &orders);
+                }
+                None
+            } else {
+                state.session.borrow_mut().send(&text, now)
+            };
             if let Some((generation, request)) = sent {
                 state.ask(generation, request, &chat_tx, api_http);
             }
@@ -1112,10 +1185,15 @@ fn run(
         move || {
             let now_ms = unix_now().as_millis() as u64;
             state.session.borrow_mut().new_chat(now_ms);
+            state.forget_chat_orders();
             if let Some(window) = weak.upgrade() {
                 state.chat_changed(&window, &models);
             }
         }
+    });
+    window.on_chat_model_query({
+        let models = models.clone();
+        move |query| models.search_chat_models(&query)
     });
     window.on_chat_selected({
         let (state, weak, models) = (state.clone(), weak.clone(), models.clone());
@@ -1123,6 +1201,7 @@ fn run(
             if let Ok(id) = id.parse() {
                 state.session.borrow_mut().select(id, unix_now().as_secs());
             }
+            state.forget_chat_orders();
             if let Some(window) = weak.upgrade() {
                 state.chat_changed(&window, &models);
             }
@@ -1136,6 +1215,7 @@ fn run(
                 Ok(id) => state.session.borrow_mut().delete(id, now_ms),
                 Err(_) => Ok(()),
             };
+            state.forget_chat_orders();
             if let Some(window) = weak.upgrade() {
                 state.chat_changed(&window, &models);
                 if let Err(why) = deleted {
@@ -1146,14 +1226,24 @@ fn run(
     });
     window.on_chat_model_chosen({
         let (state, weak, models) = (state.clone(), weak.clone(), models.clone());
-        move |model| {
-            // The selector says "Auto"; no fixed model is `None`.
-            let fixed = (model != "Auto").then(|| model.to_string());
+        let orders = orders_tx.clone();
+        move |index| {
+            // The selector shows labels with the state; the model is its id.
+            let id = models.chat_model_id(index);
+            let fixed = (id != "auto").then(|| id.clone());
             let system = state.system_for(fixed.as_deref());
-            let mut session = state.session.borrow_mut();
-            session.set_system(system);
-            session.set_model(fixed);
-            drop(session);
+            {
+                let mut session = state.session.borrow_mut();
+                session.set_system(system);
+                session.set_model(fixed.clone());
+            }
+            // After `set_model`, which drops the wait: the warning of a model that cannot be had
+            // stays.
+            *state.choose_when_ready.borrow_mut() = None;
+            *state.chat_picked.borrow_mut() = None;
+            if let Some(id) = &fixed {
+                state.prepare_chat_model(id, &orders);
+            }
             if let Some(window) = weak.upgrade() {
                 state.chat_changed(&window, &models);
             }
@@ -1785,6 +1875,55 @@ fn run(
                         .unwrap_or_else(|_| Err("the search failed".into()));
                     let _ = tx.send(FromApi::Searched(generation, found));
                 });
+            }
+            let waiting = state.chat_waits();
+            let fixed = state.session.borrow().open().model.clone();
+            // A question waits in the chat on screen for a model that is not ready (the chat was
+            // reopened, or the app restarted, so nobody chose it from the selector): its orders
+            // are given now. A chat nobody is asking never overrules the model the node serves.
+            // Once the model is not pending any more the memory of it goes, so a later return
+            // to this chat (the node may serve another model by then) gives them again.
+            let question = !state.session.borrow().pending().is_empty();
+            let on_screen = window.get_page() == Page::Home;
+            let pending = fixed.as_deref().filter(|id| {
+                on_screen && view::chat_orders_due(state.library.borrow().as_ref(), id, question)
+            });
+            match pending {
+                Some(id) if state.chat_picked.borrow().as_deref() != Some(id) => {
+                    state.prepare_chat_model(id, &orders_tx);
+                }
+                Some(_) => {}
+                None => *state.chat_picked.borrow_mut() = None,
+            }
+            // The download the chat asked for is done: now the node chooses it, if this chat
+            // is still the one that asked.
+            let choose = state.choose_when_ready.borrow().clone();
+            if let Some(id) = choose {
+                let step = view::chat_model_step(state.library.borrow().as_ref(), &id);
+                let same_chat = fixed.as_deref() == Some(id.as_str());
+                if same_chat && step == view::ChatModelStep::Choose {
+                    *state.choose_when_ready.borrow_mut() = None;
+                    let _ = orders_tx.send(Order::Choose(id));
+                } else if !same_chat || step == view::ChatModelStep::Unavailable {
+                    *state.choose_when_ready.borrow_mut() = None;
+                }
+            }
+            let sent = {
+                let mut session = state.session.borrow_mut();
+                match &waiting {
+                    Some(id) => {
+                        let progress = view::prepare_progress(state.library.borrow().as_ref(), id);
+                        chat_changed |= session.set_waiting_notice(&progress);
+                        None
+                    }
+                    None => {
+                        chat_changed |= session.is_waiting();
+                        session.finish_waiting(unix_now().as_secs())
+                    }
+                }
+            };
+            if let Some((generation, request)) = sent {
+                state.ask(generation, request, &chat_tx, api_http);
             }
             let due = state.session.borrow_mut().due_retry(unix_now().as_secs());
             if let Some((generation, request)) = due {

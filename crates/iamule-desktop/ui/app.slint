@@ -6,12 +6,12 @@ import { AboutPage } from "about.slint";
 import { NetworkPage, PeerRow } from "network.slint";
 import { AgentRow, ActivityRow } from "agents.slint";
 import { HomePage, ChatRow } from "home.slint";
-import { ChatMessageRow, ChatBlock, BlockKind } from "chat.slint";
+import { ChatMessageRow, ChatBlock, BlockKind, ModelChoice } from "chat.slint";
 import { ModelsPage, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow } from "models.slint";
 import { SettingsPage } from "settings.slint";
 import { DownloadsPage, TransferRow } from "downloads.slint";
 
-export { Page, Theme, KeyValue, TransferRow, PeerRow, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, ChatBlock, BlockKind }
+export { Page, Theme, KeyValue, TransferRow, PeerRow, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, ChatBlock, BlockKind, ModelChoice }
 
 export component AppWindow inherits Window {
     title: "IAMule";
@@ -93,7 +93,12 @@ export component AppWindow inherits Window {
     in property <string> chat-transcript;
     in property <bool> chat-busy;
     in property <string> chat-notice;
+    in property <string> chat-action;
+    in property <string> chat-pending;
+    in property <string> chat-restore;
     in property <[string]> chat-model-options;
+    in property <[ModelChoice]> chat-model-rows;
+    callback chat-model-query(string);
     in-out property <int> chat-model-index;
     in property <string> chat-model-label;
     in property <string> chat-context;
@@ -104,7 +109,7 @@ export component AppWindow inherits Window {
     callback chat-send(string);
     callback chat-stop();
     callback chat-retry();
-    callback chat-model-chosen(string);
+    callback chat-model-chosen(int);
 
     // The agents of the home screen.
     in property <[AgentRow]> agents;
@@ -242,8 +247,15 @@ export component AppWindow inherits Window {
                     chat-transcript: root.chat-transcript;
                     chat-busy: root.chat-busy;
                     chat-notice: root.chat-notice;
+                    chat-action: root.chat-action;
+                    chat-pending: root.chat-pending;
+                    chat-restore: root.chat-restore;
                     chat-model-options: root.chat-model-options;
                     chat-model-index <=> root.chat-model-index;
+                    chat-model-rows: root.chat-model-rows;
+                    chat-model-query(query) => {
+                        root.chat-model-query(query);
+                    }
                     chat-model-label: root.chat-model-label;
                     chat-context: root.chat-context;
                     agents: root.agents;
@@ -283,6 +295,9 @@ export component AppWindow inherits Window {
                     }
                     chat-retry => {
                         root.chat-retry();
+                    }
+                    see-downloads => {
+                        root.page = Page.downloads;
                     }
                     chat-model-chosen(model) => {
                         root.chat-model-chosen(model);

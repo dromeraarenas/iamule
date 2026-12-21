@@ -87,6 +87,7 @@
   "importing": null,
   "model": {
     "chosen": "qwen3-4b",
+    "fits": [],
     "ladder": [
       {
         "id": "glm-4.7-flash",
@@ -182,6 +183,14 @@
     }
   ],
   "nodes": {
+    "connected": 2,
+    "idle": [
+      {
+        "link": "direct",
+        "peer": "12D3KooWIdlePeerWithoutLayers",
+        "rtt_ms": 41.0
+      }
+    ],
     "local": {
       "caches": null,
       "device": "cpu",

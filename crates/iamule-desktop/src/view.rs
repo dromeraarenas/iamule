@@ -7,7 +7,8 @@ use crate::downloads::{self, Downloads};
 use crate::i18n::{decimal, fill, tr, tr_n};
 use crate::library::{Library, LibraryModel};
 use crate::status::{
-    Contribution, Memory, NetworkModel, NetworkState, NodeShare, NodeStatus, Progress, Status,
+    Contribution, IdlePeer, Memory, NetworkModel, NetworkState, NodeShare, NodeStatus, Nodes,
+    Progress, Status,
 };
 
 /// Whether Home and Downloads should nudge the person to point at an existing models folder.
@@ -264,6 +265,20 @@ fn serving_text(node: &NodeStatus) -> String {
     join_or(parts, &tr("nothing"))
 }
 
+/// A connected node that serves no layers: what the API knows of it and "no layers".
+fn idle_row(node: &IdlePeer) -> PeerRow {
+    let known = NodeStatus {
+        peer: node.peer.clone(),
+        rtt_ms: node.rtt_ms,
+        link: node.link.clone(),
+        ..NodeStatus::default()
+    };
+    PeerRow {
+        serving: tr("no layers"),
+        ..peer_row(&known, false)
+    }
+}
+
 fn peer_row(node: &NodeStatus, local: bool) -> PeerRow {
     PeerRow {
         peer: node.peer.clone(),
@@ -276,10 +291,12 @@ fn peer_row(node: &NodeStatus, local: bool) -> PeerRow {
     }
 }
 
-/// The Network screen: the local node first, then the peers.
+/// The Network screen: the local node first, then the peers that serve layers and, below
+/// them, the connected ones that serve none (the count of the foot and the node button).
 pub fn network_view(status: &Status) -> NetworkView {
     let peers: Vec<PeerRow> = std::iter::once(peer_row(&status.nodes.local, true))
         .chain(status.nodes.peers.iter().map(|node| peer_row(node, false)))
+        .chain(status.nodes.idle.iter().map(idle_row))
         .collect();
     let model = status
         .model
@@ -287,9 +304,11 @@ pub fn network_view(status: &Status) -> NetworkView {
         .as_deref()
         .map_or_else(|| tr("no model"), |id| fill(&tr("model {}"), &[&id]));
     let summary = format!(
-        "{} · {} · {model}",
-        tr_n("{} node", "{} nodes", peers.len() as u64),
-        tr_n("{} peer", "{} peers", status.nodes.peers.len() as u64),
+        "{} · {model}",
+        fill(
+            &tr("{} connected, {} serve layers"),
+            &[&status.nodes.connected_count(), &status.nodes.peers.len()],
+        ),
     );
     let c = &status.contribution;
     let traffic = vec![
@@ -457,8 +476,10 @@ pub struct CatalogueView {
     pub notice: String,
 }
 
-fn catalogue_row(model: &LibraryModel, download_running: bool) -> CatalogueRow {
-    let (state, state_kind) = match (model.downloading, model.status.as_str()) {
+/// The state of a model as the library reports it (`ui_status`): the one text and kind the
+/// Models screen and the chat selector share.
+fn model_state(model: &LibraryModel) -> (String, StateKind) {
+    match (model.downloading, model.status.as_str()) {
         (true, _) => (
             fill(&tr("Downloading {} %"), &[&decimal(model.percent, 0)]),
             StateKind::Loading,
@@ -487,7 +508,11 @@ fn catalogue_row(model: &LibraryModel, download_running: bool) -> CatalogueRow {
             StateKind::Missing,
         ),
         _ => (tr("Not downloaded"), StateKind::Missing),
-    };
+    }
+}
+
+fn catalogue_row(model: &LibraryModel, download_running: bool) -> CatalogueRow {
+    let (state, state_kind) = model_state(model);
     let note = match (model.role.as_str(), model.needs_network) {
         ("draft", _) => tr("draft only: it does not change the network's model"),
         ("library", false) => tr("outside the Auto ladder: pick it by hand"),
@@ -1115,6 +1140,206 @@ pub fn model_options(status: Option<&Status>, fixed: Option<&str>) -> Vec<String
     options
 }
 
+/// One choice in the chat model selector, with the real state in the label.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatModelOption {
+    pub id: String,
+    pub label: String,
+}
+
+fn auto_label(status: &Status) -> String {
+    match status.model.chosen.as_deref() {
+        Some(id) if !id.is_empty() => fill(&tr("Auto (picks: {})"), &[&id]),
+        _ => tr("Auto"),
+    }
+}
+
+/// The chat selector's label: the library's own state, plus what choosing it would cost.
+fn chat_model_label(model: &LibraryModel) -> String {
+    let (state, kind) = model_state(model);
+    let state = match (kind, model.status.as_str()) {
+        _ if model.downloading => state,
+        (StateKind::Missing, _) if model.needs_network && model.nodes == 0 => {
+            tr("Does not fit and the network does not serve it")
+        }
+        (StateKind::Missing, "parcial") if !model.lacking.is_empty() => state,
+        (StateKind::Missing, _) => fill(
+            &tr("Not downloaded: {} to download"),
+            &[&size(&model.total)],
+        ),
+        _ => state,
+    };
+    match network_note(model) {
+        Some(note) => format!("{} · {state} · {note}", model_name(&model.label)),
+        None => format!("{} · {state}", model_name(&model.label)),
+    }
+}
+
+/// Whether the nodes' offered memory covers the model, as the node counted it (the ladder's
+/// rule); what that means for a question that has to wait. `None` where the node says nothing.
+fn network_note(model: &LibraryModel) -> Option<String> {
+    let fit = model.network_fit.as_ref()?;
+    let offered = gib_number(fit.offered.bytes);
+    let needed = gib(&fit.needed);
+    Some(if fit.offered.bytes >= fit.needed.bytes {
+        fill(
+            &tr("The network can serve it (offers {} of {})"),
+            &[&offered, &needed],
+        )
+    } else if model.needs_network {
+        fill(
+            &tr("The network falls short (offers {} of {}): it waits for more nodes"),
+            &[&offered, &needed],
+        )
+    } else {
+        fill(
+            &tr("The network falls short (offers {} of {}): it runs only here"),
+            &[&offered, &needed],
+        )
+    })
+}
+
+/// Chat model options with real state: Auto first, then catalogue models.
+pub fn chat_model_options(
+    library: Option<&Library>,
+    status: Option<&Status>,
+    fixed: Option<&str>,
+) -> Vec<ChatModelOption> {
+    let mut options = Vec::new();
+    let auto = status.map(auto_label).unwrap_or_else(|| tr("Auto"));
+    options.push(ChatModelOption {
+        id: "auto".into(),
+        label: auto,
+    });
+    if let Some(library) = library {
+        for model in &library.models {
+            options.push(ChatModelOption {
+                id: model.id.clone(),
+                label: chat_model_label(model),
+            });
+        }
+    } else if let Some(status) = status {
+        for id in status.network.iter().filter_map(|model| model.id.clone()) {
+            if options.iter().all(|option| option.id != id) {
+                options.push(ChatModelOption {
+                    id: id.clone(),
+                    label: id,
+                });
+            }
+        }
+    }
+    if let Some(fixed) = fixed
+        && options.iter().all(|option| option.id != fixed)
+    {
+        options.push(ChatModelOption {
+            id: fixed.into(),
+            label: fixed.into(),
+        });
+    }
+    options
+}
+
+/// The rows of the chat selector that match what the person typed: the positions in
+/// `options`, in order. The match ignores case and surrounding spaces; no text is all.
+pub fn filter_chat_models(options: &[ChatModelOption], query: &str) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    (options.iter().enumerate())
+        .filter(|(_, option)| option.label.to_lowercase().contains(&query))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn library_model<'a>(library: Option<&'a Library>, id: &str) -> Option<&'a LibraryModel> {
+    library?.models.iter().find(|model| model.id == id)
+}
+
+/// Whether a model cannot be had at all: it does not fit here and no node serves it.
+fn model_unavailable(model: &LibraryModel) -> bool {
+    !model.downloading
+        && matches!(model.status.as_str(), "parcial" | "no disponible")
+        && model.needs_network
+        && model.nodes == 0
+}
+
+/// Whether a chat can ask `id` now. Auto, an unknown model or an unknown library do not
+/// wait: the node decides. A model on disk or without nodes is asked as soon as the node
+/// has taken the choice (`selected`): its import or its layers are then the node's to
+/// settle, and the question waits for them like any other (the chat retries while loading).
+/// A model that cannot be had does not wait either: the label already says so.
+pub fn chat_model_ready(library: Option<&Library>, id: &str) -> bool {
+    let Some(model) = library_model(library, id) else {
+        return true;
+    };
+    if model_unavailable(model) {
+        return true;
+    }
+    !model.downloading
+        && match model.status.as_str() {
+            "listo" => true,
+            "en disco" => model.selected,
+            "cliente" => model.nodes > 0 || model.selected,
+            _ => false,
+        }
+}
+
+/// Whether the chat still has orders to give for `id`: it is not ready to be asked, or it
+/// cannot be had and the person is to be told.
+pub fn chat_needs_orders(library: Option<&Library>, id: &str) -> bool {
+    !chat_model_ready(library, id) || chat_model_step(library, id) == ChatModelStep::Unavailable
+}
+
+/// Whether the poll gives the chat's orders for `id` again: only for the chat on screen with a
+/// question waiting (else they are given when a question is sent, and a chat that is not
+/// looked at never overrules the model the node serves now), or to warn of a model that cannot
+/// be had.
+pub fn chat_orders_due(library: Option<&Library>, id: &str, question_waits: bool) -> bool {
+    chat_needs_orders(library, id)
+        && (question_waits || chat_model_step(library, id) == ChatModelStep::Unavailable)
+}
+
+/// What choosing a model in the chat sets going.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatModelStep {
+    /// Nothing to order: ready, unknown, or already downloading.
+    Nothing,
+    /// Download what is missing; the node is told to choose it once it is here.
+    Download,
+    /// Tell the node to choose it (it imports it, or asks the network for its layers).
+    Choose,
+    /// It does not fit here and no node serves it: warn instead of waiting.
+    Unavailable,
+}
+
+pub fn chat_model_step(library: Option<&Library>, id: &str) -> ChatModelStep {
+    let Some(model) = library_model(library, id) else {
+        return ChatModelStep::Nothing;
+    };
+    if model_unavailable(model) {
+        return ChatModelStep::Unavailable;
+    }
+    if model.downloading {
+        return ChatModelStep::Nothing;
+    }
+    match model.status.as_str() {
+        "parcial" | "no disponible" => ChatModelStep::Download,
+        _ if model.selected => ChatModelStep::Nothing,
+        _ => ChatModelStep::Choose,
+    }
+}
+
+/// What is happening to a model the chat waits for, from the real state.
+pub fn prepare_progress(library: Option<&Library>, id: &str) -> String {
+    let Some(model) = library_model(library, id) else {
+        return String::new();
+    };
+    match model.status.as_str() {
+        _ if model.downloading => fill(&tr("Downloading {} %"), &[&decimal(model.percent, 0)]),
+        "en disco" => tr("Importing the model…"),
+        "cliente" => tr("Spreading the layers…"),
+        _ => String::new(),
+    }
+}
+
 /// A row of the chats list. `id` is the chat's id in decimal, what a click selects.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatRowView {
@@ -1134,11 +1359,22 @@ pub fn chats_view(chats: &[Summary], now: u64) -> Vec<ChatRowView> {
         .collect()
 }
 
+/// The "Peers" figure: the nodes connected, and how many of them serve layers when
+/// not all do.
+fn peers_summary(nodes: &Nodes) -> String {
+    let (connected, serving) = (nodes.connected_count(), nodes.peers.len());
+    if connected > serving {
+        fill(&tr("{} ({} serving layers)"), &[&connected, &serving])
+    } else {
+        connected.to_string()
+    }
+}
+
 /// "Peers", "Credits", "GPU" and "Network" (its version, and a newer one seen
 /// about) of the node, as `(name, value)`; "—" for what is not known.
 pub fn node_summary(status: Option<&Status>) -> Vec<(String, String)> {
     let unknown = || UNKNOWN.to_string();
-    let peers = status.map_or_else(unknown, |s| s.nodes.peers.len().to_string());
+    let peers = status.map_or_else(unknown, |s| peers_summary(&s.nodes));
     let credits = status
         .and_then(|s| s.credits.value)
         .map_or_else(unknown, |v| decimal(v as f64, 0));
@@ -1602,7 +1838,7 @@ mod tests {
     fn the_contract_fixture_parses_and_fills_both_screens() {
         let status = fixture();
         let network = network_view(&status);
-        assert_eq!(network.peers.len(), 2);
+        assert_eq!(network.peers.len(), 3);
         assert!(network.peers[0].local);
         assert_eq!(network.peers[0].link, "Este PC");
         assert_eq!(network.peers[0].latency, "—");
@@ -1764,7 +2000,7 @@ mod tests {
     fn an_empty_status_shows_no_rows_and_does_not_panic() {
         let status = Status::default();
         let network = network_view(&status);
-        assert_eq!(network.summary, "1 nodo · 0 pares · sin modelo");
+        assert_eq!(network.summary, "0 conectados, 0 sirven capas · sin modelo");
         assert_eq!(network.peers.len(), 1, "only this PC");
         let models = models_view(&status);
         assert!(models.models.is_empty() && models.votes.is_empty());
@@ -2094,22 +2330,53 @@ mod tests {
         status.versions = Default::default();
         assert_eq!(node_summary(Some(&status))[3].1, UNKNOWN, "an older API");
         let peer_count = status.nodes.peers.len();
-        assert_eq!(rows[0].1, peer_count.to_string());
+        // The fixture: one node serving layers and one more connected.
+        assert_eq!(status.nodes.connected, 2);
+        assert_eq!(rows[0].1, "2 (1 sirven capas)");
+        status.nodes.connected = peer_count as u32;
+        assert_eq!(node_summary(Some(&status))[0].1, peer_count.to_string());
+        status.nodes.connected = 0;
+        assert_eq!(
+            node_summary(Some(&status))[0].1,
+            peer_count.to_string(),
+            "a node of an earlier version does not say"
+        );
         assert_eq!(rows[1].1, "1234");
         assert_eq!(rows[2].1, status.nodes.local.device);
         let summary = network_view(&status).summary;
-        let peer_text = if peer_count == 1 {
-            "1 par".to_string()
-        } else {
-            format!("{peer_count} pares")
-        };
-        assert!(summary.contains(&peer_text), "{summary}");
         assert!(
-            summary.contains(&tr_n("{} node", "{} nodes", (peer_count + 1) as u64)),
+            summary.starts_with(&format!(
+                "{peer_count} conectados, {peer_count} sirven capas"
+            )),
             "{summary}"
         );
         let none: Vec<_> = node_summary(None).into_iter().map(|r| r.1).collect();
         assert_eq!(none, ["—", "—", "—", "—"]);
+    }
+
+    #[test]
+    fn the_network_lists_the_connected_nodes_that_serve_no_layers() {
+        let status = fixture();
+        let view = network_view(&status);
+        // This PC, the node with layers, and the connected one without.
+        assert_eq!(
+            view.peers.len(),
+            1 + status.nodes.peers.len() + status.nodes.idle.len()
+        );
+        let idle = view.peers.last().unwrap();
+        assert_eq!(idle.peer, "12D3KooWIdlePeerWithoutLayers");
+        assert_eq!(idle.short, short_peer(&idle.peer));
+        assert_eq!(
+            (idle.serving.as_str(), idle.latency.as_str()),
+            ("sin capas", "41 ms")
+        );
+        // The summary counts the same as the foot: both from `connected`.
+        assert!(
+            view.summary.starts_with("2 conectados, 1 sirven capas"),
+            "{}",
+            view.summary
+        );
+        assert_eq!(node_summary(Some(&status))[0].1, "2 (1 sirven capas)");
     }
 
     #[test]
@@ -2163,5 +2430,252 @@ mod tests {
     fn kinds_have_names() {
         assert_eq!(kind_name("vscode"), "VS Code");
         assert_eq!(kind_name("whatever"), "Otro cliente");
+    }
+
+    #[test]
+    fn chat_model_options_show_ready_download_disk_and_unavailable_states() {
+        let mut library = library_fixture();
+        // ready on this PC
+        library.models[0].status = "listo".into();
+        library.models[0].downloading = false;
+        // downloading / missing size
+        let small = library
+            .models
+            .iter_mut()
+            .find(|m| m.id == "qwen3.5-0.8b")
+            .unwrap();
+        small.downloading = true;
+        small.downloaded.bytes = 0;
+        small.total.bytes = 1 << 30;
+        small.percent = 0.0;
+        // on disk, imported when used
+        let mini = library
+            .models
+            .iter_mut()
+            .find(|m| m.id == "qwen3-0.6b")
+            .unwrap();
+        mini.status = "en disco".into();
+        mini.downloading = false;
+        // unavailable: does not fit and network does not serve it
+        let hy = library.models.iter_mut().find(|m| m.id == "hy3").unwrap();
+        hy.status = "no disponible".into();
+        hy.needs_network = true;
+        hy.nodes = 0;
+        hy.lacking = vec!["model.gguf".into()];
+        // served by nodes (client ready)
+        let q4 = library
+            .models
+            .iter_mut()
+            .find(|m| m.id == "qwen3-4b")
+            .unwrap();
+        q4.status = "cliente".into();
+        q4.nodes = 2;
+
+        let mut status = Status::default();
+        status.model.chosen = Some("qwen3-4b".into());
+
+        let options = chat_model_options(Some(&library), Some(&status), None);
+        assert_eq!(options[0].id, "auto");
+        assert_eq!(options[0].label, "Auto (elige: qwen3-4b)");
+        let labels: Vec<&str> = options[1..].iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Qwen3-4B · Listo como cliente: lo sirven 2 nodos",
+                "Qwen3.5-0.8B · Descargando 0 %",
+                "Hy3 · No cabe y la red no lo sirve",
+                "Qwen3-0.6B · En disco, se importa al usarlo",
+            ]
+        );
+        // The state is the very text the Models screen shows for the model.
+        for (option, model) in options[1..].iter().zip(&library.models) {
+            if model.status != "no disponible" {
+                assert!(option.label.ends_with(&catalogue_row(model, false).state));
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_model_that_fits_is_offered_with_its_size() {
+        let mut library = library_fixture();
+        let model = &mut library.models[0];
+        model.status = "no disponible".into();
+        model.downloading = false;
+        model.needs_network = false;
+        model.total.bytes = 2 << 30;
+        assert_eq!(
+            chat_model_label(model),
+            format!(
+                "{} · Sin descargar: se bajan 2,0 GiB",
+                model_name(&model.label)
+            )
+        );
+        let id = library.models[0].id.clone();
+        assert_eq!(
+            chat_model_step(Some(&library), &id),
+            ChatModelStep::Download
+        );
+    }
+
+    /// The library's first model with the given state.
+    fn with_state(status: &str, selected: bool, nodes: usize) -> (Library, String) {
+        let mut library = library_fixture();
+        let model = &mut library.models[0];
+        model.status = status.into();
+        model.selected = selected;
+        model.nodes = nodes;
+        model.downloading = false;
+        model.needs_network = false;
+        let id = model.id.clone();
+        (library, id)
+    }
+
+    #[test]
+    fn each_row_says_whether_the_network_can_serve_the_model() {
+        let (mut library, _) = with_state("listo", false, 0);
+        let fit = |offered: u64, needed: u64| {
+            serde_json::from_value(serde_json::json!({
+                "offered": {"bytes": offered << 30},
+                "needed": {"bytes": needed << 30},
+            }))
+            .unwrap()
+        };
+        let model = &mut library.models[0];
+        let name = model_name(&model.label).to_string();
+        let state = model_state(model).0;
+        // Without the node's account the row is as it was.
+        assert_eq!(chat_model_label(model), format!("{name} · {state}"));
+        model.network_fit = Some(fit(24, 17));
+        assert_eq!(
+            chat_model_label(model),
+            format!("{name} · {state} · La red puede servirlo (ofrece 24,0 de 17,0 GiB)")
+        );
+        model.network_fit = Some(fit(9, 17));
+        assert_eq!(
+            chat_model_label(model),
+            format!(
+                "{name} · {state} · La red no llega (ofrece 9,0 de 17,0 GiB): solo funcionará aquí"
+            )
+        );
+        model.needs_network = true;
+        assert_eq!(
+            chat_model_label(model),
+            format!(
+                "{name} · {state} · La red no llega (ofrece 9,0 de 17,0 GiB): la pregunta espera a que se unan más nodos"
+            )
+        );
+    }
+
+    #[test]
+    fn a_model_is_ready_when_this_pc_or_the_node_can_take_it() {
+        // (status, selected, nodes, ready)
+        for (status, selected, nodes, ready) in [
+            ("listo", false, 0, true),
+            // On disk: the node imports it once it chose it, so the wait ends then.
+            ("en disco", false, 0, false),
+            ("en disco", true, 0, true),
+            // A client with nodes is ready; without them the node's choice settles it.
+            ("cliente", false, 2, true),
+            ("cliente", false, 0, false),
+            ("cliente", true, 0, true),
+            ("parcial", true, 0, false),
+            ("no disponible", false, 0, false),
+        ] {
+            let (library, id) = with_state(status, selected, nodes);
+            assert_eq!(
+                chat_model_ready(Some(&library), &id),
+                ready,
+                "{status} selected={selected} nodes={nodes}"
+            );
+        }
+        let (library, _) = with_state("listo", false, 0);
+        assert!(chat_model_ready(Some(&library), "auto"));
+        assert!(chat_model_ready(None, "qwen3-4b"));
+    }
+
+    #[test]
+    fn choosing_a_model_orders_what_its_state_needs() {
+        // (status, selected, nodes, step)
+        for (status, selected, nodes, step) in [
+            ("listo", false, 0, ChatModelStep::Choose),
+            ("listo", true, 0, ChatModelStep::Nothing),
+            // On disk or without nodes the node is told to choose it, which imports it.
+            ("en disco", false, 0, ChatModelStep::Choose),
+            ("cliente", false, 0, ChatModelStep::Choose),
+            ("parcial", false, 0, ChatModelStep::Download),
+            ("no disponible", false, 0, ChatModelStep::Download),
+        ] {
+            let (library, id) = with_state(status, selected, nodes);
+            assert_eq!(
+                chat_model_step(Some(&library), &id),
+                step,
+                "{status} selected={selected}"
+            );
+        }
+        // Downloading: nothing more to order.
+        let (mut library, id) = with_state("parcial", false, 0);
+        library.models[0].downloading = true;
+        assert_eq!(chat_model_step(Some(&library), &id), ChatModelStep::Nothing);
+        // Does not fit and nobody serves it: warn, do not download.
+        let (mut library, id) = with_state("no disponible", false, 0);
+        library.models[0].needs_network = true;
+        assert_eq!(
+            chat_model_step(Some(&library), &id),
+            ChatModelStep::Unavailable
+        );
+        assert!(chat_model_ready(Some(&library), &id), "it does not wait");
+        // With a node that serves it, it is a download like any other.
+        library.models[0].nodes = 1;
+        assert_eq!(
+            chat_model_step(Some(&library), &id),
+            ChatModelStep::Download
+        );
+        assert_eq!(chat_model_step(None, &id), ChatModelStep::Nothing);
+        // A model that is not ready, or cannot be had, still has orders; a ready one has none.
+        assert!(chat_needs_orders(Some(&library), &id));
+        let (ready, id) = with_state("listo", true, 0);
+        assert!(!chat_needs_orders(Some(&ready), &id));
+        let (disk, id) = with_state("en disco", false, 0);
+        assert!(chat_needs_orders(Some(&disk), &id));
+        assert!(!chat_needs_orders(None, &id));
+        // Orders again only for a waiting question (or to warn); never for a chat nobody asks.
+        assert!(chat_orders_due(Some(&disk), &id, true));
+        assert!(!chat_orders_due(Some(&disk), &id, false));
+        let (mut gone, id) = with_state("no disponible", false, 0);
+        gone.models[0].needs_network = true;
+        assert!(chat_orders_due(Some(&gone), &id, false));
+        assert!(!chat_orders_due(Some(&ready), &id, true));
+    }
+
+    #[test]
+    fn the_model_search_ignores_case_and_keeps_the_order() {
+        let option = |id: &str, label: &str| ChatModelOption {
+            id: id.into(),
+            label: label.into(),
+        };
+        let options = [
+            option("auto", "Auto (elige: qwen3-4b)"),
+            option("qwen3-4b", "Qwen3-4B · Listo como cliente"),
+            option("hy3", "Hy3 · No cabe y la red no lo sirve"),
+            option("qwen3-14b", "Qwen3-14B · En disco, se importa al usarlo"),
+        ];
+        assert_eq!(filter_chat_models(&options, ""), [0, 1, 2, 3]);
+        assert_eq!(filter_chat_models(&options, "  QWEN3 "), [0, 1, 3]);
+        assert_eq!(filter_chat_models(&options, "14b"), [3]);
+        assert_eq!(filter_chat_models(&options, "en disco"), [3]);
+        assert_eq!(filter_chat_models(&options, "nada"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn the_wait_says_what_the_model_is_doing() {
+        let (mut library, id) = with_state("parcial", false, 0);
+        library.models[0].downloading = true;
+        library.models[0].percent = 41.6;
+        assert_eq!(prepare_progress(Some(&library), &id), "Descargando 42 %");
+        library.models[0].downloading = false;
+        library.models[0].status = "en disco".into();
+        assert_eq!(prepare_progress(Some(&library), &id), "Importando modelo…");
+        library.models[0].status = "cliente".into();
+        assert_eq!(prepare_progress(Some(&library), &id), "Repartiendo capas…");
     }
 }

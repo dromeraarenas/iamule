@@ -27,7 +27,7 @@ use crate::memory;
 use crate::models::{self, ModelId};
 use crate::models_dir::{self, ModelsDir};
 use crate::node::{self, CacheStatus};
-use crate::peers::{read_status_json, status_json_file};
+use crate::peers::{PeerTable, read_status_json, status_json_file};
 use crate::store::{self, PieceStore};
 use crate::ui_network::{self, Holder, NetworkModel, Vote};
 use crate::unix_now;
@@ -189,6 +189,29 @@ impl Versions {
 pub struct ModelState {
     pub chosen: Option<String>,
     pub ladder: Vec<LadderEntry>,
+    /// What the nodes offer each catalogue model against what it needs.
+    #[serde(default)]
+    pub fits: Vec<NetworkFit>,
+}
+
+/// Whether the network can serve a model with the memory its nodes offer: the piece bytes
+/// the accepting nodes offer (the sum the ladder counts) against what the model needs with
+/// the keep margin ([`LADDER_MARGIN`]) and its reserve, the same as Auto's ladder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkFit {
+    pub id: String,
+    pub offered: Memory,
+    pub needed: Memory,
+}
+
+/// The offer for `model` against its need, from the peer table (the rule of `rung_offers`).
+pub(crate) fn network_fit(table: &PeerTable, model: ModelId) -> NetworkFit {
+    let (ladder, rung, offers) = crate::api::rung_offers(table, model);
+    NetworkFit {
+        id: model.to_string(),
+        offered: Memory::of(ladder.offered(&offers, rung)),
+        needed: Memory::of(ladder.needed(rung, LADDER_MARGIN).ceil() as u64),
+    }
 }
 
 /// A rung: the pieces the nodes serve and the reserve to coordinate. The two
@@ -224,7 +247,28 @@ pub(crate) fn ladder_entries(ladder: &Ladder) -> Vec<LadderEntry> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Nodes {
     pub local: NodeStatus,
+    /// The nodes that serve layers (the ones with rows in `peers`).
     pub peers: Vec<NodeStatus>,
+    /// Nodes connected now, whether or not they serve layers, without this machine's
+    /// other process (the api next to the serve node).
+    #[serde(default)]
+    pub connected: u32,
+    /// The connected nodes that are not in `peers` (they have said nothing of what they hold
+    /// yet, or hold nothing): the same table as `connected`, so the two counts agree.
+    #[serde(default)]
+    pub idle: Vec<ConnectedPeer>,
+}
+
+/// A node connected to this one that serves no layers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConnectedPeer {
+    /// Public PeerId.
+    pub peer: String,
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
+    /// `direct`, `hole-punched` or `relay-only`.
+    #[serde(default)]
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -780,6 +824,7 @@ pub(crate) fn snapshot(
     let (own_gpu, own_gpu_trunk) = table.own_gpu();
     let mut local_layers = Vec::new();
     let mut served_layers = 0usize;
+    let connected_now = connected_peers(&table, is_mine);
     let mut peers = Vec::new();
     let mut holders = Vec::new();
     let mut local_micros = 0;
@@ -818,6 +863,10 @@ pub(crate) fn snapshot(
         });
     }
     peers.sort_by(|a, b| a.peer.cmp(&b.peer));
+    let connected = connected_now.len() as u32;
+    let idle = (connected_now.into_iter())
+        .filter(|node| peers.iter().all(|listed| listed.peer != node.peer))
+        .collect();
     let network = ui_network::network_models(&holders, ui_network::known_models());
     let rungs: Vec<String> = ladder
         .rungs
@@ -825,6 +874,10 @@ pub(crate) fn snapshot(
         .map(|rung| rung.id.to_string())
         .collect();
     let votes = ui_network::votes(&holders, &rungs);
+    let fits = (catalogue::entries().iter())
+        .filter_map(|entry| entry.model)
+        .map(|model| network_fit(&table, model))
+        .collect();
     drop(table);
 
     let node = node_json.as_ref().and_then(node_counters);
@@ -849,6 +902,7 @@ pub(crate) fn snapshot(
         model: ModelState {
             chosen,
             ladder: ladder_entries(ladder),
+            fits,
         },
         nodes: Nodes {
             local: NodeStatus {
@@ -863,6 +917,8 @@ pub(crate) fn snapshot(
                 layer_micros: local_micros,
             },
             peers,
+            connected,
+            idle,
         },
         models,
         downloads,
@@ -874,6 +930,22 @@ pub(crate) fn snapshot(
         votes,
         importing: Importing::of(ladder.ids()),
     }
+}
+
+/// The nodes connected to this one, serving layers or not, minus the ones that are
+/// this machine's own (`is_mine`): the table lists every link, this node's own
+/// entry apart.
+fn connected_peers(table: &PeerTable, is_mine: impl Fn(&str) -> bool) -> Vec<ConnectedPeer> {
+    let mut others: Vec<_> = (table.peers())
+        .filter(|(peer, _)| !is_mine(&peer.to_string()))
+        .map(|(peer, entry)| ConnectedPeer {
+            peer: peer.to_string(),
+            rtt_ms: entry.rtt.map(|rtt| rtt.as_secs_f64() * 1e3),
+            link: Some(table.link(peer).to_string()),
+        })
+        .collect();
+    others.sort_by(|a, b| a.peer.cmp(&b.peer));
+    others
 }
 
 /// The small draft has no pieces and no rung: it is a GGUF downloaded whole,
@@ -962,6 +1034,10 @@ pub struct ModelView {
     /// another model.
     #[serde(default)]
     pub deletable: bool,
+    /// What the nodes offer it against what it needs (see [`NetworkFit`]); `null` for the
+    /// draft and for an API that does not say.
+    #[serde(default)]
+    pub network_fit: Option<NetworkFit>,
 }
 
 /// The three network rungs, the small draft and the test MoE.
@@ -1251,6 +1327,7 @@ pub fn model_views_at(status: &Status, selected: &str, dirs: &[PathBuf]) -> Vec<
                         && (dirs.iter().zip(&names))
                             .any(|(dir, names)| !library::removable_among(dir, names, m).is_empty())
                 }),
+                network_fit: status.model.fits.iter().find(|fit| fit.id == id).cloned(),
                 id: id.to_string(),
                 label: item.label.clone(),
                 role,
@@ -1270,6 +1347,7 @@ pub fn offline_status() -> Status {
         model: ModelState {
             chosen: None,
             ladder: ladder_entries(Ladder::builtin()),
+            fits: Vec::new(),
         },
         nodes: Nodes {
             local: NodeStatus {
@@ -1284,6 +1362,8 @@ pub fn offline_status() -> Status {
                 layer_micros: 0,
             },
             peers: Vec::new(),
+            connected: 0,
+            idle: Vec::new(),
         },
         models: Vec::new(),
         downloads: Downloads {
@@ -1378,7 +1458,6 @@ mod tests {
     use axum::http::HeaderValue;
     use iamule_net::{Holdings, NetEvent, PeerId};
 
-    use crate::peers::PeerTable;
     use clap::ValueEnum;
 
     #[test]
@@ -1480,6 +1559,13 @@ mod tests {
             link: Some("relay-only".into()),
             layer_micros: 3000,
         });
+        // The peer that serves and one more that holds nothing.
+        status.nodes.connected = 2;
+        status.nodes.idle = vec![ConnectedPeer {
+            peer: "12D3KooWIdlePeerWithoutLayers".into(),
+            rtt_ms: Some(41.0),
+            link: Some("direct".into()),
+        }];
         status.nodes.local.layer_micros = 1000;
         status.network = ui_network::network_models(&holders, &known);
         status.votes = ui_network::votes(&holders, &rungs);
@@ -1846,6 +1932,42 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_network_offers_nothing_against_what_each_model_needs() {
+        let table = PeerTable::new();
+        for id in [ModelId::Qwen3_4b, ModelId::Qwen3_14b] {
+            let fit = network_fit(&table, id);
+            assert_eq!(fit.id, id.to_string());
+            assert_eq!(fit.offered.bytes, 0);
+            // At least the model's pieces with the keep margin.
+            let rung = crate::ladder::Rung::builtin(id);
+            let margin = rung.need as f64 * LADDER_MARGIN;
+            assert!(fit.needed.bytes as f64 >= margin, "{fit:?}");
+        }
+    }
+
+    #[test]
+    fn the_library_shows_what_the_network_offers_each_model() {
+        let mut status = status_of_16_gib();
+        let fit = NetworkFit {
+            id: "qwen3-4b".into(),
+            offered: Memory::of(24 << 30),
+            needed: Memory::of(17 << 30),
+        };
+        status.model.fits = vec![fit.clone()];
+        let views = model_views_at(&status, "", &[]);
+        let of = |id: &str| {
+            views
+                .iter()
+                .find(|v| v.id == id)
+                .unwrap()
+                .network_fit
+                .clone()
+        };
+        assert_eq!(of("qwen3-4b"), Some(fit));
+        assert_eq!(of("qwen3-14b"), None);
+    }
+
+    #[test]
     fn a_model_without_anything_is_missing_and_a_whole_file_is_complete() {
         let held = holding(
             false,
@@ -1916,6 +2038,7 @@ mod tests {
             model: ModelState {
                 chosen: Some("qwen3-4b".into()),
                 ladder: ladder_entries(Ladder::builtin()),
+                fits: Vec::new(),
             },
             nodes: Nodes {
                 local: NodeStatus {
@@ -1936,6 +2059,8 @@ mod tests {
                     layer_micros: 0,
                 },
                 peers: Vec::new(),
+                connected: 0,
+                idle: Vec::new(),
             },
             models,
             downloads: Downloads {
@@ -2225,6 +2350,33 @@ mod tests {
         };
         assert!(note_with_ram(15).starts_with("needs the network:"));
         assert!(note_with_ram(512).starts_with("chosen by hand:"));
+    }
+
+    #[test]
+    fn connected_counts_links_that_serve_nothing_but_not_this_machines_own_node() {
+        let (mine, other, bootstrap) = (PeerId::random(), PeerId::random(), PeerId::random());
+        let mut table = PeerTable::new();
+        for peer in [mine, other, bootstrap] {
+            table.apply(&NetEvent::PeerInfo {
+                peer,
+                holdings: None,
+                addrs: Vec::new(),
+            });
+        }
+        let mine = mine.to_string();
+        let others = connected_peers(&table, |peer| peer == mine);
+        assert_eq!(others.len(), 2);
+        assert!(others.iter().all(|node| node.peer != mine));
+        assert_eq!(connected_peers(&table, |_| false).len(), 3);
+        assert!(connected_peers(&PeerTable::new(), |_| false).is_empty());
+    }
+
+    #[test]
+    fn a_status_of_an_earlier_node_reads_without_connected() {
+        let mut json = serde_json::to_value(status_with(Vec::new(), 1 << 30)).unwrap();
+        json["nodes"].as_object_mut().unwrap().remove("connected");
+        let old: Status = serde_json::from_value(json).unwrap();
+        assert_eq!(old.nodes.connected, 0);
     }
 
     #[test]

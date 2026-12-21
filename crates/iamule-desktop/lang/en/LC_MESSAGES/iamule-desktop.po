@@ -1026,18 +1026,6 @@ msgid "System"
 msgstr "System"
 
 msgctxt "rust"
-msgid "{} node"
-msgid_plural "{} nodes"
-msgstr[0] "{} node"
-msgstr[1] "{} nodes"
-
-msgctxt "rust"
-msgid "{} peer"
-msgid_plural "{} peers"
-msgstr[0] "{} peer"
-msgstr[1] "{} peers"
-
-msgctxt "rust"
 msgid "{} request"
 msgid_plural "{} requests"
 msgstr[0] "{} request"
@@ -1048,6 +1036,16 @@ msgid "{} peer connected"
 msgid_plural "{} peers connected"
 msgstr[0] "{} peer connected"
 msgstr[1] "{} peers connected"
+
+msgctxt "rust"
+msgid "Connected to {} node (none serves layers)"
+msgid_plural "Connected to {} nodes (none serves layers)"
+msgstr[0] "Connected to {} node (none serves layers)"
+msgstr[1] "Connected to {} nodes (none serves layers)"
+
+msgctxt "rust"
+msgid "{} ({} serving layers)"
+msgstr "{} ({} serving layers)"
 
 msgctxt "rust"
 msgid "Network"
@@ -1346,3 +1344,60 @@ msgid "{} piece"
 msgid_plural "{} pieces"
 msgstr[0] "{} piece"
 msgstr[1] "{} pieces"
+
+msgctxt "rust"
+msgid "Auto"
+msgstr "Auto"
+
+msgctxt "rust"
+msgid "Auto (picks: {})"
+msgstr "Auto (picks: {})"
+
+msgctxt "rust"
+msgid "Does not fit and the network does not serve it"
+msgstr "Does not fit and the network does not serve it"
+
+msgctxt "rust"
+msgid "Not downloaded: {} to download"
+msgstr "Not downloaded: {} to download"
+
+msgctxt "rust"
+msgid "Preparing the model…"
+msgstr "Preparing the model…"
+
+msgctxt "rust"
+msgid "Importing the model…"
+msgstr "Importing the model…"
+
+msgctxt "rust"
+msgid "Spreading the layers…"
+msgstr "Spreading the layers…"
+
+msgid "See downloads"
+msgstr "See downloads"
+
+msgid "Waiting to send: {}"
+msgstr "Waiting to send: {}"
+
+msgid "Search models"
+msgstr "Search models"
+
+msgctxt "rust"
+msgid "The network can serve it (offers {} of {})"
+msgstr "The network can serve it (offers {} of {})"
+
+msgctxt "rust"
+msgid "The network falls short (offers {} of {}): it waits for more nodes"
+msgstr "The network falls short (offers {} of {}): it waits for more nodes"
+
+msgctxt "rust"
+msgid "The network falls short (offers {} of {}): it runs only here"
+msgstr "The network falls short (offers {} of {}): it runs only here"
+
+msgctxt "rust"
+msgid "{} connected, {} serve layers"
+msgstr "{} connected, {} serve layers"
+
+msgctxt "rust"
+msgid "no layers"
+msgstr "no layers"

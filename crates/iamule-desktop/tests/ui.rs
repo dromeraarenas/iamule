@@ -484,8 +484,14 @@ fn the_network_page_lists_the_peers_of_the_fixture() {
     let window = window();
     let models = attach(&window);
     models.apply(&window, &fixture());
-    assert_eq!(window.get_peers().row_count(), 2);
+    // This PC, the node that serves layers, and the one connected that serves none.
+    assert_eq!(window.get_peers().row_count(), 3);
     assert_eq!(window.get_peers().row_data(1).unwrap().link, "Por relé");
+    let idle = window.get_peers().row_data(2).unwrap();
+    assert_eq!(
+        (idle.serving.as_str(), idle.link.as_str()),
+        ("sin capas", "Directa")
+    );
     assert_eq!(window.get_peers().row_data(0).unwrap().link, "Este PC");
     assert_eq!(window.get_data_state(), "");
 }
@@ -541,7 +547,7 @@ fn the_last_good_rows_stay_when_the_api_stops_answering() {
     let models = attach(&window);
     models.apply(&window, &fixture());
     models.show(&window, &Fetch::Starting);
-    assert_eq!(window.get_peers().row_count(), 2);
+    assert_eq!(window.get_peers().row_count(), 3);
     assert_eq!(window.get_data_state(), "Arrancando…");
 }
 
@@ -870,7 +876,7 @@ fn home_shown(session: &ChatSession) -> (AppWindow, Models) {
     let window = window();
     let models = attach(&window);
     window.set_page(Page::Home);
-    models.show_chat(&window, session, Some(&fixture()), NOW);
+    models.show_chat(&window, session, Some(&fixture()), None, NOW);
     models.show_summary(Some(&fixture()));
     show(&models, &window, &agents_fixture());
     (window, models)
@@ -891,7 +897,7 @@ fn a_working_agent_shows_for_how_long() {
     let (_dir, session) = session_answered();
     let window = window();
     let models = attach(&window);
-    models.show_chat(&window, &session, None, NOW);
+    models.show_chat(&window, &session, None, None, NOW);
     // 1765000000 is 3 minutes after the busy agent of the fixture started.
     models.show_agents(
         &window,
@@ -1020,7 +1026,7 @@ fn every_message_has_a_copy_button_and_the_chat_one_copies_it_all() {
 
     let store = ChatStore::beside(&dir.path().join("other.key"));
     let empty = spanish_session(store);
-    models.show_chat(&window, &empty, Some(&fixture()), NOW);
+    models.show_chat(&window, &empty, Some(&fixture()), None, NOW);
     assert!(missing(&window, "Copiar chat"));
 }
 
@@ -1195,7 +1201,7 @@ fn the_chat_model_selector_offers_auto_and_the_network_models() {
         .iter()
         .map(|o| o.to_string())
         .collect();
-    assert_eq!(options[0], "Auto");
+    assert!(options[0].starts_with("Auto"), "{options:?}");
     assert!(options.len() > 1, "{options:?}");
     assert_eq!(window.get_chat_model_index(), 0);
     find(&window, "Modelo del chat");
@@ -1322,10 +1328,10 @@ fn a_growing_answer_keeps_the_rows_before_it() {
     let window = window();
     let models = attach(&window);
     session.on_event(g, Event::Text("Mad".into()), 1_765_000_001);
-    models.show_chat(&window, &session, None, NOW);
+    models.show_chat(&window, &session, None, None, NOW);
     assert_eq!(window.get_chat_messages().row_count(), 2);
     session.on_event(g, Event::Text("rid".into()), 1_765_000_001);
-    models.show_chat(&window, &session, None, NOW);
+    models.show_chat(&window, &session, None, None, NOW);
     let texts: Vec<String> = window
         .get_chat_messages()
         .iter()
@@ -1665,6 +1671,179 @@ fn without_data_the_page_says_so_and_keeps_the_disk_summary() {
     find(&window, &no_data());
     click(&window, "En disco");
     find(&window, &no_data());
+}
+
+#[test]
+fn chat_model_selector_shows_status_and_download_link() {
+    let (_dir, session) = session_answered();
+    let window = window();
+    let models = attach(&window);
+    window.set_page(Page::Home);
+    models.show_chat(
+        &window,
+        &session,
+        Some(&fixture()),
+        Some(&library_fixture()),
+        NOW,
+    );
+    let options: Vec<String> = window
+        .get_chat_model_options()
+        .iter()
+        .map(|o| o.to_string())
+        .collect();
+    let library = library_fixture();
+    assert_eq!(options.len(), library.models.len() + 1, "{options:?}");
+    assert!(options[0].starts_with("Auto"), "{options:?}");
+    // Every catalogue model carries its state after the name.
+    assert!(
+        options[1..].iter().all(|o| o.contains(" · ")),
+        "{options:?}"
+    );
+    assert_eq!(window.get_chat_model_index(), 0);
+}
+
+#[test]
+fn chat_model_selector_resolves_rows_by_position_and_links_to_downloads() {
+    let (_dir, mut session) = session_answered();
+    let window = window();
+    let models = attach(&window);
+    window.set_page(Page::Home);
+    let library = library_fixture();
+    models.show_chat(&window, &session, Some(&fixture()), Some(&library), NOW);
+
+    // Row 0 is Auto and every other row is the catalogue model in the same position,
+    // whatever its label says about its state.
+    assert_eq!(models.chat_model_id(0), "auto");
+    for (row, model) in library.models.iter().enumerate() {
+        assert_eq!(models.chat_model_id(row as i32 + 1), model.id);
+    }
+    assert_eq!(models.chat_model_id(-1), "auto");
+    assert_eq!(models.chat_model_id(999), "auto");
+
+    // Nothing is being waited for: no action line and no link.
+    assert!(missing(&window, "Ver descargas"));
+
+    // Waiting for the chosen model shows what happens, apart from the notice, and a link.
+    session.set_waiting_notice("Descargando 40 %");
+    models.show_chat(&window, &session, Some(&fixture()), Some(&library), NOW);
+    assert!(window.get_chat_action().contains("40 %"));
+    assert_eq!(window.get_chat_notice(), "");
+    click(&window, "Ver descargas");
+    assert_eq!(window.get_page(), Page::Downloads);
+}
+
+#[test]
+fn the_chat_model_picker_filters_by_name_and_chooses_by_position() {
+    let (_dir, session) = session_answered();
+    let window = window();
+    let models = Rc::new(attach(&window));
+    window.set_page(Page::Home);
+    window.on_chat_model_query({
+        let models = models.clone();
+        move |query| models.search_chat_models(&query)
+    });
+    let chosen = counter();
+    let last = Rc::new(Cell::new(-1));
+    window.on_chat_model_chosen({
+        let (chosen, last) = (chosen.clone(), last.clone());
+        move |index| {
+            chosen.set(chosen.get() + 1);
+            last.set(index);
+        }
+    });
+    let library = library_fixture();
+    models.show_chat(&window, &session, Some(&fixture()), Some(&library), NOW);
+    let labels: Vec<String> = window
+        .get_chat_model_options()
+        .iter()
+        .map(|o| o.to_string())
+        .collect();
+    // Closed: no list.
+    assert!(missing(&window, &labels[1]));
+    // Open: Auto first and every model with its state.
+    click(&window, "Modelo del chat");
+    assert!(labels.iter().all(|label| has(&window, label)), "{labels:?}");
+    assert_eq!(window.get_chat_model_rows().row_data(0).unwrap().index, 0);
+    // Typing narrows it, whatever the case.
+    let target = library.models[0].label.to_uppercase();
+    models.search_chat_models(&target);
+    let rows = window.get_chat_model_rows();
+    assert!(rows.row_count() >= 1 && rows.row_count() < labels.len());
+    assert!(has(&window, &labels[1]));
+    let other = labels
+        .iter()
+        .find(|label| !label.to_lowercase().contains(&target.to_lowercase()))
+        .expect("a model that does not match");
+    assert!(missing(&window, other));
+    // Choosing a row sends its place in the full list.
+    let row = (0..rows.row_count())
+        .map(|i| rows.row_data(i).unwrap())
+        .find(|row| row.index == 1)
+        .expect("the first catalogue model matches");
+    click(&window, &row.label);
+    assert_eq!(chosen.get(), 1);
+    assert_eq!(models.chat_model_id(last.get()), library.models[0].id);
+    // Chosen: the list closes.
+    assert!(missing(&window, &row.label));
+}
+
+#[test]
+fn the_chat_model_picker_closes_without_choosing() {
+    let (_dir, session) = session_answered();
+    let window = window();
+    let models = Rc::new(attach(&window));
+    window.set_page(Page::Home);
+    window.on_chat_model_query({
+        let models = models.clone();
+        move |query| models.search_chat_models(&query)
+    });
+    let chosen = counter();
+    window.on_chat_model_chosen({
+        let chosen = chosen.clone();
+        move |_| chosen.set(chosen.get() + 1)
+    });
+    let library = library_fixture();
+    models.show_chat(&window, &session, Some(&fixture()), Some(&library), NOW);
+    let model = window
+        .get_chat_model_options()
+        .row_data(1)
+        .unwrap()
+        .to_string();
+    // Enter with nothing typed only closes: the chat keeps its model.
+    click(&window, "Modelo del chat");
+    assert!(has(&window, &model));
+    press(&window, "\n");
+    assert!(missing(&window, &model));
+    // Esc closes it too.
+    click(&window, "Modelo del chat");
+    press(&window, slint::platform::Key::Escape);
+    assert!(missing(&window, &model));
+    // Another chat on screen closes it.
+    click(&window, "Modelo del chat");
+    window.set_selected_chat("42".into());
+    // `changed` callbacks run when the event loop next evaluates.
+    slint::platform::update_timers_and_animations();
+    assert!(missing(&window, &model));
+    assert_eq!(chosen.get(), 0);
+}
+
+#[test]
+fn the_question_waiting_for_the_model_is_shown_as_pending() {
+    let (_dir, mut session) = session_answered();
+    let window = window();
+    let models = attach(&window);
+    window.set_page(Page::Home);
+    let library = library_fixture();
+    session.set_model(Some(library.models[0].id.clone()));
+    assert!(session.queue_send("hola"));
+    models.show_chat(&window, &session, Some(&fixture()), Some(&library), NOW);
+    assert_eq!(window.get_chat_pending(), "hola");
+    find(&window, "Pendiente de enviar: hola");
+    // Dropped (another model): gone from the transcript and given back to the field.
+    session.set_model(None);
+    assert_eq!(session.take_discarded().as_deref(), Some("hola"));
+    models.show_chat(&window, &session, Some(&fixture()), Some(&library), NOW);
+    assert_eq!(window.get_chat_pending(), "");
 }
 
 /// A window whose updater offers `version` (the switch on).

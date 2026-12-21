@@ -23,6 +23,14 @@ pub struct DownloadState {
     pub error: Option<String>,
 }
 
+/// What the network offers a model against what it needs (the node's own account).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct NetworkFit {
+    pub offered: Memory,
+    pub needed: Memory,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct LibraryModel {
@@ -51,4 +59,6 @@ pub struct LibraryModel {
     pub memory: Memory,
     pub downloading: bool,
     pub deletable: bool,
+    /// What the nodes offer it against what it needs; `None` for the draft or an old API.
+    pub network_fit: Option<NetworkFit>,
 }
