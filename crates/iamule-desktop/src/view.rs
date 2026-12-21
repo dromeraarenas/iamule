@@ -702,6 +702,7 @@ fn purpose_text(row: &downloads::Row) -> String {
         "serving" => fill(&tr("Layers this node serves ({})"), &[&row.detail]),
         "draft" => tr("Draft model"),
         "libraries" => tr("GPU libraries"),
+        "adopted" => tr("Already on this PC"),
         other => other.to_string(),
     }
 }
@@ -711,7 +712,7 @@ fn origin_text(row: &downloads::Row) -> String {
         "hugging_face" => tr("Hugging Face"),
         "mirror" => fill(&tr("Mirror ({})"), &[&row.host]),
         "peers" => tr("Other nodes of the network"),
-        "local_copy" => tr("Local copy on this PC"),
+        "local_copy" => tr("Local copy on this PC: it does not use the internet"),
         other => other.to_string(),
     }
 }
@@ -719,6 +720,7 @@ fn origin_text(row: &downloads::Row) -> String {
 fn state_text(row: &downloads::Row) -> String {
     match row.state.as_str() {
         "queued" => tr("Queued"),
+        "downloading" if row.kind == "import" => tr("Importing"),
         "downloading" if row.attempt > 1 => fill(&tr("Downloading (attempt {})"), &[&row.attempt]),
         "downloading" => tr("Downloading"),
         "verifying" => tr("Verifying"),
@@ -729,7 +731,8 @@ fn state_text(row: &downloads::Row) -> String {
 }
 
 /// Why something stopped, in a sentence; a reason this app does not know is the generic one.
-fn reason_text(reason: &str, http_status: Option<u16>, attempts: u32) -> String {
+/// `by` is the process that ran it: its log is the one with the details.
+fn reason_text(reason: &str, http_status: Option<u16>, attempts: u32, by: &str) -> String {
     match (reason, http_status) {
         ("no_network", _) => tr("No connection: the server could not be reached."),
         ("server", Some(code)) => fill(&tr("The server answered {}."), &[&code]),
@@ -740,13 +743,20 @@ fn reason_text(reason: &str, http_status: Option<u16>, attempts: u32) -> String 
         ("not_allowed", _) => tr("This node is set not to download."),
         ("restarted", _) => tr("Interrupted: IAMule was closed while it ran."),
         ("node_stopped", _) => tr("The node is not running."),
+        _ if by == "api" => tr("It failed; the API's log has the details."),
         _ => tr("It failed; the node's log has the details."),
     }
 }
 
 fn stop_text(row: &downloads::Row) -> String {
     let reason = row.reason.as_deref().unwrap_or("other");
-    let mut text = reason_text(reason, row.http_status, row.attempt);
+    if row.kind == "import" && reason == "restarted" {
+        return tr("Interrupted: IAMule was closed while it imported.");
+    }
+    let mut text = reason_text(reason, row.http_status, row.attempt, &row.by);
+    if !row.error.is_empty() {
+        text = format!("{text} ({})", row.error);
+    }
     // Only a network or server stop was retried until it gave up.
     if row.attempt > 1 && matches!(reason, "no_network" | "server") {
         text = format!(
@@ -886,6 +896,7 @@ fn banner_text(last: &downloads::Last) -> String {
                 last.reason.as_deref().unwrap_or("other"),
                 None,
                 0,
+                "api",
             )],
         ),
         _ => String::new(),
@@ -1531,6 +1542,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_failure_of_the_api_points_to_the_api_log_and_shows_its_cause() {
+        let mut row = downloads_fixture().rows[4].clone();
+        row.reason = Some("other".to_string());
+        row.by = "node".to_string();
+        let by_node = transfer_row(&row, None).reason;
+        assert_eq!(by_node, tr("It failed; the node's log has the details."));
+        row.by = "api".to_string();
+        row.error = "failed to fill whole buffer".to_string();
+        let by_api = transfer_row(&row, None).reason;
+        assert!(by_api.starts_with(&tr("It failed; the API's log has the details.")));
+        assert!(by_api.contains("failed to fill whole buffer"), "{by_api}");
+    }
+
+    #[test]
+    fn an_import_from_a_local_copy_is_not_shown_as_a_download() {
+        let mut row = downloads_fixture().rows[3].clone();
+        assert_eq!(
+            (row.kind.as_str(), row.origin.as_str()),
+            ("import", "local_copy")
+        );
+        row.state = "downloading".into();
+        row.purpose = "adopted".into();
+        let shown = transfer_row(&row, None);
+        assert_eq!(shown.state, tr("Importing"));
+        assert_ne!(shown.state, tr("Downloading"));
+        assert_eq!(shown.purpose, tr("Already on this PC"));
+        assert_ne!(shown.purpose, tr("Use as a client"));
+        assert_eq!(
+            shown.origin,
+            tr("Local copy on this PC: it does not use the internet")
+        );
+
+        row.state = "stopped".into();
+        row.reason = Some("restarted".into());
+        let stopped = transfer_row(&row, None);
+        assert_eq!(
+            stopped.reason,
+            tr("Interrupted: IAMule was closed while it imported.")
+        );
+        assert_ne!(
+            stopped.reason,
+            tr("Interrupted: IAMule was closed while it ran.")
+        );
     }
 
     #[test]

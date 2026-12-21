@@ -3402,7 +3402,7 @@ dependencies = [
 
 [[package]]
 name = "iamule"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -3435,7 +3435,7 @@ dependencies = [
 
 [[package]]
 name = "iamule-control"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "getrandom 0.3.4",
@@ -3447,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "iamule-desktop"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "i-slint-backend-testing",
@@ -3467,7 +3467,7 @@ dependencies = [
 
 [[package]]
 name = "iamule-model"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -3484,7 +3484,7 @@ dependencies = [
 
 [[package]]
 name = "iamule-net"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "either",
@@ -3498,11 +3498,11 @@ dependencies = [
 
 [[package]]
 name = "iamule-plan"
-version = "0.12.1"
+version = "0.12.2"
 
 [[package]]
 name = "iamule-update"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "flate2",
  "libc",

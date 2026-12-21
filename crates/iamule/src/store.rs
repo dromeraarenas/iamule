@@ -21,7 +21,7 @@ use iamule_model::{
 use crate::manifest::{Manifest, RangeEntry};
 use crate::models::{self, Failure, ModelFile, ModelId};
 use crate::transfers::{
-    self, BadChecksum, Exhausted, Kind, Origin, PeerRow, StopReason, Transfer, Why,
+    self, BadChecksum, Exhausted, Kind, Origin, PeerRow, Purpose, StopReason, Transfer, Why,
 };
 
 /// Another source of pieces besides the HTTP mirrors: the nodes of the network. What
@@ -700,10 +700,7 @@ impl PieceStore {
         if let Some(transfer) = transfer {
             match &result {
                 Ok(()) => transfer.done(),
-                Err(e) => {
-                    let (reason, status) = StopReason::of(e, false);
-                    transfer.stopped(reason, status);
-                }
+                Err(e) => transfer.failed(e),
             }
         }
         result.map(|()| imported)
@@ -790,7 +787,7 @@ impl PieceStore {
         {
             return Ok(0);
         }
-        Self::open(dir, manifest)?.import_local(None)
+        Self::open(dir, manifest)?.import_local_for(None, &Why::new(Purpose::Adopted, ""))
     }
 
     /// Imports the MTP piece and the headers of its safetensors shards from a
@@ -2246,6 +2243,15 @@ mod tests {
         });
         assert!(imported > 0);
         assert_all_stored(&fx, &fx.store(), &all_pieces(&fx));
+        // Other tests import the same fixture model for their own purposes.
+        assert!(
+            transfers::global().rows().into_iter().any(|r| {
+                r.kind == Kind::Import
+                    && r.model == fx.manifest.model
+                    && r.purpose == Purpose::Adopted
+            }),
+            "adopting at start is not a client's request"
+        );
 
         let again = crate::local_gguf::with_root(root.path(), || {
             PieceStore::adopt_local(pieces.clone(), fx.manifest).unwrap()
@@ -4004,6 +4010,30 @@ mod tests {
         assert_eq!((row.kind, row.origin), (Kind::Import, Origin::LocalCopy));
         assert_eq!(row.state, State::Done);
         assert_eq!(row.done, row.total);
+    }
+
+    #[test]
+    fn a_failed_import_leaves_its_cause_on_the_row_without_a_path() {
+        use crate::transfers::{State, StopReason};
+        let fx = fixture(0);
+        let store = fx.store();
+        // A copy that ends right after the header: the pieces cannot be read.
+        let dir = tempfile::tempdir().unwrap();
+        let cut = dir.path().join("cut-copy.gguf");
+        fs::write(
+            &cut,
+            &fx.file[..fx.manifest.files[0].header_len as usize + 1],
+        )
+        .unwrap();
+        let err = store
+            .import_file_for(&cut, None, Some(&serving("a cut copy")))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("cut-copy.gguf"), "{err:#}");
+        let row = row_with("a cut copy");
+        assert_eq!(row.state, State::Stopped);
+        assert_eq!(row.reason, Some(StopReason::Other));
+        assert!(!row.error.is_empty());
+        assert!(!row.error.contains("cut-copy"), "{}", row.error);
     }
 
     /// Importing the pieces a client keeps from a real GGUF shows every byte on the

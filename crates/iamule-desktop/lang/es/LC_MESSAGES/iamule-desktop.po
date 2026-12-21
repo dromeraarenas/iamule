@@ -742,6 +742,10 @@ msgid "Queued"
 msgstr "En cola"
 
 msgctxt "rust"
+msgid "Importing"
+msgstr "Importando"
+
+msgctxt "rust"
 msgid "Not used"
 msgstr "Sin uso"
 
@@ -1212,6 +1216,10 @@ msgid "GPU libraries"
 msgstr "Librerías de la GPU"
 
 msgctxt "rust"
+msgid "Already on this PC"
+msgstr "Ya estaba en este equipo"
+
+msgctxt "rust"
 msgid "Hugging Face"
 msgstr "Hugging Face"
 
@@ -1224,8 +1232,8 @@ msgid "Other nodes of the network"
 msgstr "Otros nodos de la red"
 
 msgctxt "rust"
-msgid "Local copy on this PC"
-msgstr "Copia local en este equipo"
+msgid "Local copy on this PC: it does not use the internet"
+msgstr "Copia local en este equipo: no usa internet"
 
 msgctxt "rust"
 msgid "Downloading"
@@ -1280,12 +1288,20 @@ msgid "Interrupted: IAMule was closed while it ran."
 msgstr "Interrumpida: IAMule se cerró mientras bajaba."
 
 msgctxt "rust"
+msgid "Interrupted: IAMule was closed while it imported."
+msgstr "Interrumpida: IAMule se cerró mientras importaba."
+
+msgctxt "rust"
 msgid "The node is not running."
 msgstr "El nodo no está en marcha."
 
 msgctxt "rust"
 msgid "It failed; the node's log has the details."
 msgstr "Falló; el detalle está en el registro del nodo."
+
+msgctxt "rust"
+msgid "It failed; the API's log has the details."
+msgstr "Falló; el detalle está en el registro de la API."
 
 msgctxt "rust"
 msgid "Press Resume: it goes on from where it stopped."

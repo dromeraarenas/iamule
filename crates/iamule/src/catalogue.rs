@@ -114,10 +114,20 @@ mod tests {
 
     #[test]
     fn the_ladder_comes_first_then_the_draft() {
-        let ids: Vec<&str> = entries().iter().take(4).map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, ["glm-4.7-flash", "qwen3-14b", "qwen3-4b", DRAFT_ID]);
-        assert!(entries()[..3].iter().all(|e| e.role == ModelRole::Ladder));
-        assert!(entries()[4..].iter().all(|e| e.role == ModelRole::Library));
+        let ids: Vec<&str> = entries().iter().take(6).map(|e| e.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "qwen3.6-35b-a3b",
+                "glm-4.7-flash",
+                "qwen3-14b",
+                "qwen3.5-9b",
+                "qwen3-4b",
+                DRAFT_ID
+            ]
+        );
+        assert!(entries()[..5].iter().all(|e| e.role == ModelRole::Ladder));
+        assert!(entries()[6..].iter().all(|e| e.role == ModelRole::Library));
     }
 
     #[test]

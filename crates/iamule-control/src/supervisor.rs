@@ -119,6 +119,22 @@ fn kill_all(children: &mut [&mut Child]) {
 
 const STOP_WAIT: Duration = Duration::from_secs(5);
 
+/// A child's log past this size starts over at the next start.
+const MAX_LOG_BYTES: u64 = 4 << 20;
+
+/// Opens a child's log to append: a restart must not wipe the warning of the run before
+/// (the API only writes on a failure, and a restart is what people try after one).
+fn open_log(path: &Path) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true);
+    if path.metadata().is_ok_and(|m| m.len() > MAX_LOG_BYTES) {
+        options.write(true).truncate(true);
+    } else {
+        options.append(true);
+    }
+    options.open(path)
+}
+
 pub struct Supervisor {
     identity: PathBuf,
     exe: PathBuf,
@@ -334,7 +350,7 @@ impl Supervisor {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 command.creation_flags(CREATE_NO_WINDOW);
             }
-            let log = File::create(beside(&self.identity, log))?;
+            let log = open_log(&beside(&self.identity, log))?;
             command
                 .stdin(Stdio::null())
                 .stdout(log.try_clone()?)
@@ -717,5 +733,27 @@ mod tests {
         assert_eq!(read_mode(&file), Mode::Internet);
         sup.set_mode(Mode::Local, false, None).unwrap();
         assert_eq!(read_mode(&file), Mode::Local);
+    }
+
+    #[test]
+    fn a_restart_keeps_what_the_log_already_says() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iamule-api.log");
+        writeln!(open_log(&path).unwrap(), "could not adopt").unwrap();
+        writeln!(open_log(&path).unwrap(), "second run").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "could not adopt\nsecond run\n"
+        );
+    }
+
+    #[test]
+    fn an_oversized_log_starts_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iamule-api.log");
+        fs::write(&path, vec![b'x'; MAX_LOG_BYTES as usize + 1]).unwrap();
+        open_log(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
     }
 }

@@ -340,7 +340,7 @@ mod tests {
         let key = rendezvous_key();
         let bytes = key.as_ref();
         assert_eq!(&bytes[..2], &[0x12, 0x20]);
-        assert_eq!(&bytes[2..], Sha256::digest(b"iamule/0.11.0").as_slice());
+        assert_eq!(&bytes[2..], Sha256::digest(b"iamule/0.12.2").as_slice());
     }
 
     #[test]

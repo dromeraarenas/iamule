@@ -7,6 +7,18 @@ All notable changes to IAMule are recorded here. The format follows
 moves only when nodes of the previous release could not follow. The release notes
 of each tag are its section below.
 
+## [0.12.2] - 2026-12-21
+
+### Changed
+
+- Network: the Auto ladder has five rungs chosen by an explicit criterion (tool format for agents, open license, steps in memory): Qwen3.6-35B-A3B, GLM-4.7-Flash, Qwen3-14B, Qwen3.5-9B and Qwen3-4B (before: GLM-4.7-Flash, Qwen3-14B and Qwen3-4B). Nodes announce the rungs they accept by position, so ladders of different releases cannot be mixed: the network version goes to 0.12.2 and a 0.12.0 or 0.12.1 node no longer finds a 0.12.2 one (#223).
+
+### Fixed
+
+- Desktop: the Downloads screen shows an import from a local copy as an import, not a download (#233). It says «Importando», its cut reads «Interrumpida: IAMule se cerró mientras importaba» and its origin «Copia local en este equipo: no usa internet»; the models adopted at start (new transfer purpose `adopted`, «Ya estaba en este equipo») no longer say «Uso como cliente».
+- Memory: the KV cache grows to the exact granule (no more one and a half times), an announced turn reserves exactly that, and the GPU memory pool is trimmed when a turn ends (#189).
+- API and Desktop: the errors of the API reach a log and the screen (#235). The supervisor appends to `iamule-node.log` and `iamule-api.log` (up to 4 MiB, then starts over) instead of truncating them at every start, so a restart no longer wipes the warning of a failed local import; a failed import row keeps the root cause (`error`, no path), and the Downloads screen shows it and names the API's log, not the node's, for rows run by the API. (#235)
+
 ## [0.12.1] - 2026-12-21
 
 ### Added
@@ -31,7 +43,6 @@ of each tag are its section below.
 - Windows: `iamule cuda-libs` (behind Settings → NVIDIA acceleration, #194) hands over to the CUDA 12 build like a node does, so the section appears in the Windows package; the CPU build cannot see the GPU and always answered that this PC had none.
 - API and Desktop: the connected nodes are counted, not only those that serve layers (#224). `GET /api/status` adds `nodes.connected` (nodes connected whether or not they serve layers, without this machine's other process); the app no longer says "No peers connected" while it is linked to nodes that hold nothing: it says "Connected to N nodes (none serves layers)", and the Peers figure shows the connected nodes and how many serve layers.
 - API: every chunk of a streamed answer names the model that writes it, also when the network changed model before the first word (#195).
-- Memory: the KV cache grows to the exact granule (no more one and a half times), an announced turn reserves exactly that, and the GPU memory pool is trimmed when a turn ends (#189).
 - A turn cut by its client, or one that ends, no longer holds its cache memory on the nodes for a minute: the client tells each node of the chain that the turn is over (a stage call with no rows, same stage protocol; an older node answers `bad activations: no rows`, which is ignored). A cut conversation is forgotten at once and one that ends gives back only its reserved room, so the next question is no longer refused with `no-room-memory … can free 0` (#193).
 
 ## [0.12.0] - 2026-12-20

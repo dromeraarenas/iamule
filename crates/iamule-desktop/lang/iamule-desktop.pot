@@ -742,6 +742,10 @@ msgid "Queued"
 msgstr ""
 
 msgctxt "rust"
+msgid "Importing"
+msgstr ""
+
+msgctxt "rust"
 msgid "Not used"
 msgstr ""
 
@@ -1212,6 +1216,10 @@ msgid "GPU libraries"
 msgstr ""
 
 msgctxt "rust"
+msgid "Already on this PC"
+msgstr ""
+
+msgctxt "rust"
 msgid "Hugging Face"
 msgstr ""
 
@@ -1224,7 +1232,7 @@ msgid "Other nodes of the network"
 msgstr ""
 
 msgctxt "rust"
-msgid "Local copy on this PC"
+msgid "Local copy on this PC: it does not use the internet"
 msgstr ""
 
 msgctxt "rust"
@@ -1280,11 +1288,19 @@ msgid "Interrupted: IAMule was closed while it ran."
 msgstr ""
 
 msgctxt "rust"
+msgid "Interrupted: IAMule was closed while it imported."
+msgstr ""
+
+msgctxt "rust"
 msgid "The node is not running."
 msgstr ""
 
 msgctxt "rust"
 msgid "It failed; the node's log has the details."
+msgstr ""
+
+msgctxt "rust"
+msgid "It failed; the API's log has the details."
 msgstr ""
 
 msgctxt "rust"

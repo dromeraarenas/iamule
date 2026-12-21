@@ -1607,7 +1607,13 @@ mod tests {
         let entries = ladder_entries(Ladder::builtin());
         assert_eq!(
             entries.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            vec!["glm-4.7-flash", "qwen3-14b", "qwen3-4b"]
+            vec![
+                "qwen3.6-35b-a3b",
+                "glm-4.7-flash",
+                "qwen3-14b",
+                "qwen3.5-9b",
+                "qwen3-4b"
+            ]
         );
         assert!(entries[0].reserve.bytes > 0);
         assert!(entries.iter().all(|r| r.need.bytes > 0 && r.need.gib > 0.0));
@@ -1806,20 +1812,32 @@ mod tests {
         let figures = [
             (
                 round(ladder.needed(0, LADDER_UP_MARGIN)),
-                22.7,
+                27.5,
                 round(ladder.needed(0, LADDER_MARGIN)),
-                20.2,
+                24.5,
             ),
             (
                 round(ladder.needed(1, LADDER_UP_MARGIN)),
-                12.0,
+                22.7,
                 round(ladder.needed(1, LADDER_MARGIN)),
-                10.9,
+                20.2,
             ),
             (
                 round(ladder.needed(2, LADDER_UP_MARGIN)),
-                4.7,
+                12.0,
                 round(ladder.needed(2, LADDER_MARGIN)),
+                10.9,
+            ),
+            (
+                round(ladder.needed(3, LADDER_UP_MARGIN)),
+                6.0,
+                round(ladder.needed(3, LADDER_MARGIN)),
+                5.4,
+            ),
+            (
+                round(ladder.needed(4, LADDER_UP_MARGIN)),
+                4.7,
+                round(ladder.needed(4, LADDER_MARGIN)),
                 4.4,
             ),
         ];
@@ -2174,7 +2192,7 @@ mod tests {
                 .map(|e| e.id.as_str())
                 .collect::<Vec<_>>()
         );
-        let four = &views[2];
+        let four = &views[4];
         assert!(four.selected);
         // Every piece and client file is in the snapshot: complete on this PC.
         assert_eq!(four.status, Availability::Ready);
@@ -2199,13 +2217,13 @@ mod tests {
             ),
             (4.7, 4.4)
         );
-        assert_eq!(four.need, Some(status.model.ladder[2].need));
-        assert_eq!(four.reserve, Some(status.model.ladder[2].reserve));
-        assert_eq!(views[3].role, ModelRole::Draft);
-        assert!(!views[3].selectable);
-        assert_eq!(views[4].role, ModelRole::Library);
-        assert!(views[4].selectable, "el MoE se puede fijar directamente");
-        assert!(views[4].reserve.is_none());
+        assert_eq!(four.need, Some(status.model.ladder[4].need));
+        assert_eq!(four.reserve, Some(status.model.ladder[4].reserve));
+        assert_eq!(views[5].role, ModelRole::Draft);
+        assert!(!views[5].selectable);
+        assert_eq!(views[6].role, ModelRole::Library);
+        assert!(views[6].selectable, "el MoE se puede fijar directamente");
+        assert!(views[6].reserve.is_none());
         assert!(
             views
                 .iter()

@@ -65,10 +65,10 @@ pub use receipt::{RECEIPT_PROTOCOL, Receipt};
 /// that its nodes should not be mixed with the previous one's. Nodes of
 /// different network versions do not take each other for IAMule peers; nodes of
 /// different app versions on the same network do.
-pub const NETWORK_VERSION: &str = "0.11.0";
+pub const NETWORK_VERSION: &str = "0.12.2";
 /// Protocol version announced over identify: `NETWORK_VERSION` as identify
 /// carries it. A node announcing another one is not an IAMule peer.
-pub const PROTOCOL_VERSION: &str = "/iamule/0.11.0";
+pub const PROTOCOL_VERSION: &str = "/iamule/0.12.2";
 /// Identify's agent version: it only tells a peer this is an IAMule node.
 const AGENT: &str = concat!("iamule/", env!("CARGO_PKG_VERSION"));
 

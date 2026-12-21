@@ -39,7 +39,7 @@
 
 - 🌍 **Modelos más grandes que tu PC.** Las capas y los expertos de un modelo se reparten entre muchos ordenadores; cada uno descarga y guarda solo su parte.
 - ⚡ **Pensado para la latencia de internet.** La decodificación especulativa y las cadenas elegidas por latencia ocultan los viajes de ida y vuelta entre nodos.
-- 🪜 **El mejor modelo que la red se puede permitir.** Los nodos eligen juntos el modelo más capaz que pueden ejecutar (GLM-4.7-Flash, Qwen3-14B o Qwen3-4B) y suben de nivel a medida que se unen más.
+- 🪜 **El mejor modelo que la red se puede permitir.** Los nodos eligen juntos el modelo más capaz que pueden ejecutar (de Qwen3.6-35B-A3B a Qwen3-4B, todos con formato de herramientas para agentes) y suben de nivel a medida que se unen más.
 - 🖥️ **Cualquier hardware.** GPU NVIDIA con CUDA, otras GPU con Vulkan o la CPU, elegido automáticamente.
 - 🔌 **API compatible con OpenAI.** Conecta OpenCode, VS Code/Continue, Open WebUI o tus propios agentes.
 - 🔒 **Tus chats se quedan en tu ordenador**, y no se descarga nada sin preguntar. La búsqueda web opcional del chat (apagada por defecto) envía solo sus consultas al buscador que elijas.

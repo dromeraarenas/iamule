@@ -6106,7 +6106,7 @@ pub(crate) mod tests {
         let capable = PeerId::random();
         let capable2 = PeerId::random();
         let fast = PeerId::random();
-        let peers = [(capable, 1, 80), (capable2, 1, 50), (fast, 2, 38)];
+        let peers = [(capable, 2, 80), (capable2, 2, 50), (fast, 4, 38)];
         {
             let mut table = lock(asker.peers().as_ref());
             for &(peer, rung, offer) in &peers {
@@ -6126,8 +6126,8 @@ pub(crate) mod tests {
 
         let offers = lock(asker.peers().as_ref()).offers(ladder);
         let split = ladder.split(&offers);
-        assert_eq!(split.capable, Some(1));
-        assert_eq!(split.fast, Some(2));
+        assert_eq!(split.capable, Some(2));
+        assert_eq!(split.fast, Some(4));
         assert_eq!(split.fast_keys, vec![peer_key(&fast)]);
 
         {

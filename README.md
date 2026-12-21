@@ -39,7 +39,7 @@
 
 - 🌍 **Models bigger than your PC.** A model's layers and experts are split across many computers; each one downloads and holds only its share.
 - ⚡ **Built for internet latency.** Speculative decoding and latency-aware chains hide the round trips between peers.
-- 🪜 **The best model the network can afford.** Nodes choose together the most capable model they can run (GLM-4.7-Flash, Qwen3-14B or Qwen3-4B) and move up as more peers join.
+- 🪜 **The best model the network can afford.** Nodes choose together the most capable model they can run (from Qwen3.6-35B-A3B down to Qwen3-4B, all of them with a tool format for agents) and move up as more peers join.
 - 🖥️ **Any hardware.** NVIDIA GPUs with CUDA, other GPUs with Vulkan, or the CPU — chosen automatically.
 - 🔌 **OpenAI-compatible API.** Plug in OpenCode, VS Code/Continue, Open WebUI or your own agents.
 - 🔒 **Your chats stay on your computer**, and nothing is downloaded without asking. The optional web search of the chat (off by default) sends only its queries to the search engine you choose.

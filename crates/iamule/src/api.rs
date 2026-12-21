@@ -3219,7 +3219,17 @@ mod tests {
         let ids: Vec<&str> = (body["data"].as_array().unwrap().iter())
             .map(|m| m["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["auto", "glm-4.7-flash", "qwen3-14b", "qwen3-4b"]);
+        assert_eq!(
+            ids,
+            [
+                "auto",
+                "qwen3.6-35b-a3b",
+                "glm-4.7-flash",
+                "qwen3-14b",
+                "qwen3.5-9b",
+                "qwen3-4b"
+            ]
+        );
         // Every name listed is one a request may ask for.
         let wants = |name| Some(asked(name, &ladder));
         assert_eq!(wants(Some("auto")), Some(None));
@@ -3264,9 +3274,9 @@ mod tests {
         let text = body_of(response).await;
         let body: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(body["model"]["chosen"], MODEL.to_string());
-        assert_eq!(body["model"]["ladder"].as_array().unwrap().len(), 3);
+        assert_eq!(body["model"]["ladder"].as_array().unwrap().len(), 5);
         assert!(body["nodes"]["local"]["peer"].is_string());
-        assert_eq!(body["models"].as_array().unwrap().len(), 3);
+        assert_eq!(body["models"].as_array().unwrap().len(), 5);
         assert!(body["downloads"]["queued"]["bytes"]["gb"].is_number());
         assert!(body["clients"].as_array().unwrap().is_empty());
         assert_eq!(body["contribution"]["requests_local"], 0);
@@ -3763,7 +3773,13 @@ mod tests {
         // What Auto chooses among is still the ladder.
         assert_eq!(
             Ladder::builtin().ids(),
-            [ModelId::Glm47Flash, ModelId::Qwen3_14b, ModelId::Qwen3_4b]
+            [
+                ModelId::Qwen36_35bA3b,
+                ModelId::Glm47Flash,
+                ModelId::Qwen3_14b,
+                ModelId::Qwen35_9b,
+                ModelId::Qwen3_4b
+            ]
         );
     }
 
@@ -4209,7 +4225,7 @@ mod tests {
         ));
         let rung = Rung::builtin(ModelId::Qwen3_14b);
         let ladder = Ladder::builtin();
-        let needed = (ladder.needed(1, LADDER_UP_MARGIN) + ladder.reserve_pieces(1)).ceil() as u64;
+        let needed = (ladder.needed(2, LADDER_UP_MARGIN) + ladder.reserve_pieces(2)).ceil() as u64;
         let holdings = Holdings {
             model: rung.name.clone(),
             tramos: vec![Tramo {
@@ -4221,7 +4237,7 @@ mod tests {
             // avoids landing just below the threshold.
             offer: offer_units(needed + OFFER_UNIT - 1),
             ram: offer_units(rung.coordinator + OFFER_UNIT - 1),
-            accepts: 1 << 1,
+            accepts: 1 << 2,
             ..Holdings::default()
         };
         {
