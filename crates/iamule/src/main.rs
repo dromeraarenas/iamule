@@ -542,15 +542,18 @@ async fn main() -> Result<()> {
         Some(Command::Api(args)) => args.local,
         _ => false,
     };
-    if computes {
-        let yes = cli.net.yes;
-        // The CPU build hands over to the CUDA 12 one when this PC has a GPU for it.
-        #[cfg(all(
-            any(windows, target_os = "linux"),
-            target_arch = "x86_64",
-            not(feature = "cuda")
-        ))]
+    let yes = cli.net.yes;
+    // The CPU build hands over to the CUDA 12 one when this PC has a GPU for it: to
+    // compute, and for `cuda-libs`, whose GPU check only that build can make.
+    #[cfg(all(
+        any(windows, target_os = "linux"),
+        target_arch = "x86_64",
+        not(feature = "cuda")
+    ))]
+    if computes || matches!(cli.command, Some(Command::CudaLibs(_))) {
         tokio::task::spawn_blocking(move || variant::relay_if_any(yes)).await?;
+    }
+    if computes {
         tokio::task::spawn_blocking(move || cuda_libs::prepare(yes)).await?;
         let _vulkan_ready = tokio::task::spawn_blocking(move || backends::prepare(yes)).await??;
         // `bench` and a node run llama.dll; elsewhere the package is for `IAMULE_ENGINE=ggml`

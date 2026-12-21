@@ -28,6 +28,7 @@ of each tag are its section below.
 
 ### Fixed
 
+- Windows: `iamule cuda-libs` (behind Settings → NVIDIA acceleration, #194) hands over to the CUDA 12 build like a node does, so the section appears in the Windows package; the CPU build cannot see the GPU and always answered that this PC had none.
 - API and Desktop: the connected nodes are counted, not only those that serve layers (#224). `GET /api/status` adds `nodes.connected` (nodes connected whether or not they serve layers, without this machine's other process); the app no longer says "No peers connected" while it is linked to nodes that hold nothing: it says "Connected to N nodes (none serves layers)", and the Peers figure shows the connected nodes and how many serve layers.
 - API: every chunk of a streamed answer names the model that writes it, also when the network changed model before the first word (#195).
 - A turn cut by its client, or one that ends, no longer holds its cache memory on the nodes for a minute: the client tells each node of the chain that the turn is over (a stage call with no rows, same stage protocol; an older node answers `bad activations: no rows`, which is ignored). A cut conversation is forgotten at once and one that ends gives back only its reserved room, so the next question is no longer refused with `no-room-memory … can free 0` (#193).
