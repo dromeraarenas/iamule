@@ -1605,6 +1605,7 @@ pub(crate) async fn run_node_with_jobs(
     let stage_backlog = Backlog::default();
     let counters = Arc::new(Counters::default());
     lock(&peers).set_counters(counters.clone());
+    lock(&peers).set_ledger(node.ledger().clone());
     let pieces = PieceLane::new(
         match &measure {
             Measure::Fixed(_) => Vec::new(),
@@ -1656,6 +1657,7 @@ pub(crate) async fn run_node_with_jobs(
             },
             _ = heartbeat.tick() => {
                 lock(&peers).heartbeat();
+                crate::transfers::global().flush();
                 continue;
             }
             _ = expire.tick() => {

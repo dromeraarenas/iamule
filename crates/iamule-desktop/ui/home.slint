@@ -2,7 +2,7 @@ import { Button, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { KeyValue } from "simple.slint";
 import { AgentRow, ActivityRow, AgentDetail, NamingDialog } from "agents.slint";
-import { ChatPanel, ChatMessageRow } from "chat.slint";
+import { ChatPanel, ChatMessageRow, ModelChoice } from "chat.slint";
 import { FolderHint } from "folder_hint.slint";
 
 // One entry of the chats list. `id` is what a click selects.
@@ -76,7 +76,12 @@ export component HomePage inherits Rectangle {
     in property <string> chat-transcript;
     in property <bool> chat-busy;
     in property <string> chat-notice;
+    in property <string> chat-action;
+    in property <string> chat-pending;
+    in property <string> chat-restore;
     in property <[string]> chat-model-options;
+    in property <[ModelChoice]> chat-model-rows;
+    callback chat-model-query(string);
     in-out property <int> chat-model-index;
     in property <string> chat-model-label;
     in property <string> chat-context;
@@ -86,7 +91,8 @@ export component HomePage inherits Rectangle {
     callback chat-send(string);
     callback chat-stop();
     callback chat-retry();
-    callback chat-model-chosen(string);
+    callback chat-model-chosen(int);
+    callback see-downloads();
     // The agents.
     in property <[AgentRow]> agents;
     in property <[ActivityRow]> activity;
@@ -349,8 +355,16 @@ export component HomePage inherits Rectangle {
                 transcript: root.chat-transcript;
                 busy: root.chat-busy;
                 notice: root.chat-notice;
+                action: root.chat-action;
+                pending: root.chat-pending;
+                chat-id: root.selected-chat;
+                restore: root.chat-restore;
                 model-options: root.chat-model-options;
                 model-index <=> root.chat-model-index;
+                model-rows: root.chat-model-rows;
+                model-query(query) => {
+                    root.chat-model-query(query);
+                }
                 model-label: root.chat-model-label;
                 context: root.chat-context;
                 deletable: root.selected-chat != "";
@@ -362,6 +376,9 @@ export component HomePage inherits Rectangle {
                 }
                 retry => {
                     root.chat-retry();
+                }
+                see-downloads => {
+                    root.see-downloads();
                 }
                 model-chosen(model) => {
                     root.chat-model-chosen(model);

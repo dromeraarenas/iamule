@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -27,7 +27,7 @@ use crate::memory;
 use crate::models::{self, ModelId};
 use crate::models_dir::{self, ModelsDir};
 use crate::node::{self, CacheStatus};
-use crate::peers::{read_status_json, status_json_file};
+use crate::peers::{PeerTable, read_status_json, status_json_file};
 use crate::store::{self, PieceStore};
 use crate::ui_network::{self, Holder, NetworkModel, Vote};
 use crate::unix_now;
@@ -124,6 +124,38 @@ pub struct Status {
     /// This build's versions, and a newer network seen about.
     #[serde(default)]
     pub versions: Versions,
+    /// A local GGUF being imported into a model's pieces, by any process of
+    /// this node: nothing when none is.
+    #[serde(default)]
+    pub importing: Option<Importing>,
+}
+
+/// The progress of importing a local GGUF (`verifying` it, then `importing` its pieces).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Importing {
+    pub model: String,
+    pub phase: String,
+    pub done: Memory,
+    pub total: Memory,
+    pub percent: f64,
+    pub bytes_per_s: u64,
+}
+
+impl Importing {
+    /// The import under way in the store of any of `ids`, from its progress file.
+    fn of(ids: impl IntoIterator<Item = ModelId>) -> Option<Self> {
+        let s = ids
+            .into_iter()
+            .find_map(|id| crate::local_import::running(&store::pieces_dir(id)))?;
+        Some(Self {
+            model: s.model,
+            phase: s.phase,
+            done: Memory::of(s.done),
+            total: Memory::of(s.total),
+            percent: percent(s.done, s.total),
+            bytes_per_s: s.bytes_per_s,
+        })
+    }
 }
 
 /// The app's version and the network's ([`iamule_net::NETWORK_VERSION`]), which
@@ -157,6 +189,29 @@ impl Versions {
 pub struct ModelState {
     pub chosen: Option<String>,
     pub ladder: Vec<LadderEntry>,
+    /// What the nodes offer each catalogue model against what it needs.
+    #[serde(default)]
+    pub fits: Vec<NetworkFit>,
+}
+
+/// Whether the network can serve a model with the memory its nodes offer: the piece bytes
+/// the accepting nodes offer (the sum the ladder counts) against what the model needs with
+/// the keep margin ([`LADDER_MARGIN`]) and its reserve, the same as Auto's ladder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkFit {
+    pub id: String,
+    pub offered: Memory,
+    pub needed: Memory,
+}
+
+/// The offer for `model` against its need, from the peer table (the rule of `rung_offers`).
+pub(crate) fn network_fit(table: &PeerTable, model: ModelId) -> NetworkFit {
+    let (ladder, rung, offers) = crate::api::rung_offers(table, model);
+    NetworkFit {
+        id: model.to_string(),
+        offered: Memory::of(ladder.offered(&offers, rung)),
+        needed: Memory::of(ladder.needed(rung, LADDER_MARGIN).ceil() as u64),
+    }
 }
 
 /// A rung: the pieces the nodes serve and the reserve to coordinate. The two
@@ -192,7 +247,28 @@ pub(crate) fn ladder_entries(ladder: &Ladder) -> Vec<LadderEntry> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Nodes {
     pub local: NodeStatus,
+    /// The nodes that serve layers (the ones with rows in `peers`).
     pub peers: Vec<NodeStatus>,
+    /// Nodes connected now, whether or not they serve layers, without this machine's
+    /// other process (the api next to the serve node).
+    #[serde(default)]
+    pub connected: u32,
+    /// The connected nodes that are not in `peers` (they have said nothing of what they hold
+    /// yet, or hold nothing): the same table as `connected`, so the two counts agree.
+    #[serde(default)]
+    pub idle: Vec<ConnectedPeer>,
+}
+
+/// A node connected to this one that serves no layers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConnectedPeer {
+    /// Public PeerId.
+    pub peer: String,
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
+    /// `direct`, `hole-punched` or `relay-only`.
+    #[serde(default)]
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -437,29 +513,75 @@ fn own_node_id(json: &serde_json::Value) -> Option<&str> {
     json.get("node")?.as_str()
 }
 
+/// Whether the node that writes `status_file` is running (its file is there and fresh).
+pub(crate) fn node_running(status_file: &Path) -> bool {
+    node_file(status_file).is_some()
+}
+
 /// The node's status file, read once per snapshot; `None` if it is missing or stale.
 fn node_file(status_file: &Path) -> Option<serde_json::Value> {
     read_status_json(&status_json_file(status_file)).ok()
 }
 
-const CREDITS_FORMULA: &str =
-    "2 por turno atendido a otros + 1 por capa servida + 1 por pieza guardada";
-const CREDITS_NOTE: &str = "estimación local; M3 no activo, sin economía P2P ni crédito canjeable";
+const CREDITS_FORMULA: &str = "1 crédito = 1 capa × 1 token que este nodo ejecutó para otro par";
+const CREDITS_NOTE: &str = "contabilidad por par; los recibos firmados confirman parte de lo dado; sin economía ni crédito canjeable";
 
-/// A local estimate, not a P2P economy or a redeemable credit. Without measured
-/// turns not even the total is invented.
-fn credits_for(turns: Option<u64>, layers: usize, pieces: usize) -> Option<f64> {
-    turns.map(|turns| 2.0 * turns as f64 + layers as f64 + pieces as f64)
-}
-
-/// A local estimate, with its formula and its notice so it is not mistaken for M3.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// What this node has given to and received from the network, in layer-tokens
+/// (one layer over one position of a call), per its ledger. Without a running
+/// node's ledger nothing is invented: every figure is `None`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Credits {
-    pub value: Option<f64>,
+    /// Given: layer-tokens this node ran for other peers.
+    pub value: Option<u64>,
+    /// Of `value`, what the peers signed receipts for.
+    pub confirmed: Option<u64>,
+    /// Received: layer-tokens other peers ran for this node.
+    pub received: Option<u64>,
+    /// The busiest peers, with what each gave and received.
+    #[serde(default)]
+    pub peers: Vec<CreditPeer>,
     #[serde(skip_deserializing, default)]
     pub formula: &'static str,
     #[serde(skip_deserializing, default)]
     pub note: &'static str,
+}
+
+/// One peer's account: its id only, as the peers list shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditPeer {
+    pub peer: String,
+    pub given: u64,
+    pub confirmed: u64,
+    pub received: u64,
+}
+
+impl Credits {
+    /// The ledger in the node's status file; without it, nothing is known.
+    fn of_node(json: Option<&serde_json::Value>) -> Self {
+        let ledger = json.and_then(|json| json.get("ledger"));
+        let figure = |key: &str| ledger?.get(key)?.as_u64();
+        let peers = ledger
+            .and_then(|ledger| ledger.get("peers")?.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                Some(CreditPeer {
+                    peer: p.get("peer")?.as_str()?.to_string(),
+                    given: p.get("served")?.as_u64()?,
+                    confirmed: p.get("confirmed")?.as_u64()?,
+                    received: p.get("received")?.as_u64()?,
+                })
+            })
+            .collect();
+        Self {
+            value: figure("served"),
+            confirmed: figure("confirmed"),
+            received: figure("received"),
+            peers,
+            formula: CREDITS_FORMULA,
+            note: CREDITS_NOTE,
+        }
+    }
 }
 
 /// A client of the API, without keys or addresses: only its kind, the route it
@@ -702,6 +824,7 @@ pub(crate) fn snapshot(
     let (own_gpu, own_gpu_trunk) = table.own_gpu();
     let mut local_layers = Vec::new();
     let mut served_layers = 0usize;
+    let connected_now = connected_peers(&table, is_mine);
     let mut peers = Vec::new();
     let mut holders = Vec::new();
     let mut local_micros = 0;
@@ -740,6 +863,10 @@ pub(crate) fn snapshot(
         });
     }
     peers.sort_by(|a, b| a.peer.cmp(&b.peer));
+    let connected = connected_now.len() as u32;
+    let idle = (connected_now.into_iter())
+        .filter(|node| peers.iter().all(|listed| listed.peer != node.peer))
+        .collect();
     let network = ui_network::network_models(&holders, ui_network::known_models());
     let rungs: Vec<String> = ladder
         .rungs
@@ -747,6 +874,10 @@ pub(crate) fn snapshot(
         .map(|rung| rung.id.to_string())
         .collect();
     let votes = ui_network::votes(&holders, &rungs);
+    let fits = (catalogue::entries().iter())
+        .filter_map(|entry| entry.model)
+        .map(|model| network_fit(&table, model))
+        .collect();
     drop(table);
 
     let node = node_json.as_ref().and_then(node_counters);
@@ -762,11 +893,7 @@ pub(crate) fn snapshot(
         bytes: Memory::of(pieces_bytes),
         node_status_at: node.map(|node| node.updated),
     };
-    let credits = Credits {
-        value: credits_for(turns_for_peers, served_layers, pieces),
-        formula: CREDITS_FORMULA,
-        note: CREDITS_NOTE,
-    };
+    let credits = Credits::of_node(node_json.as_ref());
 
     let node_text =
         |key: &str| (node_json.as_ref()).and_then(|json| json.get(key)?.as_str().map(String::from));
@@ -775,6 +902,7 @@ pub(crate) fn snapshot(
         model: ModelState {
             chosen,
             ladder: ladder_entries(ladder),
+            fits,
         },
         nodes: Nodes {
             local: NodeStatus {
@@ -789,6 +917,8 @@ pub(crate) fn snapshot(
                 layer_micros: local_micros,
             },
             peers,
+            connected,
+            idle,
         },
         models,
         downloads,
@@ -798,14 +928,31 @@ pub(crate) fn snapshot(
         models_dir: models_dir::current().clone(),
         network,
         votes,
+        importing: Importing::of(ladder.ids()),
     }
+}
+
+/// The nodes connected to this one, serving layers or not, minus the ones that are
+/// this machine's own (`is_mine`): the table lists every link, this node's own
+/// entry apart.
+fn connected_peers(table: &PeerTable, is_mine: impl Fn(&str) -> bool) -> Vec<ConnectedPeer> {
+    let mut others: Vec<_> = (table.peers())
+        .filter(|(peer, _)| !is_mine(&peer.to_string()))
+        .map(|(peer, entry)| ConnectedPeer {
+            peer: peer.to_string(),
+            rtt_ms: entry.rtt.map(|rtt| rtt.as_secs_f64() * 1e3),
+            link: Some(table.link(peer).to_string()),
+        })
+        .collect();
+    others.sort_by(|a, b| a.peer.cmp(&b.peer));
+    others
 }
 
 /// The small draft has no pieces and no rung: it is a GGUF downloaded whole,
 /// so it is not in `status.models`.
-fn draft_pieces_at(dir: &Path) -> ModelPieces {
+fn draft_pieces_at(dirs: &[PathBuf]) -> ModelPieces {
     let file = models::DRAFT;
-    let here = !models::missing(dir, &[file])
+    let here = !models::missing_in(dirs, &[file])
         .iter()
         .any(|missing| missing.name == file.name);
     ModelPieces {
@@ -824,7 +971,8 @@ pub struct ModelView {
     pub id: String,
     pub label: String,
     pub role: ModelRole,
-    /// `listo`, `parcial` or `no disponible`, from the snapshot's pieces and files.
+    /// `listo`, `en disco`, `cliente`, `parcial` or `no disponible`, from the
+    /// snapshot's pieces and files ([`holding`]).
     pub status: Availability,
     /// Whether it is the model chosen now (the API's `chosen` or the panel's draft).
     pub selected: bool,
@@ -840,6 +988,19 @@ pub struct ModelView {
     pub downloaded: Memory,
     pub total: Memory,
     pub percent: f64,
+    /// How much of what this PC needs (the client part; all of it if the model is
+    /// on disk) it has, as a percent: not a share of the whole model.
+    #[serde(default)]
+    pub have_percent: f64,
+    /// The client files and pieces this PC still lacks, by name.
+    #[serde(default)]
+    pub lacking: Vec<String>,
+    /// What those occupy.
+    #[serde(default)]
+    pub lacking_bytes: Memory,
+    /// Nodes that serve layers of it now (this one and the peers).
+    #[serde(default)]
+    pub nodes: usize,
     /// Pieces verified on this PC's disk.
     pub pieces_disk: usize,
     pub pieces_total: usize,
@@ -873,6 +1034,10 @@ pub struct ModelView {
     /// another model.
     #[serde(default)]
     pub deletable: bool,
+    /// What the nodes offer it against what it needs (see [`NetworkFit`]); `null` for the
+    /// draft and for an API that does not say.
+    #[serde(default)]
+    pub network_fit: Option<NetworkFit>,
 }
 
 /// The three network rungs, the small draft and the test MoE.
@@ -887,8 +1052,16 @@ pub enum ModelRole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Availability {
+    /// Complete on this PC: every piece is cut and the client files are here.
     #[serde(rename = "listo")]
     Ready,
+    /// The verified GGUF is on disk; the node cuts its pieces when it uses it.
+    #[serde(rename = "en disco")]
+    OnDisk,
+    /// Only the client part (tokenizer, ends, draft) is here: the layers are served
+    /// by the network.
+    #[serde(rename = "cliente")]
+    Client,
     #[serde(rename = "parcial")]
     Partial,
     #[serde(rename = "no disponible")]
@@ -962,23 +1135,74 @@ fn download_of(pieces: &ModelPieces, files: &[FileView]) -> Progress {
     Progress::of(items.values().copied())
 }
 
-/// `listo` means all client files and pieces are here. Node pieces are this
-/// PC's optional contribution, not a requirement to ask, so they do not count.
-fn availability(download: &Progress, pieces: &ModelPieces) -> Availability {
-    if download.total > 0 && download.count == download.total {
-        Availability::Ready
-    } else if download.count > 0 || pieces.pieces.count > 0 {
-        Availability::Partial
+/// What this PC holds of a model, worked out only from what is on disk.
+#[derive(Debug, Clone, PartialEq)]
+struct Holding {
+    status: Availability,
+    /// Of what this PC needs (the client part), not of the whole model.
+    percent: f64,
+    /// The client files and pieces still missing, with their size.
+    lacking: Vec<(String, u64)>,
+}
+
+/// The state of a model on this PC. `gguf` is whether its verified GGUF is in the
+/// models folder, `pieces` the node pieces cut from it and `client` the client
+/// files and pieces (`name, bytes, here`). A GGUF on disk is never `Missing`: the
+/// node cuts the pieces from it when it uses the model.
+fn holding(gguf: bool, pieces: &Progress, client: &[(String, u64, bool)]) -> Holding {
+    let need = Progress::of(client.iter().map(|&(_, bytes, here)| (bytes, here)));
+    let client_ready = need.total > 0 && need.count == need.total;
+    let cut = pieces.total > 0 && pieces.count == pieces.total;
+    let (status, percent) = if client_ready && (cut || pieces.total == 0) {
+        (Availability::Ready, 100.0)
+    } else if gguf {
+        // The node cuts the pieces from it; the tokenizer and small draft in `lacking`
+        // are fetched when the model is used, if the person agrees (see `lacking`).
+        (Availability::OnDisk, 100.0)
+    } else if client_ready {
+        (Availability::Client, 100.0)
+    } else if need.count > 0 || pieces.count > 0 {
+        (Availability::Partial, need.percent)
     } else {
-        Availability::Missing
+        (Availability::Missing, 0.0)
+    };
+    let lacking = (client.iter())
+        .filter(|(_, _, here)| !here)
+        .map(|(name, bytes, _)| (name.clone(), *bytes))
+        .collect();
+    Holding {
+        status,
+        percent,
+        lacking,
+    }
+}
+
+/// How many nodes (this one and the peers) serve layers of `id`.
+fn serving_nodes(status: &Status, id: Option<ModelId>) -> usize {
+    let Some(id) = id else { return 0 };
+    let name = Manifest::builtin(id).model.as_str();
+    let nodes = std::iter::once(&status.nodes.local).chain(status.nodes.peers.iter());
+    nodes
+        .filter(|node| {
+            (node.layers.iter()).any(|layer| layer.model == name && !layer.tramos.is_empty())
+        })
+        .count()
+}
+
+/// Whether the GGUF(s) of `id` are in `dirs` whole (the draft is a single GGUF). A model
+/// that only exists as pieces has none.
+fn gguf_here(dirs: &[PathBuf], id: Option<ModelId>) -> bool {
+    match id {
+        Some(id) => !id.pieces_only() && models::missing_in(dirs, id.files()).is_empty(),
+        None => models::missing_in(dirs, &[models::DRAFT]).is_empty(),
     }
 }
 
 /// The files to download, the full GGUF first: the panel shows them with their
 /// SHA before asking for confirmation.
-fn files_of_at(dir: &Path, id: Option<ModelId>) -> Vec<FileView> {
+fn files_of_at(dirs: &[PathBuf], id: Option<ModelId>) -> Vec<FileView> {
     let files = models::model_files(id);
-    let missing = models::missing(dir, &files);
+    let missing = models::missing_in(dirs, &files);
     files
         .into_iter()
         .map(|file| FileView::of(file, !missing.iter().any(|m| m.name == file.name)))
@@ -1019,16 +1243,16 @@ pub fn serves_locally(status: &Status, id: ModelId) -> bool {
 /// The library the panel asks for, computed over the same snapshot `/api/status`
 /// answers. With the API stopped it uses only what is on disk.
 pub fn model_views(status: &Status, selected: &str) -> Vec<ModelView> {
-    model_views_at(status, selected, &models::default_dir())
+    model_views_at(status, selected, crate::models_dir::folders())
 }
 
-/// Like [`model_views`], with an explicit models directory so the states can be
+/// Like [`model_views`], with explicit models folders so the states can be
 /// tested without touching this machine's GGUFs.
-pub fn model_views_at(status: &Status, selected: &str, dir: &Path) -> Vec<ModelView> {
+pub fn model_views_at(status: &Status, selected: &str, dirs: &[PathBuf]) -> Vec<ModelView> {
     let free = status.nodes.local.ram.disk_free;
     let ladder = Ladder::builtin();
     // One read of the folder and one cache of manifests for every row.
-    let names = library::file_names(dir);
+    let names: Vec<_> = dirs.iter().map(|dir| library::file_names(dir)).collect();
     let mut cache = HashMap::new();
     catalogue::entries()
         .iter()
@@ -1041,12 +1265,12 @@ pub fn model_views_at(status: &Status, selected: &str, dir: &Path) -> Vec<ModelV
                     .find(|m| m.id == item.id)
                     .cloned()
                     .unwrap_or_else(|| model_pieces(id, &mut cache)),
-                None => draft_pieces_at(dir),
+                None => draft_pieces_at(dirs),
             };
             let (pieces_ram, pieces_gpu) = served(status, model);
-            let files = files_of_at(dir, model);
+            let files = files_of_at(dirs, model);
             let download = download_of(&pieces, &files);
-            let state = availability(&download, &pieces);
+            let held = holding(gguf_here(dirs, model), &pieces.pieces, &pieces.needed);
             let needs_network = needs_network(model, &status.nodes.local);
             let (note, selectable) = match role {
                 ModelRole::Ladder => (String::new(), true),
@@ -1076,10 +1300,14 @@ pub fn model_views_at(status: &Status, selected: &str, dir: &Path) -> Vec<ModelV
             ModelView {
                 selected: id == selected,
                 selectable,
-                status: state,
+                status: held.status,
                 downloaded: download.bytes,
                 total: download.total_bytes,
                 percent: download.percent,
+                have_percent: held.percent,
+                lacking_bytes: Memory::of(held.lacking.iter().map(|(_, bytes)| bytes).sum()),
+                lacking: held.lacking.into_iter().map(|(name, _)| name).collect(),
+                nodes: serving_nodes(status, model),
                 pieces_disk: pieces.pieces.count,
                 pieces_total: pieces.pieces.total,
                 pieces_ram,
@@ -1096,8 +1324,10 @@ pub fn model_views_at(status: &Status, selected: &str, dir: &Path) -> Vec<ModelV
                 // A model this node serves cannot be deleted (the API refuses it too).
                 deletable: model.is_some_and(|m| {
                     !serves_locally(status, m)
-                        && !library::removable_among(dir, &names, m).is_empty()
+                        && (dirs.iter().zip(&names))
+                            .any(|(dir, names)| !library::removable_among(dir, names, m).is_empty())
                 }),
+                network_fit: status.model.fits.iter().find(|fit| fit.id == id).cloned(),
                 id: id.to_string(),
                 label: item.label.clone(),
                 role,
@@ -1117,6 +1347,7 @@ pub fn offline_status() -> Status {
         model: ModelState {
             chosen: None,
             ladder: ladder_entries(Ladder::builtin()),
+            fits: Vec::new(),
         },
         nodes: Nodes {
             local: NodeStatus {
@@ -1131,6 +1362,8 @@ pub fn offline_status() -> Status {
                 layer_micros: 0,
             },
             peers: Vec::new(),
+            connected: 0,
+            idle: Vec::new(),
         },
         models: Vec::new(),
         downloads: Downloads {
@@ -1150,13 +1383,13 @@ pub fn offline_status() -> Status {
             node_status_at: None,
         },
         credits: Credits {
-            value: None,
-            formula: "",
             note: "the API is not running",
+            ..Credits::default()
         },
         clients: Vec::new(),
         network: Vec::new(),
         votes: Vec::new(),
+        importing: None,
     }
 }
 
@@ -1225,7 +1458,6 @@ mod tests {
     use axum::http::HeaderValue;
     use iamule_net::{Holdings, NetEvent, PeerId};
 
-    use crate::peers::PeerTable;
     use clap::ValueEnum;
 
     #[test]
@@ -1327,6 +1559,13 @@ mod tests {
             link: Some("relay-only".into()),
             layer_micros: 3000,
         });
+        // The peer that serves and one more that holds nothing.
+        status.nodes.connected = 2;
+        status.nodes.idle = vec![ConnectedPeer {
+            peer: "12D3KooWIdlePeerWithoutLayers".into(),
+            rtt_ms: Some(41.0),
+            link: Some("direct".into()),
+        }];
         status.nodes.local.layer_micros = 1000;
         status.network = ui_network::network_models(&holders, &known);
         status.votes = ui_network::votes(&holders, &rungs);
@@ -1620,54 +1859,156 @@ mod tests {
         }
     }
 
-    fn file_view(name: &str, here: bool) -> FileView {
-        FileView {
-            name: name.into(),
-            bytes: Memory::of(100),
-            sha256: "abc123".into(),
-            here,
+    fn client_items(here: &[bool]) -> Vec<(String, u64, bool)> {
+        (here.iter().enumerate())
+            .map(|(i, &here)| (format!("part{i}"), 100, here))
+            .collect()
+    }
+
+    #[test]
+    fn a_complete_model_has_its_pieces_and_its_client_files() {
+        let held = holding(false, &progress(3, 3, 30, 30), &client_items(&[true, true]));
+        assert_eq!((held.status, held.percent), (Availability::Ready, 100.0));
+        assert!(held.lacking.is_empty());
+    }
+
+    #[test]
+    fn a_verified_gguf_is_on_disk_and_never_missing() {
+        // Nothing cut and nothing of the client part: the node imports it when it uses it.
+        let held = holding(
+            true,
+            &progress(0, 40, 0, 400),
+            &client_items(&[false, false]),
+        );
+        assert_eq!((held.status, held.percent), (Availability::OnDisk, 100.0));
+        // With part of the pieces cut it is still the GGUF that makes it usable.
+        let held = holding(
+            true,
+            &progress(9, 40, 90, 400),
+            &client_items(&[true, false]),
+        );
+        assert_eq!(held.status, Availability::OnDisk);
+        // What is still missing (a tokenizer) is reported, so it can be downloaded.
+        assert_eq!(held.lacking, vec![("part1".to_string(), 100)]);
+    }
+
+    #[test]
+    fn a_client_with_its_files_is_ready_for_the_network() {
+        let held = holding(
+            false,
+            &progress(0, 40, 0, 400),
+            &client_items(&[true, true]),
+        );
+        assert_eq!((held.status, held.percent), (Availability::Client, 100.0));
+        // Some pieces cut on top of the client part are still a client.
+        let held = holding(
+            false,
+            &progress(5, 40, 50, 400),
+            &client_items(&[true, true]),
+        );
+        assert_eq!(held.status, Availability::Client);
+    }
+
+    #[test]
+    fn a_half_done_client_says_what_is_missing_and_counts_only_what_it_needs() {
+        let held = holding(
+            false,
+            &progress(0, 40, 0, 400),
+            &client_items(&[true, false, false]),
+        );
+        assert_eq!(held.status, Availability::Partial);
+        assert_eq!(held.percent, 33.3);
+        assert_eq!(
+            held.lacking,
+            vec![("part1".to_string(), 100), ("part2".to_string(), 100)]
+        );
+        // Pieces alone, without the client part, are also a partial state.
+        let held = holding(
+            false,
+            &progress(3, 40, 30, 400),
+            &client_items(&[false, false]),
+        );
+        assert_eq!((held.status, held.percent), (Availability::Partial, 0.0));
+    }
+
+    #[test]
+    fn an_empty_network_offers_nothing_against_what_each_model_needs() {
+        let table = PeerTable::new();
+        for id in [ModelId::Qwen3_4b, ModelId::Qwen3_14b] {
+            let fit = network_fit(&table, id);
+            assert_eq!(fit.id, id.to_string());
+            assert_eq!(fit.offered.bytes, 0);
+            // At least the model's pieces with the keep margin.
+            let rung = crate::ladder::Rung::builtin(id);
+            let margin = rung.need as f64 * LADDER_MARGIN;
+            assert!(fit.needed.bytes as f64 >= margin, "{fit:?}");
         }
     }
 
     #[test]
-    fn availability_distinguishes_ready_partial_and_missing() {
-        let files = vec![file_view("a.gguf", true), file_view("tokenizer.json", true)];
-        let ready = model_pieces_of("qwen3-4b", (2, 2), (3, 3));
-        assert_eq!(
-            availability(&download_of(&ready, &files), &ready),
-            Availability::Ready
+    fn the_library_shows_what_the_network_offers_each_model() {
+        let mut status = status_of_16_gib();
+        let fit = NetworkFit {
+            id: "qwen3-4b".into(),
+            offered: Memory::of(24 << 30),
+            needed: Memory::of(17 << 30),
+        };
+        status.model.fits = vec![fit.clone()];
+        let views = model_views_at(&status, "", &[]);
+        let of = |id: &str| {
+            views
+                .iter()
+                .find(|v| v.id == id)
+                .unwrap()
+                .network_fit
+                .clone()
+        };
+        assert_eq!(of("qwen3-4b"), Some(fit));
+        assert_eq!(of("qwen3-14b"), None);
+    }
+
+    #[test]
+    fn a_model_without_anything_is_missing_and_a_whole_file_is_complete() {
+        let held = holding(
+            false,
+            &progress(0, 40, 0, 400),
+            &client_items(&[false, false]),
         );
-        // A client with its files is ready even if it serves no node pieces.
-        let client = model_pieces_of("qwen3-4b", (2, 2), (0, 3));
-        assert_eq!(
-            availability(&download_of(&client, &files), &client),
-            Availability::Ready
-        );
-        let partial = model_pieces_of("qwen3-4b", (1, 2), (0, 3));
-        let half = [
-            file_view("a.gguf", true),
-            file_view("tokenizer.json", false),
-        ];
-        assert_eq!(
-            availability(&download_of(&partial, &half), &partial),
-            Availability::Partial
-        );
-        let only_files = model_pieces_of("qwen3-4b", (0, 2), (0, 3));
-        assert_eq!(
-            availability(
-                &download_of(&only_files, &[file_view("a.gguf", true)]),
-                &only_files
-            ),
-            Availability::Partial
-        );
-        let missing = model_pieces_of("qwen3-4b", (0, 2), (0, 3));
-        assert_eq!(
-            availability(
-                &download_of(&missing, &[file_view("a.gguf", false)]),
-                &missing
-            ),
-            Availability::Missing
-        );
+        assert_eq!((held.status, held.percent), (Availability::Missing, 0.0));
+        // The small draft has no pieces: its file is all there is.
+        let held = holding(true, &Progress::default(), &client_items(&[true]));
+        assert_eq!(held.status, Availability::Ready);
+    }
+
+    /// The library over a folder with a verified GGUF of Qwen3.5-0.8B: never `Missing`, and
+    /// `/api/models` carries the same state the app shows.
+    #[test]
+    fn the_library_shows_a_verified_gguf_as_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = ModelId::Qwen35_0_8b;
+        let gguf = model.file();
+        let path = dir.path().join(gguf.name);
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(gguf.size)
+            .unwrap();
+        std::fs::write(dir.path().join(format!("{}.verified", gguf.name)), "mark").unwrap();
+        let views = model_views_at(&status_of_16_gib(), "", &[dir.path().to_path_buf()]);
+        let view = views.iter().find(|v| v.id == model.to_string()).unwrap();
+        assert_ne!(view.status, Availability::Missing);
+        assert_eq!(view.have_percent, 100.0);
+        let json = serde_json::to_value(view).unwrap();
+        assert!(["en disco", "listo"].contains(&json["status"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn the_library_counts_the_nodes_that_serve_a_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let views = model_views_at(&status_of_16_gib(), "", &[dir.path().to_path_buf()]);
+        let of = |id: &str| views.iter().find(|v| v.id == id).unwrap();
+        // `status_with` serves qwen3-4b from this node and nothing else.
+        assert_eq!(of("qwen3-4b").nodes, 1);
+        assert_eq!(of("qwen3-14b").nodes, 0);
     }
 
     fn status_with(models: Vec<ModelPieces>, disk_free: u64) -> Status {
@@ -1697,6 +2038,7 @@ mod tests {
             model: ModelState {
                 chosen: Some("qwen3-4b".into()),
                 ladder: ladder_entries(Ladder::builtin()),
+                fits: Vec::new(),
             },
             nodes: Nodes {
                 local: NodeStatus {
@@ -1717,6 +2059,8 @@ mod tests {
                     layer_micros: 0,
                 },
                 peers: Vec::new(),
+                connected: 0,
+                idle: Vec::new(),
             },
             models,
             downloads: Downloads {
@@ -1735,14 +2079,11 @@ mod tests {
                 bytes: Memory::of(0),
                 node_status_at: None,
             },
-            credits: Credits {
-                value: None,
-                formula: "",
-                note: "",
-            },
+            credits: Credits::default(),
             clients: Vec::new(),
             network: Vec::new(),
             votes: Vec::new(),
+            importing: None,
         }
     }
 
@@ -1758,7 +2099,7 @@ mod tests {
     fn the_catalogue_has_a_row_for_every_model_with_its_size_and_memory() {
         let dir = tempfile::tempdir().unwrap();
         let status = status_of_16_gib();
-        let views = model_views_at(&status, "", dir.path());
+        let views = model_views_at(&status, "", &[dir.path().to_path_buf()]);
         assert_eq!(views.len(), ModelId::value_variants().len() + 1);
         for view in views.iter().filter(|v| v.role != ModelRole::Draft) {
             assert!(view.total.bytes > 0, "{}", view.id);
@@ -1775,7 +2116,7 @@ mod tests {
     #[test]
     fn sensenova_loop_is_listed_selectable_and_outside_the_ladder() {
         let dir = tempfile::tempdir().unwrap();
-        let views = model_views_at(&status_of_16_gib(), "", dir.path());
+        let views = model_views_at(&status_of_16_gib(), "", &[dir.path().to_path_buf()]);
         let row = views
             .iter()
             .find(|v| v.id == "sensenova-loop-9b")
@@ -1788,7 +2129,7 @@ mod tests {
     #[test]
     fn a_model_larger_than_this_pc_needs_the_network_and_a_small_one_does_not() {
         let dir = tempfile::tempdir().unwrap();
-        let views = model_views_at(&status_of_16_gib(), "", dir.path());
+        let views = model_views_at(&status_of_16_gib(), "", &[dir.path().to_path_buf()]);
         let of = |id: &str| views.iter().find(|v| v.id == id).unwrap();
         assert!(of("qwen3.5-397b-a17b").needs_network);
         assert!(of("hy3").needs_network);
@@ -1808,7 +2149,7 @@ mod tests {
             let f = std::fs::File::create(dir.path().join(file.name)).unwrap();
             f.set_len(file.size).unwrap();
         }
-        let views = model_views_at(&status_of_16_gib(), "", dir.path());
+        let views = model_views_at(&status_of_16_gib(), "", &[dir.path().to_path_buf()]);
         let view = views.iter().find(|v| v.id == "qwen3.5-0.8b").unwrap();
         assert!(view.deletable);
         assert_ne!(view.status, Availability::Missing);
@@ -1825,7 +2166,7 @@ mod tests {
             ],
             7 << 30,
         );
-        let views = model_views_at(&status, "qwen3-4b", dir.path());
+        let views = model_views_at(&status, "qwen3-4b", &[dir.path().to_path_buf()]);
         assert_eq!(
             views.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
             catalogue::entries()
@@ -1835,9 +2176,8 @@ mod tests {
         );
         let four = &views[2];
         assert!(four.selected);
-        // Without the GGUFs in the test directory the pieces are ready but the
-        // whole set is partial; `availability` is tested apart.
-        assert_eq!(four.status, Availability::Partial);
+        // Every piece and client file is in the snapshot: complete on this PC.
+        assert_eq!(four.status, Availability::Ready);
         assert_eq!(
             four.downloaded.bytes, 300,
             "solo lo que está en la snapshot"
@@ -1887,7 +2227,7 @@ mod tests {
     fn the_library_lists_qwen4_with_its_client_files_and_the_ple_table() {
         let dir = tempfile::tempdir().unwrap();
         let status = status_with(Vec::new(), 7 << 30);
-        let views = model_views_at(&status, "qwen3-4b", dir.path());
+        let views = model_views_at(&status, "qwen3-4b", &[dir.path().to_path_buf()]);
         let qwen4 = views.iter().find(|v| v.id == "qwen4-35b-a3b").unwrap();
         assert_eq!(qwen4.label, "Qwen4-35B-A3B");
         assert_eq!(qwen4.role, ModelRole::Library);
@@ -1920,7 +2260,7 @@ mod tests {
             total: Memory::of(8 << 30),
         });
         let needs = |status: &Status| -> Vec<(String, bool)> {
-            model_views_at(status, "qwen3-4b", dir.path())
+            model_views_at(status, "qwen3-4b", &[dir.path().to_path_buf()])
                 .into_iter()
                 .map(|v| (v.id, v.needs_network))
                 .collect()
@@ -1943,7 +2283,7 @@ mod tests {
     fn the_library_offers_hy3_by_pieces() {
         assert_eq!(catalogue::find("hy3"), Some(Some(ModelId::Hy3)));
         let dir = tempfile::tempdir().unwrap();
-        let views = model_views_at(&offline_status(), "", dir.path());
+        let views = model_views_at(&offline_status(), "", &[dir.path().to_path_buf()]);
         let view = views.iter().find(|v| v.id == "hy3").expect("no row");
         assert_eq!(view.label, "Hy3");
         assert!(view.selectable);
@@ -1971,7 +2311,7 @@ mod tests {
     #[test]
     fn hy3_download_from_the_panel_stays_under_2_gb() {
         let dir = tempfile::tempdir().unwrap();
-        let views = model_views_at(&offline_status(), "", dir.path());
+        let views = model_views_at(&offline_status(), "", &[dir.path().to_path_buf()]);
         let view = views.iter().find(|v| v.id == "hy3").expect("no row");
         let bytes: u64 = view.files.iter().map(|f| f.bytes.bytes).sum();
         assert!(bytes < 2_000_000_000, "{bytes}");
@@ -2003,13 +2343,40 @@ mod tests {
         let note_with_ram = |gib: u64| {
             let mut status = offline_status();
             status.nodes.local.ram.total = Memory::of(gib << 30);
-            let views = model_views_at(&status, "", dir.path());
+            let views = model_views_at(&status, "", &[dir.path().to_path_buf()]);
             let view = views.into_iter().find(|v| v.id == "hy3").unwrap();
             assert!(view.selectable);
             view.note
         };
         assert!(note_with_ram(15).starts_with("needs the network:"));
         assert!(note_with_ram(512).starts_with("chosen by hand:"));
+    }
+
+    #[test]
+    fn connected_counts_links_that_serve_nothing_but_not_this_machines_own_node() {
+        let (mine, other, bootstrap) = (PeerId::random(), PeerId::random(), PeerId::random());
+        let mut table = PeerTable::new();
+        for peer in [mine, other, bootstrap] {
+            table.apply(&NetEvent::PeerInfo {
+                peer,
+                holdings: None,
+                addrs: Vec::new(),
+            });
+        }
+        let mine = mine.to_string();
+        let others = connected_peers(&table, |peer| peer == mine);
+        assert_eq!(others.len(), 2);
+        assert!(others.iter().all(|node| node.peer != mine));
+        assert_eq!(connected_peers(&table, |_| false).len(), 3);
+        assert!(connected_peers(&PeerTable::new(), |_| false).is_empty());
+    }
+
+    #[test]
+    fn a_status_of_an_earlier_node_reads_without_connected() {
+        let mut json = serde_json::to_value(status_with(Vec::new(), 1 << 30)).unwrap();
+        json["nodes"].as_object_mut().unwrap().remove("connected");
+        let old: Status = serde_json::from_value(json).unwrap();
+        assert_eq!(old.nodes.connected, 0);
     }
 
     #[test]
@@ -2103,16 +2470,40 @@ mod tests {
         assert!(json["turns_for_peers"].is_null());
         assert!(json["bytes_shared"].is_null());
         assert!(json["node_status_at"].is_null());
-        assert_eq!(credits_for(None, 2, 7), None);
-        assert_eq!(credits_for(Some(3), 2, 7), Some(15.0));
-        let credits = Credits {
-            value: credits_for(Some(3), 2, 7),
-            formula: CREDITS_FORMULA,
-            note: CREDITS_NOTE,
-        };
-        let json = serde_json::to_value(&credits).unwrap();
-        assert_eq!(json["value"], 15.0);
-        assert!(json["note"].as_str().unwrap().contains("M3 no activo"));
+        let credits = Credits::of_node(None);
+        assert_eq!(credits.value, None);
+        assert!(credits.peers.is_empty());
+    }
+
+    #[test]
+    fn the_credits_are_read_from_the_ledger_of_the_node() {
+        let json = serde_json::json!({
+            "ledger": {
+                "served": 120, "confirmed": 80, "received": 30,
+                "peers": [
+                    { "peer": "12D3KooWa", "served": 120, "confirmed": 80, "received": 0 },
+                    { "peer": "broken" },
+                ],
+            },
+        });
+        let credits = Credits::of_node(Some(&json));
+        assert_eq!(
+            (credits.value, credits.confirmed, credits.received),
+            (Some(120), Some(80), Some(30))
+        );
+        assert_eq!(
+            credits.peers,
+            [CreditPeer {
+                peer: "12D3KooWa".into(),
+                given: 120,
+                confirmed: 80,
+                received: 0
+            }]
+        );
+        assert!(credits.note.contains("sin economía"));
+        // A status file from a node without a ledger says nothing.
+        let old = Credits::of_node(Some(&serde_json::json!({ "updated": 1 })));
+        assert_eq!((old.value, old.confirmed, old.received), (None, None, None));
     }
     #[test]
     fn the_chosen_model_is_read_from_the_saved_choice() {

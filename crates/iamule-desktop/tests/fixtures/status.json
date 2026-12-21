@@ -14,8 +14,11 @@
     "turns_for_peers": null
   },
   "credits": {
+    "confirmed": null,
     "formula": "",
     "note": "",
+    "peers": [],
+    "received": null,
     "value": null
   },
   "downloads": {
@@ -81,8 +84,10 @@
       }
     }
   },
+  "importing": null,
   "model": {
     "chosen": "qwen3-4b",
+    "fits": [],
     "ladder": [
       {
         "id": "glm-4.7-flash",
@@ -133,6 +138,9 @@
   },
   "models": [],
   "models_dir": {
+    "folders": [
+      "models"
+    ],
     "path": "C:\\Users\\someone\\AppData\\Local\\IAMule\\models",
     "source": "default"
   },
@@ -175,6 +183,14 @@
     }
   ],
   "nodes": {
+    "connected": 2,
+    "idle": [
+      {
+        "link": "direct",
+        "peer": "12D3KooWIdlePeerWithoutLayers",
+        "rtt_ms": 41.0
+      }
+    ],
     "local": {
       "caches": null,
       "device": "cpu",

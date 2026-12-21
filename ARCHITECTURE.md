@@ -31,6 +31,7 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
   - `crates/iamule/src/models_dir.rs`: resolves which folder models live in and why.
   - `crates/iamule/src/local_gguf.rs`: discovers local copies of exact GGUF files.
   - `crates/iamule/src/store.rs`: pieces on disk and HTTP byte-range downloads.
+  - `crates/iamule/src/transfers.rs`: registry of every transfer of the process (files, pieces, imports, libraries, what is sent) for the Downloads screen; the node and the API each save theirs to `iamule-downloads-{node,api}.json` beside the status file, and `GET /api/downloads` joins them.
   - `crates/iamule/src/pieces.rs`: piece exchange between nodes (`PieceLane`).
 - **Selection and placement**
   - `crates/iamule/src/ladder.rs`: model ladder deciding which model the network serves.
@@ -139,6 +140,8 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
 - `crates/iamule-net/src/holdings.rs`: announces what each node holds.
 - `crates/iamule-net/src/pieces.rs`: `/iamule/pieces/0.1.0` piece slice transfer.
 - `crates/iamule-net/src/chat.rs`: `/iamule/chat/0.1.0` streamed chat protocol.
+- `crates/iamule-net/src/receipt.rs`: `/iamule/receipt/0.1.0` signed receipts for the work a peer ran.
+- `crates/iamule-net/src/ledger.rs`: per-peer accounting (given, received, confirmed by receipts) kept next to the identity file.
 - `crates/iamule-net/src/gateway.rs`: `/iamule/gateway/0.1.0` client traffic relay through a local node.
 - `crates/iamule-net/src/nat.rs`: reachability and advertised address tracking.
 - `crates/iamule-net/src/amino.rs`: IPFS Amino DHT bootstrap discovery.
@@ -169,8 +172,8 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
 
 ### `crates/iamule-desktop`
 
-- Source (`crates/iamule-desktop/src/*.rs`): `lib.rs`, `main.rs`, `agent_config.rs`, `agents.rs`, `bridge.rs`, `chat.rs`, `chats.rs`, `client.rs`, `connection.rs`, `control.rs`, `i18n.rs`, `instance.rs`, `library.rs`, `session.rs`, `settings.rs`, `status.rs`, `testserver.rs`, `update.rs`, `view.rs`; `i18n.rs` reads the gettext catalogues in `lang/` that Slint bundles too.
-- UI (`crates/iamule-desktop/ui/*.slint`): `about`, `agents`, `app`, `chat`, `empty`, `folder_hint`, `home`, `models`, `network`, `settings`, `sidebar`, `simple`, `theme`.
+- Source (`crates/iamule-desktop/src/*.rs`): `lib.rs`, `main.rs`, `agent_config.rs`, `agents.rs`, `bridge.rs`, `chat.rs`, `chats.rs`, `client.rs`, `connection.rs`, `control.rs`, `downloads.rs` (what `GET /api/downloads` returns), `i18n.rs`, `instance.rs`, `library.rs`, `session.rs`, `settings.rs`, `status.rs`, `testserver.rs`, `update.rs`, `view.rs`; `i18n.rs` reads the gettext catalogues in `lang/` that Slint bundles too.
+- UI (`crates/iamule-desktop/ui/*.slint`): `about`, `agents`, `app`, `chat`, `downloads`, `empty`, `folder_hint`, `home`, `models`, `network`, `settings`, `sidebar`, `simple`, `theme`.
 - Build and tests: `crates/iamule-desktop/build.rs`, `crates/iamule-desktop/tests/{catalogues,chat_real,exe_icon,icons,opencode_real,theme,ui,ui_language,ui_settings}.rs`.
 
 ## Request flow

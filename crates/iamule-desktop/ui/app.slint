@@ -6,12 +6,12 @@ import { AboutPage } from "about.slint";
 import { NetworkPage, PeerRow } from "network.slint";
 import { AgentRow, ActivityRow } from "agents.slint";
 import { HomePage, ChatRow } from "home.slint";
-import { ChatMessageRow, ChatBlock, BlockKind } from "chat.slint";
+import { ChatMessageRow, ChatBlock, BlockKind, ModelChoice } from "chat.slint";
 import { ModelsPage, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow } from "models.slint";
 import { SettingsPage } from "settings.slint";
-import { FolderHint } from "folder_hint.slint";
+import { DownloadsPage, TransferRow } from "downloads.slint";
 
-export { Page, Theme, KeyValue, PeerRow, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, ChatBlock, BlockKind }
+export { Page, Theme, KeyValue, TransferRow, PeerRow, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, ChatBlock, BlockKind, ModelChoice }
 
 export component AppWindow inherits Window {
     title: "IAMule";
@@ -66,6 +66,14 @@ export component AppWindow inherits Window {
     in property <[SegmentRow]> model-segments;
     in property <[VoteRow]> votes;
     in property <[KeyValue]> downloads;
+    // The Downloads screen: every transfer, how the last download ended, and what this node sent.
+    in property <[TransferRow]> transfers;
+    in property <string> downloads-banner;
+    in property <bool> downloads-banner-warn;
+    in property <[KeyValue]> sent;
+    in property <string> sent-total;
+    in property <bool> downloads-active;
+    callback download-resume(string);
     in property <[KeyValue]> credit-rows;
     in-out property <int> selected-model: -1;
     // The catalogue of the Models screen.
@@ -85,7 +93,12 @@ export component AppWindow inherits Window {
     in property <string> chat-transcript;
     in property <bool> chat-busy;
     in property <string> chat-notice;
+    in property <string> chat-action;
+    in property <string> chat-pending;
+    in property <string> chat-restore;
     in property <[string]> chat-model-options;
+    in property <[ModelChoice]> chat-model-rows;
+    callback chat-model-query(string);
     in-out property <int> chat-model-index;
     in property <string> chat-model-label;
     in property <string> chat-context;
@@ -96,7 +109,7 @@ export component AppWindow inherits Window {
     callback chat-send(string);
     callback chat-stop();
     callback chat-retry();
-    callback chat-model-chosen(string);
+    callback chat-model-chosen(int);
 
     // The agents of the home screen.
     in property <[AgentRow]> agents;
@@ -131,9 +144,10 @@ export component AppWindow inherits Window {
     in property <bool> require-key;
     in property <bool> require-key-known;
     in property <string> models-folder;
+    in property <[string]> models-folders;
     in property <bool> models-folder-locked;
     in property <string> settings-notice;
-    in-out property <string> folder-text: root.models-folder;
+    in-out property <string> folder-text;
     in property <int> ram-share: 70;
     in property <int> gpu-share: 90;
     in property <string> ram-share-fixed;
@@ -144,6 +158,13 @@ export component AppWindow inherits Window {
     in property <string> update-version;
     in property <string> update-status;
     in property <bool> update-busy;
+    in property <string> cuda-status;
+    in property <string> cuda-button;
+    in property <bool> cuda-busy;
+    in property <bool> update-failed;
+    in property <string> update-notes;
+    in property <string> update-page;
+    in property <string> update-network;
     in-out property <bool> confirm-update;
     in property <bool> folder-hint;
     property <bool> folder-picker-enabled: !root.read-only && !root.models-folder-locked;
@@ -157,10 +178,14 @@ export component AppWindow inherits Window {
     callback language-chosen(string);
     callback language-named(string);
     callback models-folder-chosen(string);
+    callback models-folder-removed(int);
+    callback models-folder-raised(int);
     callback pick-models-folder();
     callback memory-shares-chosen(int, int);
     callback updates-toggled(bool);
     callback update-confirmed();
+    callback cuda-clicked();
+    callback update-page-opened(string);
 
     function apply-theme() {
         Theme.mode = root.theme;
@@ -171,9 +196,6 @@ export component AppWindow inherits Window {
     }
     changed theme => {
         root.apply-theme();
-    }
-    changed models-folder => {
-        root.folder-text = root.models-folder;
     }
     changed ram-share => {
         root.ram-draft = root.ram-share;
@@ -225,8 +247,15 @@ export component AppWindow inherits Window {
                     chat-transcript: root.chat-transcript;
                     chat-busy: root.chat-busy;
                     chat-notice: root.chat-notice;
+                    chat-action: root.chat-action;
+                    chat-pending: root.chat-pending;
+                    chat-restore: root.chat-restore;
                     chat-model-options: root.chat-model-options;
                     chat-model-index <=> root.chat-model-index;
+                    chat-model-rows: root.chat-model-rows;
+                    chat-model-query(query) => {
+                        root.chat-model-query(query);
+                    }
                     chat-model-label: root.chat-model-label;
                     chat-context: root.chat-context;
                     agents: root.agents;
@@ -266,6 +295,9 @@ export component AppWindow inherits Window {
                     }
                     chat-retry => {
                         root.chat-retry();
+                    }
+                    see-downloads => {
+                        root.page = Page.downloads;
                     }
                     chat-model-chosen(model) => {
                         root.chat-model-chosen(model);
@@ -316,20 +348,19 @@ export component AppWindow inherits Window {
                     download(id) => { root.model-download(id); }
                     delete(id) => { root.model-delete(id); }
                 }
-                if root.page == Page.downloads: VerticalLayout {
-                    spacing: Theme.space-m;
-                    if root.folder-hint: FolderHint {
-                        picker-enabled: root.folder-picker-enabled;
-                        pick-models-folder => {
-                            root.pick-models-folder();
-                        }
-                    }
-                    KeyValueList {
-                        vertical-stretch: 1;
-                        title: @tr("Downloads");
-                        rows: root.downloads;
-                        empty-text: root.data-state != "" ? root.data-state : @tr("No data.");
-                    }
+                if root.page == Page.downloads: DownloadsPage {
+                    transfers: root.transfers;
+                    banner: root.downloads-banner;
+                    banner-warn: root.downloads-banner-warn;
+                    sent: root.sent;
+                    sent-total: root.sent-total;
+                    disk: root.downloads;
+                    data-state: root.data-state;
+                    read-only: root.read-only;
+                    folder-hint: root.folder-hint;
+                    folder-picker-enabled: root.folder-picker-enabled;
+                    resume(id) => { root.download-resume(id); }
+                    pick-models-folder => { root.pick-models-folder(); }
                 }
                 if root.page == Page.credits: KeyValueList {
                     title: @tr("Credits");
@@ -345,6 +376,7 @@ export component AppWindow inherits Window {
                     require-key: root.require-key;
                     require-key-known: root.require-key-known;
                     models-folder: root.models-folder;
+                    models-folders: root.models-folders;
                     models-folder-locked: root.models-folder-locked;
                     settings-notice: root.settings-notice;
                     read-only: root.read-only;
@@ -366,6 +398,10 @@ export component AppWindow inherits Window {
                     update-version: root.update-version;
                     update-status: root.update-status;
                     update-busy: root.update-busy;
+                    cuda-status: root.cuda-status;
+                    cuda-button: root.cuda-button;
+                    cuda-busy: root.cuda-busy;
+                    cuda-clicked => { root.cuda-clicked(); }
                     updates-toggled(v) => { root.updates-toggled(v); }
                     update-clicked => { root.confirm-update = true; }
                     share-toggled(v) => { root.share-toggled(v); }
@@ -378,6 +414,8 @@ export component AppWindow inherits Window {
                     language-chosen(v) => { root.language-chosen(v); }
                     language-named(v) => { root.language-named(v); }
                     models-folder-chosen(v) => { root.models-folder-chosen(v); }
+                    models-folder-removed(v) => { root.models-folder-removed(v); }
+                    models-folder-raised(v) => { root.models-folder-raised(v); }
                     pick-models-folder => { root.pick-models-folder(); }
                     internet-toggled(v) => { root.internet-toggled(v); }
                 }
@@ -398,6 +436,7 @@ export component AppWindow inherits Window {
         can-stop: root.can-stop;
         connection: root.connection;
         connecting: root.connecting;
+        downloads-active: root.downloads-active;
         start-clicked => {
             root.start-clicked();
         }
@@ -412,6 +451,21 @@ export component AppWindow inherits Window {
         language-current: root.language-current;
         language-chosen(code) => {
             root.language-chosen(code);
+        }
+        app-version: root.version;
+        check-updates: root.check-updates;
+        update-version: root.update-version;
+        update-status: root.update-status;
+        update-notes: root.update-notes;
+        update-page: root.update-page;
+        update-network: root.update-network;
+        update-busy: root.update-busy;
+        update-failed: root.update-failed;
+        update-clicked => {
+            root.confirm-update = true;
+        }
+        update-page-opened(url) => {
+            root.update-page-opened(url);
         }
     }
 

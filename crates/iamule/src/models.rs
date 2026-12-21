@@ -9,8 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
+
+use crate::transfers::{
+    self, BadChecksum, Exhausted, Kind, Origin, Purpose, StopReason, Transfer, Why,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelFile<'a> {
@@ -1394,15 +1398,23 @@ pub(crate) enum Failure {
 pub(crate) fn is_retryable(e: &ureq::Error) -> bool {
     match e {
         ureq::Error::StatusCode(c) => *c >= 500 || *c == 429,
-        ureq::Error::Timeout(_)
-        | ureq::Error::Io(_)
-        | ureq::Error::ConnectionFailed
-        | ureq::Error::HostNotFound => true,
-        _ => false,
+        other => is_network(other),
     }
 }
 
-/// Where the models are kept: see `models_dir` for how the folder is chosen.
+/// Whether `e` is the network failing: it dropped, went silent or could not be reached.
+pub(crate) fn is_network(e: &ureq::Error) -> bool {
+    matches!(
+        e,
+        ureq::Error::Timeout(_)
+            | ureq::Error::Io(_)
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::HostNotFound
+    )
+}
+
+/// Where new downloads go: the first models folder (see `models_dir` for how the
+/// folders are chosen).
 pub fn default_dir() -> PathBuf {
     crate::models_dir::current().path.clone()
 }
@@ -1431,20 +1443,21 @@ pub(crate) fn test_model_path(id: ModelId) -> PathBuf {
     }
 }
 
-/// The files not yet in `dir` (absent, or not the expected size). Only the size
+/// The files not yet in `dirs` (absent, or not the expected size). Only the size
 /// is checked, so a corrupt file of the right size counts as present here;
 /// `ensure` verifies the bytes and replaces it.
-pub fn missing<'a>(dir: &Path, files: &[ModelFile<'a>]) -> Vec<ModelFile<'a>> {
-    files
-        .iter()
-        .filter(|f| fs::metadata(dir.join(f.name)).map_or(true, |m| m.len() != f.size))
-        .copied()
-        .collect()
+/// A file counts as present if any folder of `dirs` has it.
+pub fn missing_in<'a>(dirs: &[impl AsRef<Path>], files: &[ModelFile<'a>]) -> Vec<ModelFile<'a>> {
+    let present = |f: &ModelFile| {
+        dirs.iter()
+            .any(|dir| fs::metadata(dir.as_ref().join(f.name)).is_ok_and(|m| m.len() == f.size))
+    };
+    files.iter().filter(|f| !present(f)).copied().collect()
 }
 
-/// Whether every GGUF of `model` is in the models folder (by size, as `missing`).
+/// Whether every GGUF of `model` is in the models folders (by size, as `missing_in`).
 pub fn on_disk(model: ModelId) -> bool {
-    missing(&default_dir(), model.files()).is_empty()
+    missing_in(crate::models_dir::folders(), model.files()).is_empty()
 }
 
 /// Callers that still pass one file of a split model get all of its GGUFs.
@@ -1467,12 +1480,28 @@ fn with_split_ggufs<'a>(files: &[ModelFile<'a>]) -> Vec<ModelFile<'a>> {
 /// `models/` folder), then it asks and downloads what is missing. Answers
 /// `false` if the user declined the download.
 pub fn ensure(dir: &Path, files: &[ModelFile], assume_yes: bool) -> Result<bool> {
+    ensure_for(dir, files, assume_yes, "", &Why::client())
+}
+
+/// `ensure`, saying what the files are for and which catalogue model they belong to,
+/// so the Downloads screen can show it.
+pub fn ensure_for(
+    dir: &Path,
+    files: &[ModelFile],
+    assume_yes: bool,
+    model: &str,
+    why: &Why,
+) -> Result<bool> {
     let files = &with_split_ggufs(files);
     let mut todo = Vec::new();
     for file in files {
+        // An exact copy in any of the models folders is already installed.
+        if exact_in(crate::models_dir::folders(), file) {
+            continue;
+        }
         // `install` also checks the destination: a file of the right size but
         // wrong bytes is replaced without any network request.
-        match crate::local_gguf::install(file, dir) {
+        match crate::local_gguf::install(file, dir, model, why) {
             Ok(true) => continue,
             Ok(false) => {}
             // A copy that fails (the source changed, an I/O error on the library
@@ -1502,44 +1531,126 @@ pub fn ensure(dir: &Path, files: &[ModelFile], assume_yes: bool) -> Result<bool>
         return Ok(false);
     }
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    for f in &todo {
-        download_shown(f, dir)?;
+    // Every file is queued before the first one downloads, so the screen shows the line.
+    let mut queued = todo
+        .iter()
+        .map(|f| begin_transfer(f, model, why))
+        .collect::<Vec<_>>()
+        .into_iter();
+    for (f, transfer) in todo.iter().zip(queued.by_ref()) {
+        if let Err(e) = download_tracked(f, dir, transfer) {
+            // The files behind it did not even start: they stop for the same reason.
+            let (reason, status) = StopReason::of(&e, false);
+            for rest in queued {
+                rest.stopped(reason, status);
+            }
+            return Err(e);
+        }
         crate::local_gguf::mark_verified(&dir.join(f.name), f);
     }
     Ok(true)
 }
 
-/// `download`, its progress shown on the console.
-pub fn download_shown(f: &ModelFile, dir: &Path) -> Result<()> {
+/// Whether any of `folders` holds an exact copy of `file` (size and SHA-256).
+fn exact_in(folders: &[PathBuf], file: &ModelFile) -> bool {
+    (folders.iter()).any(|dir| crate::local_gguf::is_exact(&dir.join(file.name), file))
+}
+
+fn begin_transfer(f: &ModelFile, model: &str, why: &Why) -> Transfer {
+    let kind = if why.purpose == Purpose::Libraries {
+        Kind::Library
+    } else {
+        Kind::File
+    };
+    transfers::global().begin(kind, f.name, model, f.size, why)
+}
+
+/// `download`, its progress shown on the console and on the Downloads screen.
+pub fn download_shown(f: &ModelFile, dir: &Path, model: &str, why: &Why) -> Result<()> {
+    download_tracked(f, dir, begin_transfer(f, model, why))
+}
+
+fn download_tracked(f: &ModelFile, dir: &Path, transfer: Transfer) -> Result<()> {
     let mut last = Instant::now();
     let started = Instant::now();
     let mut first = None;
-    download(f, dir, |done| {
-        let first = *first.get_or_insert(done);
-        if last.elapsed() >= Duration::from_millis(500) || done == f.size {
-            last = Instant::now();
-            let rate = (done - first) as f64 / started.elapsed().as_secs_f64().max(1e-3);
-            eprint!(
-                "\r  {}  {:>3.0}%  {} of {}  {}/s      ",
-                f.name,
-                100.0 * done as f64 / f.size as f64,
-                human(done),
-                human(f.size),
-                human(rate as u64)
-            );
+    let downloaded = download_steps(f, dir, &mut |step| match step {
+        Step::Bytes(done) => {
+            transfer.advance(done);
+            let first = *first.get_or_insert(done);
+            if last.elapsed() >= Duration::from_millis(500) || done == f.size {
+                last = Instant::now();
+                let rate = (done - first) as f64 / started.elapsed().as_secs_f64().max(1e-3);
+                eprint!(
+                    "\r  {}  {:>3.0}%  {} of {}  {}/s      ",
+                    f.name,
+                    100.0 * done as f64 / f.size as f64,
+                    human(done),
+                    human(f.size),
+                    human(rate as u64)
+                );
+            }
         }
-    })
-    .with_context(|| format!("downloading {}", f.name))?;
-    eprintln!("\r  {}  done, verified{:40}", f.name, "");
-    Ok(())
+        Step::Source(url) => {
+            let (origin, host) = origin_of(url);
+            transfer.origin(origin, host);
+        }
+        Step::Retry(attempt) => transfer.retrying(attempt),
+        Step::Verifying => transfer.verifying(),
+    });
+    match downloaded {
+        Ok(()) => {
+            transfer.done();
+            eprintln!("\r  {}  done, verified{:40}", f.name, "");
+            Ok(())
+        }
+        Err(e) => {
+            let (reason, status) = StopReason::of(&e, false);
+            transfer.stopped(reason, status);
+            Err(e).with_context(|| format!("downloading {}", f.name))
+        }
+    }
+}
+
+/// The origin a download URL stands for, and its host.
+pub(crate) fn origin_of(url: &str) -> (Origin, &str) {
+    let host = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    if host == "huggingface.co" {
+        (Origin::HuggingFace, host)
+    } else {
+        (Origin::Mirror, host)
+    }
+}
+
+/// What a download reports while it runs.
+pub(crate) enum Step<'a> {
+    /// Bytes on disk so far.
+    Bytes(u64),
+    /// The source (URL) the next bytes come from.
+    Source(&'a str),
+    /// Attempt number (2 or more) after a failed one.
+    Retry(u32),
+    /// All bytes are on disk; the SHA-256 is being computed.
+    Verifying,
 }
 
 pub fn confirm(question: &str) -> Result<bool> {
+    confirm_from(io::stdin().lock(), question)
+}
+
+/// `confirm` reading the answer from `input`: a console, a pipe or a test.
+fn confirm_from(mut input: impl BufRead, question: &str) -> Result<bool> {
     eprint!("{question}");
     io::stderr().flush()?;
     let mut answer = String::new();
-    // End of input (no console) counts as "no": never download unasked.
-    if io::stdin().lock().read_line(&mut answer)? == 0 {
+    // End of input (no console: the desktop app starts the node with a null stdin) counts
+    // as "no": never download unasked, and never wait.
+    if input.read_line(&mut answer)? == 0 {
         eprintln!();
         return Ok(false);
     }
@@ -1567,9 +1678,10 @@ fn transfer(
     url: &str,
     part: &Path,
     mut have: u64,
-    progress: &mut impl FnMut(u64),
+    progress: &mut dyn FnMut(Step),
 ) -> std::result::Result<u64, Failure> {
-    let fatal = |e: &dyn std::fmt::Display| Failure::Fatal(anyhow::anyhow!("{e}"));
+    // Keeps the error's type: a full disk is told apart from other failures.
+    let fatal = |e: std::io::Error| Failure::Fatal(e.into());
     let mut request = http().get(url);
     if have > 0 {
         request = request.header("Range", format!("bytes={have}-"));
@@ -1594,11 +1706,14 @@ fn transfer(
         .append(resumed)
         .truncate(!resumed)
         .open(part)
-        .map_err(|e| fatal(&e))?;
+        .map_err(fatal)?;
     let mut body = response.body_mut().with_config().limit(u64::MAX).reader();
     let mut buf = vec![0u8; 1 << 20];
     loop {
-        let n = body.read(&mut buf).map_err(|e| Failure::Retry(e.into()))?;
+        // A body that breaks is the network: say so, as a request that fails does.
+        let n = body
+            .read(&mut buf)
+            .map_err(|e| Failure::Retry(ureq::Error::Io(e).into()))?;
         if n == 0 {
             break;
         }
@@ -1608,11 +1723,11 @@ fn transfer(
                 file.size
             )));
         }
-        out.write_all(&buf[..n]).map_err(|e| fatal(&e))?;
+        out.write_all(&buf[..n]).map_err(fatal)?;
         have += n as u64;
-        progress(have);
+        progress(Step::Bytes(have));
     }
-    out.flush().map_err(|e| fatal(&e))?;
+    out.flush().map_err(fatal)?;
     Ok(have)
 }
 
@@ -1622,10 +1737,25 @@ fn transfer(
 /// next source resumes where the last stopped. A source that resumed bytes some other
 /// left and then fails the checksum starts over from byte 0 once (the bad bytes may not be
 /// its own).
+#[cfg(test)]
 pub fn download(file: &ModelFile, dir: &Path, mut progress: impl FnMut(u64)) -> Result<()> {
+    download_steps(file, dir, &mut |step| {
+        if let Step::Bytes(done) = step {
+            progress(done);
+        }
+    })
+}
+
+/// `download`, reporting every `Step`.
+pub(crate) fn download_steps(
+    file: &ModelFile,
+    dir: &Path,
+    progress: &mut dyn FnMut(Step),
+) -> Result<()> {
     let part = dir.join(format!("{}.part", file.name));
     first_ok(mirrors(file.url), file.name, |url| {
-        download_from(file, url, &part, &mut progress)
+        progress(Step::Source(url));
+        download_from(file, url, &part, progress)
     })?;
     replace_file(&part, &dir.join(file.name))
 }
@@ -1653,7 +1783,7 @@ fn download_from(
     file: &ModelFile,
     url: &str,
     part: &Path,
-    progress: &mut impl FnMut(u64),
+    progress: &mut dyn FnMut(Step),
 ) -> Result<()> {
     let mut have = fs::metadata(part).map_or(0, |m| m.len());
     if have > file.size {
@@ -1685,7 +1815,7 @@ fn download_from(
             break;
         }
         if attempt >= DOWNLOAD_ATTEMPTS {
-            return Err(failure);
+            return Err(failure.context(Exhausted(DOWNLOAD_ATTEMPTS)));
         }
         let wait = RETRY_WAIT * (1 << (attempt - 1));
         tracing::warn!(
@@ -1694,6 +1824,7 @@ fn download_from(
         );
         std::thread::sleep(wait);
         attempt += 1;
+        progress(Step::Retry(attempt));
     }
     // An incomplete file is kept so the next attempt resumes it.
     ensure!(
@@ -1703,6 +1834,7 @@ fn download_from(
         human(file.size)
     );
 
+    progress(Step::Verifying);
     let actual = sha256_hex(part)?;
     if actual != file.sha256 {
         fs::remove_file(part)?;
@@ -1713,15 +1845,20 @@ fn download_from(
             );
             return download_from(file, url, part, progress);
         }
-        bail!(
-            "checksum mismatch (expected {}, got {actual}); the file was discarded",
+        return Err(anyhow::Error::new(BadChecksum).context(format!(
+            "expected {}, got {actual}; the file was discarded",
             file.sha256
-        );
+        )));
     }
     Ok(())
 }
 
 pub(crate) fn sha256_hex(path: &Path) -> Result<String> {
+    sha256_hex_counting(path, |_| {})
+}
+
+/// `sha256_hex`, telling `on_read` how many bytes each read brought.
+pub(crate) fn sha256_hex_counting(path: &Path, mut on_read: impl FnMut(u64)) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -1731,6 +1868,7 @@ pub(crate) fn sha256_hex(path: &Path) -> Result<String> {
             break;
         }
         hasher.update(&buf[..n]);
+        on_read(n as u64);
     }
     Ok(hex_of(hasher))
 }
@@ -1761,6 +1899,18 @@ mod tests {
 
     use super::*;
     use crate::testserver::{Mode, Server};
+
+    #[test]
+    fn confirm_reads_the_answer_from_any_reader_and_no_input_is_no() {
+        let ask = |input: &str| confirm_from(input.as_bytes(), "? ").unwrap();
+        // A pipe (`echo y | iamule download`) answers like a console.
+        for yes in ["y\n", "Y\n", "yes\n", "s\n", "sí\n", "\n"] {
+            assert!(ask(yes), "{yes:?}");
+        }
+        for no in ["n\n", "no\n", "x\n", ""] {
+            assert!(!ask(no), "{no:?}");
+        }
+    }
 
     #[test]
     fn glm53_flash_shards_are_listed_in_order() {
@@ -1880,13 +2030,56 @@ mod tests {
             size: body().len() as u64,
             sha256: &sha,
         };
-        assert_eq!(missing(dir.path(), &[file]).len(), 1);
+        assert_eq!(missing_in(&[dir.path()], &[file]).len(), 1);
         let mut seen = 0;
         download(&file, dir.path(), |done| seen = done).unwrap();
         assert_eq!(seen, file.size);
         assert_eq!(fs::read(dir.path().join("m.gguf")).unwrap(), body());
         assert!(!dir.path().join("m.gguf.part").exists());
-        assert!(missing(dir.path(), &[file]).is_empty());
+        assert!(missing_in(&[dir.path()], &[file]).is_empty());
+    }
+
+    #[test]
+    fn an_exact_copy_in_another_folder_counts_as_installed() {
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let folders = [first.path().to_path_buf(), second.path().to_path_buf()];
+        let sha = hash_of(&body());
+        let file = model_file("http://unused.invalid/m.gguf", &sha);
+        assert!(!exact_in(&folders, &file));
+        // A truncated copy in the first folder does not count...
+        fs::write(first.path().join("m.gguf"), &body()[..3]).unwrap();
+        assert!(!exact_in(&folders, &file));
+        // ...and the exact one in the second does.
+        fs::write(second.path().join("m.gguf"), body()).unwrap();
+        assert!(exact_in(&folders, &file));
+    }
+
+    #[test]
+    fn the_files_behind_a_failed_one_stop_for_the_same_reason() {
+        use crate::transfers::{State, StopReason};
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(body());
+        server.set_mode(Mode::Gone);
+        let sha = hash_of(&body());
+        let file = |name| ModelFile {
+            name,
+            url: &server.url,
+            size: body().len() as u64,
+            sha256: &sha,
+        };
+        let files = [file("queued-first.gguf"), file("queued-second.gguf")];
+        ensure_for(dir.path(), &files, true, "queue-test", &Why::client()).unwrap_err();
+        let rows: Vec<_> = crate::transfers::global()
+            .rows()
+            .into_iter()
+            .filter(|r| r.model == "queue-test")
+            .collect();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.state, State::Stopped, "{}", row.name);
+            assert_eq!(row.reason, Some(StopReason::Server));
+            assert_eq!(row.http_status, Some(404));
+        }
     }
 
     #[test]

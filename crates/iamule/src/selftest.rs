@@ -30,6 +30,7 @@ use crate::client::{
 use crate::manifest::Manifest;
 use crate::memory;
 use crate::models::{self, ModelId};
+use crate::models_dir;
 use crate::node::lock;
 use crate::peers::describe;
 use crate::remote::{Hop, RemoteTarget, Replaying, Timing, hops};
@@ -90,8 +91,6 @@ pub async fn run(
     assume_yes: bool,
     status_file: &Path,
 ) -> Result<()> {
-    let dir = models::default_dir();
-    let fetch_dir = dir.clone();
     let draft_file = model_id.draft().filter(|_| args.k > 0);
     if draft_file.is_none() {
         eprintln!("{}", plain_only_note(model_id, args.k));
@@ -101,11 +100,13 @@ pub async fn run(
         .into_iter()
         .chain([model_id.tokenizer()])
         .collect();
-    let ready = tokio::task::spawn_blocking(move || models::ensure(&fetch_dir, &files, assume_yes))
-        .await??;
+    let ready = tokio::task::spawn_blocking(move || {
+        models::ensure(&models::default_dir(), &files, assume_yes)
+    })
+    .await??;
     ensure!(ready, "the test needs those files");
 
-    let tokenizer = load_tokenizer(&dir, model_id)?;
+    let tokenizer = load_tokenizer(model_id)?;
     let prompt = tokenize(&tokenizer, PROMPT)?;
     let eos = eos_tokens(&tokenizer, model_id);
 
@@ -131,14 +132,16 @@ pub async fn run(
     };
     let fits = fits_here(bytes, factor, budget);
     let whole_file = fits && {
-        let fetch_dir = dir.clone();
-        tokio::task::spawn_blocking(move || models::ensure(&fetch_dir, files, assume_yes)).await??
+        tokio::task::spawn_blocking(move || {
+            models::ensure(&models::default_dir(), files, assume_yes)
+        })
+        .await??
     };
 
     eprintln!("Loading the models...");
     let mut draft = match draft_file {
         Some(file) => {
-            let path = dir.join(file.name);
+            let path = models_dir::locate(&file);
             let config = ModelConfig::read(&path)?;
             let spec = StageSpec::full(&config);
             Some(Stage::load(&mut GgufFile::open(&path)?, spec, &device)?)
@@ -148,7 +151,7 @@ pub async fn run(
 
     // The local run, if any: what it generated and how fast.
     let (ends, model, local) = if whole_file {
-        let model_path = dir.join(first.name);
+        let model_path = models_dir::locate(&first);
         let model = ModelConfig::read(&model_path)?;
         let mut file = GgufFile::open(&model_path)?;
         let mut local = Stage::load(&mut file, StageSpec::full(&model), &device)?;

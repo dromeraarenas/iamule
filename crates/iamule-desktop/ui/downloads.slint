@@ -1,0 +1,277 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { KeyValue } from "simple.slint";
+import { FolderHint } from "folder_hint.slint";
+import { Action } from "models.slint";
+
+// One transfer, in the words of the screen (see `view::TransferRow`).
+export struct TransferRow {
+    title: string,
+    purpose: string,
+    origin: string,
+    progress: string,
+    fraction: float,
+    state: string,
+    // 0 active, 1 queued, 2 done, 3 stopped
+    kind: int,
+    reason: string,
+    hint: string,
+    peers: string,
+    // The id to order again to resume it; empty if it cannot be resumed.
+    resume: string,
+}
+
+component Tab inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked();
+    height: 32px;
+    border-radius: Theme.radius-s;
+    background: root.active ? Theme.surface : touch.has-hover ? Theme.hover : transparent;
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.border;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+    Text {
+        text: root.text;
+        color: root.active ? Theme.text : Theme.muted;
+        font-weight: root.active ? 700 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// One `key ... value` line of the sent tab and of the disk summary.
+component KeyValueLine inherits Rectangle {
+    in property <string> key;
+    in property <string> value;
+    height: 32px;
+    background: Theme.surface;
+    border-radius: Theme.radius-m;
+    HorizontalLayout {
+        padding-left: Theme.space-m;
+        padding-right: Theme.space-m;
+        spacing: Theme.space-m;
+        Text {
+            text: root.key;
+            color: Theme.muted;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Text {
+            text: root.value;
+            color: Theme.text;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+        }
+    }
+}
+
+export component DownloadsPage inherits Rectangle {
+    in property <[TransferRow]> transfers;
+    // How the last download ended, empty for nothing to say.
+    in property <string> banner;
+    // The banner tells of a stop, not of a success.
+    in property <bool> banner-warn;
+    // What this node sent: per node, and the total as a sentence.
+    in property <[KeyValue]> sent;
+    in property <string> sent-total;
+    // The disk summary the screen always had.
+    in property <[KeyValue]> disk;
+    in property <string> data-state;
+    in property <bool> read-only;
+    in property <bool> folder-hint;
+    in property <bool> folder-picker-enabled;
+    callback resume(string);
+    callback pick-models-folder();
+    // 0 the downloads, 1 what this node sent.
+    property <int> tab: 0;
+    property <bool> disk-open: false;
+
+    function bar-color(kind: int) -> color {
+        kind == 0 ? Theme.accent : kind == 1 ? Theme.muted : kind == 2 ? Theme.ok : Theme.warn
+    }
+
+    VerticalLayout {
+        padding: Theme.space-xl;
+        spacing: Theme.space-m;
+        Text {
+            text: @tr("Downloads");
+            color: Theme.text;
+            font-size: Theme.font-hero;
+            font-weight: 700;
+            accessible-role: none;
+        }
+        HorizontalLayout {
+            spacing: Theme.space-s;
+            alignment: start;
+            Tab {
+                width: 140px;
+                text: @tr("Downloads");
+                active: root.tab == 0;
+                clicked => {
+                    root.tab = 0;
+                }
+            }
+            Tab {
+                width: 140px;
+                text: @tr("Sent");
+                active: root.tab == 1;
+                clicked => {
+                    root.tab = 1;
+                }
+            }
+        }
+        if root.folder-hint: FolderHint {
+            picker-enabled: root.folder-picker-enabled;
+            pick-models-folder => {
+                root.pick-models-folder();
+            }
+        }
+        if root.tab == 0 && root.banner != "": Rectangle {
+            background: (root.banner-warn ? Theme.warn : Theme.ok).with-alpha(0.12);
+            border-radius: Theme.radius-m;
+            height: banner-text.preferred-height + 2 * Theme.space-m;
+            banner-text := Text {
+                x: Theme.space-m;
+                y: Theme.space-m;
+                width: parent.width - 2 * Theme.space-m;
+                text: root.banner;
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                // Room for the scrollbar, so it never covers the content.
+                padding-right: Theme.scrollbar;
+                spacing: Theme.space-s;
+                alignment: start;
+                if root.tab == 0 && root.transfers.length == 0: Text {
+                    text: root.data-state != "" ? root.data-state : @tr("No downloads yet.");
+                    color: Theme.muted;
+                }
+                if root.tab == 0: VerticalLayout { spacing: Theme.space-s; for row in root.transfers: Rectangle {
+                    background: Theme.surface;
+                    border-radius: Theme.radius-m;
+                    VerticalLayout {
+                        padding: Theme.space-m;
+                        spacing: Theme.space-s;
+                        HorizontalLayout {
+                            spacing: Theme.space-m;
+                            Text {
+                                text: row.title;
+                                color: Theme.text;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: row.state;
+                                color: root.bar-color(row.kind);
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            if row.kind == 3 && row.resume != "" && !root.read-only: Action {
+                                text: @tr("Resume");
+                                label: @tr("Resume {}", row.title);
+                                primary: true;
+                                clicked => {
+                                    root.resume(row.resume);
+                                }
+                            }
+                        }
+                        Text {
+                            text: row.purpose + " · " + row.origin;
+                            color: Theme.muted;
+                            font-size: Theme.font-small;
+                            wrap: word-wrap;
+                        }
+                        Rectangle {
+                            height: 6px;
+                            border-radius: Theme.radius-s;
+                            background: Theme.border;
+                            Rectangle {
+                                x: 0px;
+                                width: parent.width * row.fraction;
+                                border-radius: Theme.radius-s;
+                                background: root.bar-color(row.kind);
+                            }
+                        }
+                        Text {
+                            text: row.progress;
+                            color: Theme.muted;
+                            font-size: Theme.font-small;
+                            wrap: word-wrap;
+                        }
+                        if row.reason != "": Text {
+                            text: row.reason;
+                            color: Theme.warn;
+                            wrap: word-wrap;
+                        }
+                        if row.hint != "": Text {
+                            text: row.hint;
+                            color: Theme.muted;
+                            font-size: Theme.font-small;
+                            wrap: word-wrap;
+                        }
+                        if row.peers != "": Text {
+                            text: row.peers;
+                            color: Theme.muted;
+                            font-size: Theme.font-small;
+                            wrap: word-wrap;
+                        }
+                    }
+                } }
+                if root.tab == 1: Text {
+                    text: root.sent-total;
+                    color: Theme.text;
+                    font-weight: 700;
+                }
+                if root.tab == 1 && root.sent.length == 0: Text {
+                    text: @tr("Nothing sent yet.");
+                    color: Theme.muted;
+                }
+                if root.tab == 1: VerticalLayout { spacing: Theme.space-s; for row in root.sent: KeyValueLine { key: row.key; value: row.value; } }
+                if root.tab == 0: Rectangle {
+                    height: 32px;
+                    border-radius: Theme.radius-s;
+                    background: disk-touch.has-hover ? Theme.hover : transparent;
+                    accessible-role: button;
+                    accessible-label: @tr("On disk");
+                    accessible-expanded: root.disk-open;
+                    accessible-action-default => {
+                        root.disk-open = !root.disk-open;
+                    }
+                    Text {
+                        x: Theme.space-m;
+                        text: (root.disk-open ? "▾ " : "▸ ") + @tr("On disk");
+                        color: Theme.text;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    disk-touch := TouchArea {
+                        clicked => {
+                            root.disk-open = !root.disk-open;
+                        }
+                    }
+                }
+                if root.tab == 0 && root.disk-open && root.disk.length == 0: Text {
+                    text: root.data-state != "" ? root.data-state : @tr("No data.");
+                    color: Theme.muted;
+                }
+                if root.tab == 0 && root.disk-open: VerticalLayout { spacing: Theme.space-s; for row in root.disk: KeyValueLine { key: row.key; value: row.value; } }
+            }
+        }
+    }
+}

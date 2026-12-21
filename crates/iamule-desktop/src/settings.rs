@@ -83,6 +83,9 @@ pub enum FolderError {
     NotAbsolute,
     NotAFolder,
     Locked,
+    /// The node has not said yet which folders it uses: editing the list now would
+    /// drop them.
+    NotKnownYet,
     Write(String),
 }
 
@@ -92,6 +95,7 @@ impl fmt::Display for FolderError {
             Self::NotAbsolute => f.write_str("the models folder must be an absolute path"),
             Self::NotAFolder => f.write_str("that path is a file, not a folder"),
             Self::Locked => write!(f, "{MODELS_DIR_VAR} fixes the models folder"),
+            Self::NotKnownYet => f.write_str("the models folders are not known yet"),
             Self::Write(error) => write!(f, "could not write: {error}"),
         }
     }
@@ -120,29 +124,79 @@ pub fn folder_locked(var: &dyn Fn(&str) -> Option<PathBuf>) -> bool {
     var(MODELS_DIR_VAR).is_some()
 }
 
-/// Creates the folder if missing and points `models-dir.txt` (in `config_dir`) at it.
-pub fn save_models_folder(
+/// The folders with the one the person typed added at the end (a repeat is not added twice).
+pub fn with_folder_added(folders: &[PathBuf], text: &str) -> Result<Vec<PathBuf>, FolderError> {
+    let folder = clean_folder(text)?;
+    if folders.is_empty() {
+        return Err(FolderError::NotKnownYet);
+    }
+    let mut out = folders.to_vec();
+    if !out.contains(&folder) {
+        out.push(folder);
+    }
+    Ok(out)
+}
+
+/// The folders without the one at `index`; the last folder is never removed.
+pub fn with_folder_removed(folders: &[PathBuf], index: usize) -> Vec<PathBuf> {
+    let mut out = folders.to_vec();
+    if out.len() > 1 && index < out.len() {
+        out.remove(index);
+    }
+    out
+}
+
+/// The folders with the one at `index` a place earlier: the first one is where new
+/// downloads go, so this is also how another folder becomes the first.
+pub fn with_folder_raised(folders: &[PathBuf], index: usize) -> Vec<PathBuf> {
+    let mut out = folders.to_vec();
+    if index > 0 && index < out.len() {
+        out.swap(index - 1, index);
+    }
+    out
+}
+
+/// What to tell when `folder` leaves the list while it holds models (a GGUF or a
+/// `<model>/pieces` folder): they stay on disk but the node stops seeing them.
+pub fn left_behind_notice(folder: &Path) -> Option<String> {
+    let entries = std::fs::read_dir(folder).ok()?;
+    let holds_models = entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.join("pieces").is_dir() || path.extension().is_some_and(|e| e == "gguf")
+    });
+    holds_models.then(|| {
+        fill(
+            &tr("The models in {} no longer show up; they are not deleted."),
+            &[&folder.display()],
+        )
+    })
+}
+
+/// Creates the folders if missing and writes them, one per line, to `models-dir.txt`
+/// (in `config_dir`).
+pub fn save_models_folders(
     config_dir: &Path,
-    text: &str,
+    folders: &[PathBuf],
     locked: bool,
-) -> Result<PathBuf, FolderError> {
+) -> Result<(), FolderError> {
     if locked {
         return Err(FolderError::Locked);
     }
-    let folder = clean_folder(text)?;
+    if folders.is_empty() {
+        return Err(FolderError::NotKnownYet);
+    }
     let write = |error: &dyn fmt::Display| FolderError::Write(error.to_string());
-    std::fs::create_dir_all(&folder).map_err(|e| write(&e))?;
-    write_atomic(
-        &config_dir.join(MODELS_POINTER_FILE),
-        &folder.display().to_string(),
-    )
-    .map_err(|e| write(&format!("{e:#}")))?;
-    Ok(folder)
+    for folder in folders {
+        std::fs::create_dir_all(folder).map_err(|e| write(&e))?;
+    }
+    let lines: Vec<_> = folders.iter().map(|f| f.display().to_string()).collect();
+    write_atomic(&config_dir.join(MODELS_POINTER_FILE), &lines.join("\n"))
+        .map_err(|e| write(&format!("{e:#}")))
 }
 
-/// The folder the node would use now: what `iamule models --dir` prints. `None` if
-/// it cannot be asked.
-pub fn models_folder(node_exe: &Path) -> Option<String> {
+/// The folders the node would use now, in order: what `iamule models --dir` prints, one
+/// per line after anything the node logged. `None` if it cannot be asked.
+pub fn models_folders(node_exe: &Path) -> Option<Vec<PathBuf>> {
     let mut command = Command::new(node_exe);
     command
         .args(["models", "--dir"])
@@ -155,12 +209,14 @@ pub fn models_folder(node_exe: &Path) -> Option<String> {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     let out = command.output().ok().filter(|o| o.status.success())?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_string)
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut folders: Vec<PathBuf> = (text.lines().rev().map(str::trim))
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .take_while(|path| path.is_absolute())
+        .collect();
+    folders.reverse();
+    Some(folders).filter(|folders| !folders.is_empty())
 }
 
 /// The notice for a folder that could not be changed.
@@ -170,6 +226,9 @@ pub fn folder_notice(error: &FolderError) -> String {
             tr("Type the full path of the folder (for example D:\\models).")
         }
         FolderError::NotAFolder => tr("That path is a file, not a folder."),
+        FolderError::NotKnownYet => {
+            tr("The models folders are not known yet. Try again in a moment.")
+        }
         FolderError::Locked => fill(
             &tr("The folder is fixed by the {} variable."),
             &[&MODELS_DIR_VAR],
@@ -358,23 +417,77 @@ mod tests {
         assert!(folder_locked(&with(Some(PathBuf::from("rel")))));
         assert!(!folder_locked(&with(None)));
         let cfg = dir.path().join("cfg");
-        let got = save_models_folder(&cfg, &path.display().to_string(), true);
+        let got = save_models_folders(&cfg, &[path], true);
         assert_eq!(got, Err(FolderError::Locked));
         assert!(!cfg.join(MODELS_POINTER_FILE).exists());
     }
 
     #[test]
-    fn saving_creates_the_folder_and_writes_the_pointer() {
+    fn saving_creates_the_folders_and_writes_one_per_line() {
         let dir = tempfile::tempdir().unwrap();
-        let new = dir.path().join("a").join("b");
+        let first = dir.path().join("a").join("b");
+        let second = dir.path().join("c");
         let cfg = dir.path().join("cfg");
-        let got = save_models_folder(&cfg, &new.display().to_string(), false);
-        assert_eq!(got, Ok(new.clone()));
-        assert!(new.is_dir());
+        let folders = vec![first.clone(), second.clone()];
+        assert_eq!(save_models_folders(&cfg, &folders, false), Ok(()));
+        assert!(first.is_dir() && second.is_dir());
         let pointer = fs::read_to_string(cfg.join(MODELS_POINTER_FILE)).unwrap();
-        assert_eq!(pointer.trim(), new.display().to_string());
+        let want = format!("{}\n{}", first.display(), second.display());
+        assert_eq!(pointer, want);
         let left: Vec<_> = fs::read_dir(&cfg).unwrap().flatten().collect();
         assert_eq!(left.len(), 1, "no temporary file left: {left:?}");
+    }
+
+    #[test]
+    fn an_empty_list_is_never_edited_or_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("new").display().to_string();
+        assert_eq!(with_folder_added(&[], &new), Err(FolderError::NotKnownYet));
+        let cfg = dir.path().join("cfg");
+        assert_eq!(
+            save_models_folders(&cfg, &[], false),
+            Err(FolderError::NotKnownYet)
+        );
+        assert!(!cfg.join(MODELS_POINTER_FILE).exists());
+    }
+
+    #[test]
+    fn a_folder_with_models_is_noticed_when_it_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(left_behind_notice(dir.path()), None);
+        fs::write(dir.path().join("notes.txt"), b"x").unwrap();
+        assert_eq!(left_behind_notice(dir.path()), None);
+        fs::create_dir_all(dir.path().join("Qwen3-4B-Q4_K_M").join("pieces")).unwrap();
+        assert!(left_behind_notice(dir.path()).is_some());
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("m.gguf"), b"x").unwrap();
+        assert!(left_behind_notice(other.path()).is_some());
+    }
+
+    #[test]
+    fn folders_are_added_removed_and_raised() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let list = with_folder_added(std::slice::from_ref(&a), &b.display().to_string()).unwrap();
+        assert_eq!(list, [a.clone(), b.clone()]);
+        // A repeat adds nothing; a relative folder is refused.
+        assert_eq!(
+            with_folder_added(&list, &a.display().to_string()).unwrap(),
+            list
+        );
+        assert_eq!(
+            with_folder_added(&list, "rel"),
+            Err(FolderError::NotAbsolute)
+        );
+        assert_eq!(with_folder_raised(&list, 1), [b.clone(), a.clone()]);
+        assert_eq!(with_folder_raised(&list, 0), list);
+        assert_eq!(with_folder_removed(&list, 0), std::slice::from_ref(&b));
+        // The last folder stays, and an index out of range changes nothing.
+        assert_eq!(
+            with_folder_removed(std::slice::from_ref(&b), 0),
+            std::slice::from_ref(&b)
+        );
+        assert_eq!(with_folder_removed(&list, 5), list);
     }
 
     #[test]
@@ -432,7 +545,7 @@ mod tests {
 
     #[test]
     fn a_missing_node_gives_no_folder() {
-        assert_eq!(models_folder(Path::new("nope.exe")), None);
+        assert_eq!(models_folders(Path::new("nope.exe")), None);
     }
 
     #[test]

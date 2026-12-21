@@ -17,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 use tracing::{debug, info, warn};
 
 use crate::models::{self, ModelFile};
+use crate::transfers::{self, Kind, Origin, StopReason, Transfer, Why};
 
 /// Maximum depth below each root: enough for Hugging Face's `snapshots/<hash>/`
 /// and LM Studio's per-folder models, without walking whole disks.
@@ -268,7 +269,10 @@ pub(crate) fn is_exact(path: &Path, file: &ModelFile) -> bool {
         return true;
     }
     info!(path = %path.display(), "verifying the model file once");
-    if models::sha256_hex(path).is_ok_and(|hash| hash == file.sha256) {
+    crate::local_import::phase(crate::local_import::Phase::Verifying, meta.len());
+    if models::sha256_hex_counting(path, crate::local_import::advance)
+        .is_ok_and(|hash| hash == file.sha256)
+    {
         mark_verified(path, file);
         return true;
     }
@@ -277,8 +281,9 @@ pub(crate) fn is_exact(path: &Path, file: &ModelFile) -> bool {
 
 /// Copies or links the exact copy to `dir/<name>` through a verified temporary
 /// file, so the destination is never left half done. Answers whether the copy
-/// was available.
-pub(crate) fn install(file: &ModelFile, dir: &Path) -> Result<bool> {
+/// was available. A copy that is found shows as an import on the Downloads
+/// screen, for `model` and `why`.
+pub(crate) fn install(file: &ModelFile, dir: &Path, model: &str, why: &Why) -> Result<bool> {
     let dest = dir.join(file.name);
     if is_exact(&dest, file) {
         return Ok(true);
@@ -287,6 +292,29 @@ pub(crate) fn install(file: &ModelFile, dir: &Path) -> Result<bool> {
     let Some(source) = find(file, Some(&dest)) else {
         return Ok(false);
     };
+    let transfer = transfers::global().begin(Kind::Import, file.name, model, file.size, why);
+    transfer.origin(Origin::LocalCopy, "");
+    transfer.advance(0);
+    match install_from(&source, file, dir, &dest, &transfer) {
+        Ok(()) => {
+            transfer.done();
+            Ok(true)
+        }
+        Err(e) => {
+            let (reason, status) = StopReason::of(&e, false);
+            transfer.stopped(reason, status);
+            Err(e)
+        }
+    }
+}
+
+fn install_from(
+    source: &Path,
+    file: &ModelFile,
+    dir: &Path,
+    dest: &Path,
+    transfer: &Transfer,
+) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let temp = dir.join(format!(
@@ -297,9 +325,9 @@ pub(crate) fn install(file: &ModelFile, dir: &Path) -> Result<bool> {
     ));
     // A hard link is free on the same volume; a copy is the fallback when the
     // library is on another disk.
-    let linked = fs::hard_link(&source, &temp).is_ok();
+    let linked = fs::hard_link(source, &temp).is_ok();
     if !linked {
-        fs::copy(&source, &temp)
+        fs::copy(source, &temp)
             .with_context(|| format!("copying {} to {}", source.display(), temp.display()))?;
     }
     let result = (|| -> Result<()> {
@@ -311,6 +339,7 @@ pub(crate) fn install(file: &ModelFile, dir: &Path) -> Result<bool> {
         // `find` already verified the source's SHA, and a hard link points at the
         // same bytes: it is only recomputed after copying across volumes.
         if !linked {
+            transfer.verifying();
             let hash = models::sha256_hex(&temp)?;
             ensure!(
                 hash == file.sha256,
@@ -319,8 +348,8 @@ pub(crate) fn install(file: &ModelFile, dir: &Path) -> Result<bool> {
                 file.sha256
             );
         }
-        models::replace_file(&temp, &dest)?;
-        mark_verified(&dest, file);
+        models::replace_file(&temp, dest)?;
+        mark_verified(dest, file);
         Ok(())
     })();
     if let Err(e) = result {
@@ -330,7 +359,7 @@ pub(crate) fn install(file: &ModelFile, dir: &Path) -> Result<bool> {
     }
     info!(from = %source.display(), to = %dest.display(), linked,
         "local GGUF installed without a download");
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -525,7 +554,9 @@ mod tests {
         fs::write(root.path().join("cache").join("sha256-1234"), &bytes).unwrap();
         let dest = tempfile::tempdir().unwrap();
         let file = declared(&bytes, &hash);
-        let installed = with_root(root.path(), || install(&file, dest.path()).unwrap());
+        let installed = with_root(root.path(), || {
+            install(&file, dest.path(), "", &Why::client()).unwrap()
+        });
         assert!(installed);
         assert_eq!(fs::read(dest.path().join(file.name)).unwrap(), bytes);
         assert!(is_exact(&dest.path().join(file.name), &file));
@@ -534,6 +565,31 @@ mod tests {
             2,
             "only the file and its verified mark"
         );
+    }
+
+    #[test]
+    fn a_file_installed_from_a_local_copy_is_an_import_row() {
+        use crate::transfers::{Kind, Origin, Purpose, State};
+        let (bytes, hash) = sample();
+        let root = library_with(&bytes);
+        let dest = tempfile::tempdir().unwrap();
+        let file = declared(&bytes, &hash);
+        let why = Why::new(Purpose::Serving, "layers 0..1");
+        let installed = with_root(root.path(), || {
+            install(&file, dest.path(), "import-row-test", &why).unwrap()
+        });
+        assert!(installed);
+        let row = transfers::global()
+            .rows()
+            .into_iter()
+            .find(|r| r.model == "import-row-test")
+            .expect("an import row");
+        assert_eq!((row.kind, row.origin), (Kind::Import, Origin::LocalCopy));
+        assert_eq!(
+            (row.purpose, row.detail.as_str()),
+            (Purpose::Serving, "layers 0..1")
+        );
+        assert_eq!((row.state, row.done), (State::Done, row.total));
     }
 
     #[test]

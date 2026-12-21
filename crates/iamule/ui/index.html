@@ -322,7 +322,9 @@
 
   // The API names the states in Spanish ("listo", "parcial", "no disponible").
   const AVAILABILITY = {
-    listo: ['ready', 'ready'],
+    listo: ['complete on this PC', 'ready'],
+    'en disco': ['on disk, imported when used', 'ready'],
+    cliente: ['client ready', 'ready'],
     parcial: ['partial', 'partial'],
     'no disponible': ['not available', 'missing'],
   };
@@ -382,8 +384,9 @@
     choose.addEventListener('click', () => chooseModel(model));
     const download = document.createElement('button');
     download.className = 'secondary';
-    download.textContent = model.status === 'listo' ? 'Downloaded' : 'Download';
-    download.disabled = model.status === 'listo';
+    const hasAll = model.status === 'listo' || (model.status === 'en disco' && !(model.lacking || []).length);
+    download.textContent = hasAll ? 'Downloaded' : 'Download';
+    download.disabled = hasAll;
     download.addEventListener('click', () => downloadModel(model));
     actions.append(choose, download);
     card.appendChild(actions);

@@ -76,9 +76,13 @@ use crate::peers::{PeerTable, peer_key};
 use crate::router::{self, Flight, Load, Shape};
 use crate::store::{self, PieceStore};
 use crate::tools;
+use crate::transfers::{
+    self, By, Kind, Purpose, Row, Saved, State as TransferState, StopReason, Uploads, Why,
+};
 use crate::ui_status::{
     self, ClientKind, ClientRegistry, ConfirmedRequest, Memory, SelectionRequest,
 };
+use crate::unix_now;
 
 /// Where the local UI reads the state of this node.
 const STATUS_PATH: &str = "/api/status";
@@ -93,6 +97,7 @@ pub(crate) const PANEL_ORIGIN: &str = "http://127.0.0.1:4666";
 const LIBRARY_PATH: &str = "/api/models";
 const MODEL_PATH: &str = "/api/model";
 const DOWNLOAD_PATH: &str = "/api/download";
+const DOWNLOADS_PATH: &str = "/api/downloads";
 const DELETE_PATH: &str = "/api/delete";
 /// The agents with a key, their settings and their activity: for the app (no
 /// `Origin`) and the panel, and only from this machine.
@@ -155,8 +160,8 @@ struct Api {
     last_download: Arc<Mutex<LastDownload>>,
     /// Set on shutdown so a running download stops instead of holding it up.
     cancel: Arc<AtomicBool>,
-    /// Where the models are kept: what a deletion removes from.
-    models_dir: PathBuf,
+    /// Every folder the models are kept in: what a deletion removes from.
+    models_dir: Vec<PathBuf>,
 }
 
 /// The last download the API ran: which model and, if it failed, a message
@@ -165,6 +170,11 @@ struct Api {
 struct LastDownload {
     id: Option<String>,
     error: Option<String>,
+    /// Bytes of what a client of the model needs, and whether the whole model is here,
+    /// once the download ended well.
+    ready: Option<(u64, bool)>,
+    /// Why it failed.
+    reason: Option<StopReason>,
 }
 
 impl Api {
@@ -203,7 +213,7 @@ impl Api {
             downloading: Arc::new(AtomicBool::new(false)),
             last_download: Arc::default(),
             cancel: Arc::new(AtomicBool::new(false)),
-            models_dir: models::default_dir(),
+            models_dir: crate::models_dir::folders().to_vec(),
         }
     }
 }
@@ -261,6 +271,7 @@ fn app(state: Shared, panel_origin: HeaderValue) -> Router {
         .route(LIBRARY_PATH, get(library))
         .route(MODEL_PATH, post(select_model))
         .route(DOWNLOAD_PATH, post(download))
+        .route(DOWNLOADS_PATH, get(downloads))
         .route(DELETE_PATH, post(delete_model))
         .route(AGENTS_PATH, get(list_agents).post(create_agent))
         .route("/api/agents/activity", get(agents_activity))
@@ -339,6 +350,7 @@ pub async fn run(
     // Take the port before looking for nodes: a client may connect while this
     // process is still discovering the network or loading a model. It is served
     // from here on, saying so until `start` finishes instead of hanging.
+    transfers::persist_beside(&status_file, By::Api);
     let listener = tokio::net::TcpListener::bind(args.http)
         .await
         .with_context(|| format!("listening on {}", args.http))?;
@@ -913,7 +925,10 @@ fn library_id(id: &str) -> std::result::Result<Option<ModelId>, Response> {
 /// The rung and the offers that count for fixing `model`. The three rungs use
 /// the peer table; one outside the ladder (the test MoE) has no rung mask, so
 /// only whoever announces that model counts.
-fn rung_offers(table: &PeerTable, model: ModelId) -> (Cow<'static, Ladder>, usize, Vec<Offer>) {
+pub(crate) fn rung_offers(
+    table: &PeerTable,
+    model: ModelId,
+) -> (Cow<'static, Ladder>, usize, Vec<Offer>) {
     let built = Ladder::builtin();
     if let Some(i) = built.rungs.iter().position(|r| r.id == model) {
         // `Ladder::offered` and `lacks_coordinator` already keep only what counts for `i`.
@@ -1272,6 +1287,8 @@ struct Plan {
     pieces: Vec<PieceId>,
     /// Bytes not on disk yet: the only ones the space check counts.
     bytes: u64,
+    /// Everything it lists, on disk or not.
+    total: u64,
     /// Free space where the models go; an error if it could not be read.
     free: Result<u64>,
 }
@@ -1281,19 +1298,27 @@ struct Plan {
 fn plan(model: Option<ModelId>) -> Result<Plan> {
     let dir = models::default_dir();
     let files = models::model_files(model);
-    let mut bytes: u64 = models::missing(&dir, &files).iter().map(|f| f.size).sum();
+    let mut bytes: u64 = models::missing_in(crate::models_dir::folders(), &files)
+        .iter()
+        .map(|f| f.size)
+        .sum();
+    let mut total: u64 = files.iter().map(|f| f.size).sum();
     let mut pieces = Vec::new();
     if let Some(id) = model {
         // The same pieces `client::needed` reports, so a confirmed download
         // leaves the model `listo`.
         pieces = client::client_parts(id)?.1;
         let store = PieceStore::inspect(store::pieces_dir(id), Manifest::builtin(id));
-        bytes += pieces
-            .iter()
-            .filter(|piece| !store.has(piece))
-            .filter_map(|piece| store.manifest().piece(piece))
-            .map(|entry| entry.bytes())
+        let sizes = || {
+            pieces
+                .iter()
+                .filter_map(|piece| Some((piece, store.manifest().piece(piece)?.bytes())))
+        };
+        bytes += sizes()
+            .filter(|(piece, _)| !store.has(piece))
+            .map(|(_, len)| len)
             .sum::<u64>();
+        total += sizes().map(|(_, len)| len).sum::<u64>();
     }
     let free = memory::free_disk(&dir);
     Ok(Plan {
@@ -1301,6 +1326,7 @@ fn plan(model: Option<ModelId>) -> Result<Plan> {
         files,
         pieces,
         bytes,
+        total,
         free,
     })
 }
@@ -1316,24 +1342,162 @@ fn not_enough_disk(free: u64, needed: u64) -> Option<String> {
     })
 }
 
+/// The refusal when the disk cannot hold the download of `id`; it also leaves a stopped
+/// row for the Downloads screen, so the person sees why nothing is moving.
+fn refuse_for_disk(id: &str, model: Option<ModelId>, free: u64, needed: u64) -> Option<String> {
+    let why = not_enough_disk(free, needed)?;
+    transfers::global().refused(
+        Kind::File,
+        id,
+        id,
+        needed,
+        &why_for(model),
+        StopReason::NoSpace,
+    );
+    Some(why)
+}
+
 /// Fetches what `plan` lists. Blocking; `cancel` is checked before each file
 /// and stops the pieces: the file being downloaded when it is set finishes first.
 fn fetch(plan: Plan, model: Option<ModelId>, cancel: &Arc<AtomicBool>) -> Result<()> {
-    for file in &plan.files {
-        ensure!(
-            !cancel.load(Ordering::Acquire),
-            "the download was cancelled"
-        );
-        ensure!(
-            models::ensure(&plan.dir, std::slice::from_ref(file), true)?,
-            "the download was refused"
-        );
-    }
-    if let Some(id) = model {
-        let store = PieceStore::open(store::pieces_dir(id), Manifest::builtin(id))?;
-        store.fetch_all(&plan.pieces, cancel, None)?;
+    let (id, why) = (model_id_text(model), why_for(model));
+    ensure!(
+        !cancel.load(Ordering::Acquire),
+        "the download was cancelled"
+    );
+    // All files at once, so the Downloads screen shows the ones still waiting.
+    ensure!(
+        models::ensure_for(&plan.dir, &plan.files, true, &id, &why)?,
+        "the download was refused"
+    );
+    if let Some(model) = model {
+        let store = PieceStore::open(store::pieces_dir(model), Manifest::builtin(model))?;
+        store.fetch_all_for(&plan.pieces, cancel, None, &why)?;
     }
     Ok(())
+}
+
+/// The catalogue id of `model` (`None` is the draft).
+fn model_id_text(model: Option<ModelId>) -> String {
+    model.map_or_else(|| catalogue::DRAFT_ID.to_string(), |m| m.to_string())
+}
+
+/// Why the app downloads `model`: to be a client of it, or the draft.
+fn why_for(model: Option<ModelId>) -> Why {
+    let purpose = if model.is_some() {
+        Purpose::Client
+    } else {
+        Purpose::Draft
+    };
+    Why::new(purpose, "")
+}
+
+/// Whether every piece of `model` the GGUF holds is on disk (the draft is a whole GGUF).
+fn whole_here(model: Option<ModelId>) -> bool {
+    let Some(model) = model else {
+        return true;
+    };
+    let store = PieceStore::inspect(store::pieces_dir(model), Manifest::builtin(model));
+    store
+        .manifest()
+        .pieces
+        .iter()
+        .filter_map(|entry| PieceId::parse(&entry.key))
+        .filter(|id| *id != PieceId::Mtp)
+        .all(|id| store.has(&id))
+}
+
+/// The transfers of this process and of the node, newest first, for the Downloads
+/// screen: the rows, what this node sent, and how the last download ended.
+async fn downloads(State(state): State<Shared>) -> Response {
+    let Some(api) = ready(&state) else {
+        return starting();
+    };
+    let body = tokio::task::spawn_blocking(move || {
+        let node = transfers::read_saved(&iamule_control::beside(
+            &api.status_file,
+            iamule_control::DOWNLOADS_NODE_FILE,
+        ));
+        let running = ui_status::node_running(&api.status_file);
+        let (rows, uploads) = merged(transfers::global().rows(), node, running);
+        let last = last_json(
+            &lock(&api.last_download),
+            api.downloading.load(Ordering::Acquire),
+        );
+        json!({
+            "active": rows.iter().any(|r| r.state.running()),
+            "rows": rows,
+            "uploads": uploads,
+            "last": last,
+        })
+    })
+    .await;
+    match body {
+        Ok(body) => Json(body).into_response(),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the downloads snapshot failed".into(),
+        ),
+    }
+}
+
+/// A running row of the node not updated for this long shows no speed.
+const STALE_SPEED_S: u64 = 10;
+
+/// The rows of this process and of the node, newest first. What the node left running
+/// when it stopped shows as stopped; only this process's stopped downloads of a client
+/// or the draft can be resumed (by ordering the same download again).
+fn merged(own: Vec<Row>, node: Option<Saved>, node_running: bool) -> (Vec<Row>, Uploads) {
+    let mut rows: Vec<Row> = own
+        .into_iter()
+        .map(|mut row| {
+            if row.state == TransferState::Stopped
+                && matches!(row.purpose, Purpose::Client | Purpose::Draft)
+                && !row.model.is_empty()
+            {
+                row.resume = Some(row.model.clone());
+            }
+            row
+        })
+        .collect();
+    let mut uploads = Uploads::default();
+    if let Some(saved) = node {
+        uploads = saved.uploads;
+        let now = unix_now();
+        rows.extend(saved.rows.into_iter().map(|mut row| {
+            // The node saves only as bytes arrive: an old row has a stale speed.
+            let stale = row.state.running() && now.saturating_sub(row.updated) > STALE_SPEED_S;
+            if !node_running && row.state.running() {
+                row.state = TransferState::Stopped;
+                row.reason = Some(StopReason::NodeStopped);
+            }
+            if stale || !row.state.running() {
+                row.bytes_per_s = 0;
+                row.eta_s = None;
+            }
+            row
+        }));
+    }
+    rows.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| b.id.cmp(&a.id)));
+    (rows, uploads)
+}
+
+/// How the last download the API ran went: `none`, `running`, `ready` or `failed`.
+fn last_json(last: &LastDownload, running: bool) -> Value {
+    let state = match (&last.id, running, &last.error, &last.ready) {
+        (None, ..) => "none",
+        (_, true, ..) => "running",
+        (_, _, Some(_), _) => "failed",
+        (_, _, None, Some(_)) => "ready",
+        _ => "none",
+    };
+    json!({
+        "id": last.id,
+        "state": state,
+        "bytes": last.ready.map(|r| r.0),
+        "whole": last.ready.is_some_and(|r| r.1),
+        "reason": last.reason,
+    })
 }
 
 /// A download the panel confirmed. It checks origin and disk space before
@@ -1384,13 +1548,15 @@ async fn download(
         Ok(free) => *free,
         Err(e) => return internal(e, "could not read the free disk space"),
     };
-    if let Some(why) = not_enough_disk(free, plan.bytes) {
+    if let Some(why) = refuse_for_disk(&request.id, model, free, plan.bytes) {
         return error(StatusCode::CONFLICT, why);
     }
-    let bytes = plan.bytes;
+    // The refusal of an earlier try no longer applies.
+    transfers::global().forget_refused(&request.id);
+    let (bytes, total) = (plan.bytes, plan.total);
     *lock(&api.last_download) = LastDownload {
         id: Some(request.id),
-        error: None,
+        ..Default::default()
     };
     // Queued: the work runs on its own and the request returns at once, since a
     // download of many GiB would outlive any client's timeout. Progress shows in
@@ -1401,9 +1567,15 @@ async fn download(
         let _slot = slot;
         // The full reason stays on the console: the contexts carry absolute
         // paths and the API's answer must not expose them.
-        if let Err(e) = fetch(plan, model, &state.cancel) {
-            eprintln!("download failed: {e:#}");
-            lock(&state.last_download).error = Some("the download failed".into());
+        match fetch(plan, model, &state.cancel) {
+            Ok(()) => lock(&state.last_download).ready = Some((total, whole_here(model))),
+            Err(e) => {
+                eprintln!("download failed: {e:#}");
+                let cancelled = state.cancel.load(Ordering::Acquire);
+                let mut last = lock(&state.last_download);
+                last.error = Some("the download failed".into());
+                last.reason = Some(StopReason::of(&e, cancelled).0);
+            }
         }
     });
     (
@@ -3295,6 +3467,7 @@ mod tests {
         *lock(&api.last_download) = LastDownload {
             id: Some("qwen3-4b".into()),
             error: Some("the download failed".into()),
+            ..Default::default()
         };
         let response = library(State(shared(&api))).await.into_response();
         let text = body_of(response).await;
@@ -3303,6 +3476,251 @@ mod tests {
         assert_eq!(body["download"]["id"], "qwen3-4b");
         assert_eq!(body["download"]["error"], "the download failed");
         assert!(!text.contains(&dir.path().to_string_lossy().to_string()));
+    }
+
+    fn row(model: &str, state: TransferState, by: By, purpose: Purpose) -> Row {
+        let reg = transfers::Transfers::new(by);
+        let t = reg.begin(Kind::File, "a.gguf", model, 100, &Why::new(purpose, ""));
+        match state {
+            TransferState::Downloading => t.advance(10),
+            TransferState::Stopped => t.stopped(StopReason::Server, Some(503)),
+            _ => t.done(),
+        }
+        reg.rows().remove(0)
+    }
+
+    #[tokio::test]
+    async fn downloads_lists_the_rows_of_this_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_api, app) = agents_app(&dir).await;
+        let t = transfers::global().begin(
+            Kind::File,
+            "listed-205.json",
+            "qwen3-4b",
+            100,
+            &Why::client(),
+        );
+        t.advance(10);
+        let (status, _, body) = call(&app, Method::GET, DOWNLOADS_PATH, None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["active"], true);
+        let rows = body["rows"].as_array().unwrap();
+        let mine = rows
+            .iter()
+            .find(|r| r["name"] == "listed-205.json")
+            .unwrap();
+        assert_eq!(mine["state"], "downloading");
+        assert_eq!(mine["purpose"], "client");
+        assert!(body["uploads"]["total"].is_u64());
+        assert_eq!(body["last"]["state"], "none");
+        drop(t);
+    }
+
+    #[test]
+    fn the_rows_of_a_node_that_stopped_say_so() {
+        let running = row(
+            "qwen3-4b",
+            TransferState::Downloading,
+            By::Node,
+            Purpose::Serving,
+        );
+        let saved = Saved {
+            rows: vec![running],
+            ..Default::default()
+        };
+        let (rows, _) = merged(vec![], Some(saved), false);
+        assert_eq!(rows[0].state, TransferState::Stopped);
+        assert_eq!(rows[0].reason, Some(StopReason::NodeStopped));
+        assert_eq!((rows[0].bytes_per_s, rows[0].eta_s), (0, None));
+    }
+
+    #[test]
+    fn the_rows_of_a_running_node_are_passed_as_they_are() {
+        let running = row(
+            "qwen3-4b",
+            TransferState::Downloading,
+            By::Node,
+            Purpose::Serving,
+        );
+        let saved = Saved {
+            rows: vec![running],
+            ..Default::default()
+        };
+        let (rows, _) = merged(vec![], Some(saved), true);
+        assert_eq!(rows[0].state, TransferState::Downloading);
+        assert_eq!(rows[0].reason, None);
+    }
+
+    #[test]
+    fn a_running_row_of_the_node_not_updated_for_a_while_shows_no_speed() {
+        let mut stale = row(
+            "qwen3-4b",
+            TransferState::Downloading,
+            By::Node,
+            Purpose::Serving,
+        );
+        (stale.bytes_per_s, stale.eta_s) = (5 << 20, Some(30));
+        let mut fresh = stale.clone();
+        stale.updated = unix_now() - 30;
+        fresh.updated = unix_now();
+        let saved = Saved {
+            rows: vec![stale, fresh],
+            ..Default::default()
+        };
+        let (rows, _) = merged(vec![], Some(saved), true);
+        let speeds: Vec<_> = rows.iter().map(|r| (r.bytes_per_s, r.eta_s)).collect();
+        assert!(speeds.contains(&(0, None)) && speeds.contains(&(5 << 20, Some(30))));
+    }
+
+    #[test]
+    fn the_refusal_for_disk_goes_away_when_the_download_is_accepted() {
+        refuse_for_disk("forgotten-205", None, 1 << 30, 5 << 30).unwrap();
+        let has = || {
+            transfers::global()
+                .rows()
+                .iter()
+                .any(|r| r.model == "forgotten-205")
+        };
+        assert!(has());
+        transfers::global().forget_refused("forgotten-205");
+        assert!(!has());
+    }
+
+    #[test]
+    fn the_node_and_the_api_rows_of_one_model_both_show() {
+        let api = row(
+            "qwen3-4b",
+            TransferState::Downloading,
+            By::Api,
+            Purpose::Client,
+        );
+        let node = row(
+            "qwen3-4b",
+            TransferState::Downloading,
+            By::Node,
+            Purpose::Serving,
+        );
+        let saved = Saved {
+            rows: vec![node],
+            ..Default::default()
+        };
+        let (rows, _) = merged(vec![api], Some(saved), true);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.by == By::Api) && rows.iter().any(|r| r.by == By::Node));
+    }
+
+    #[test]
+    fn only_a_stopped_client_or_draft_row_of_the_api_can_be_resumed() {
+        let stopped_client = row("qwen3-4b", TransferState::Stopped, By::Api, Purpose::Client);
+        let stopped_draft = row(
+            "qwen3-0.6b",
+            TransferState::Stopped,
+            By::Api,
+            Purpose::Draft,
+        );
+        let done_client = row("qwen3-4b", TransferState::Done, By::Api, Purpose::Client);
+        let node = row(
+            "qwen3-4b",
+            TransferState::Stopped,
+            By::Node,
+            Purpose::Serving,
+        );
+        let saved = Saved {
+            rows: vec![node],
+            ..Default::default()
+        };
+        let (rows, _) = merged(
+            vec![stopped_client, stopped_draft, done_client],
+            Some(saved),
+            true,
+        );
+        let resumable: Vec<_> = rows.iter().filter_map(|r| r.resume.clone()).collect();
+        assert_eq!(resumable.len(), 2);
+        assert!(resumable.contains(&"qwen3-4b".to_string()));
+        assert!(resumable.contains(&"qwen3-0.6b".to_string()));
+        assert!(
+            rows.iter()
+                .filter(|r| r.by == By::Node)
+                .all(|r| r.resume.is_none())
+        );
+    }
+
+    #[test]
+    fn a_download_refused_for_disk_space_leaves_a_row() {
+        let why = refuse_for_disk("refused-205", None, 1 << 30, 5 << 30).unwrap();
+        assert!(why.starts_with("not enough disk"), "{why}");
+        let row = transfers::global()
+            .rows()
+            .into_iter()
+            .find(|r| r.model == "refused-205")
+            .unwrap();
+        assert_eq!(row.state, TransferState::Stopped);
+        assert_eq!(row.reason, Some(StopReason::NoSpace));
+        assert!(refuse_for_disk("fits-205", None, 5 << 30, 1 << 30).is_none());
+    }
+
+    #[tokio::test]
+    async fn downloads_is_only_for_this_machine() {
+        use axum::body::Body;
+        use tower::util::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (_api, app) = agents_app(&dir).await;
+        let mut request = Request::builder()
+            .uri(DOWNLOADS_PATH)
+            .header("host", "127.0.0.1:4667")
+            .body(Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(ConnectInfo::<SocketAddr>(
+            "192.168.1.5:50000".parse().unwrap(),
+        ));
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_answer_carries_no_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_api, app) = agents_app(&dir).await;
+        transfers::global().refused(
+            Kind::File,
+            "nopath-205.gguf",
+            "qwen3-4b",
+            1,
+            &Why::client(),
+            StopReason::NoSpace,
+        );
+        let (_, _, body) = call(&app, Method::GET, DOWNLOADS_PATH, None, &[]).await;
+        let text = body.to_string();
+        assert!(!text.contains(":\\\\") && !text.contains("\\\\"), "{text}");
+        assert!(!text.contains(&dir.path().display().to_string()));
+    }
+
+    #[test]
+    fn last_says_ready_as_a_client_or_whole() {
+        let ready = LastDownload {
+            id: Some("qwen3-4b".into()),
+            ready: Some((1 << 30, false)),
+            ..Default::default()
+        };
+        let said = last_json(&ready, false);
+        assert_eq!(
+            (said["state"].as_str(), said["whole"].as_bool()),
+            (Some("ready"), Some(false))
+        );
+        assert_eq!(said["bytes"], 1u64 << 30);
+        assert_eq!(last_json(&ready, true)["state"], "running");
+        let failed = LastDownload {
+            id: Some("qwen3-4b".into()),
+            error: Some("the download failed".into()),
+            reason: Some(StopReason::NoNetwork),
+            ..Default::default()
+        };
+        let said = last_json(&failed, false);
+        assert_eq!(
+            (said["state"].as_str(), said["reason"].as_str()),
+            (Some("failed"), Some("no_network"))
+        );
+        assert_eq!(last_json(&LastDownload::default(), false)["state"], "none");
     }
 
     #[test]
@@ -3986,7 +4404,7 @@ mod tests {
         );
         let models = dir.path().join("models");
         std::fs::create_dir_all(&models).unwrap();
-        api.models_dir = models.clone();
+        api.models_dir = vec![models.clone()];
         let gguf = models.join(ModelId::Qwen35_0_8b.file().name);
         std::fs::write(&gguf, [0u8; 64]).unwrap();
         (Arc::new(api), gguf)
@@ -4036,7 +4454,7 @@ mod tests {
         let (api, gguf) = api_with_a_model(&dir).await;
         *lock(&api.last_download) = LastDownload {
             id: Some("qwen3.5-0.8b".into()),
-            error: None,
+            ..Default::default()
         };
         let done = deletion(&api, PANEL_ORIGIN, "qwen3.5-0.8b", true).await;
         assert_eq!(done.status(), StatusCode::OK);

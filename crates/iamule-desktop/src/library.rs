@@ -23,6 +23,14 @@ pub struct DownloadState {
     pub error: Option<String>,
 }
 
+/// What the network offers a model against what it needs (the node's own account).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct NetworkFit {
+    pub offered: Memory,
+    pub needed: Memory,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct LibraryModel {
@@ -30,7 +38,7 @@ pub struct LibraryModel {
     pub label: String,
     /// `ladder`, `draft` or `library`.
     pub role: String,
-    /// `listo`, `parcial` or `no disponible`.
+    /// `listo`, `en disco`, `cliente`, `parcial` or `no disponible`.
     pub status: String,
     pub selected: bool,
     pub selectable: bool,
@@ -39,8 +47,18 @@ pub struct LibraryModel {
     pub downloaded: Memory,
     pub total: Memory,
     pub percent: f64,
+    /// How much of what this PC needs it has, as a percent (not of the whole model).
+    pub have_percent: f64,
+    /// The client files and pieces still missing.
+    pub lacking: Vec<String>,
+    /// What those occupy.
+    pub lacking_bytes: Memory,
+    /// Nodes that serve its layers now.
+    pub nodes: usize,
     /// What the model keeps in memory to run whole.
     pub memory: Memory,
     pub downloading: bool,
     pub deletable: bool,
+    /// What the nodes offer it against what it needs; `None` for the draft or an old API.
+    pub network_fit: Option<NetworkFit>,
 }

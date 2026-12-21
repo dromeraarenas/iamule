@@ -12,7 +12,10 @@ pub const LAN_SEARCH: Duration = Duration::from_secs(8);
 /// What the node's status file says about its links.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NodeFacts {
+    /// Nodes connected.
     pub peers: usize,
+    /// Of them, the ones that serve layers.
+    pub serving: usize,
     /// Searches of the public DHT that ended; `None`: the node does not use it.
     pub dht_searches: Option<u64>,
 }
@@ -20,8 +23,11 @@ pub struct NodeFacts {
 impl NodeFacts {
     /// A node that predates the `searches` counter reads as zero searches.
     pub fn from_json(status: &serde_json::Value) -> Self {
+        let peers = status["peers"].as_array().map_or(0, Vec::len);
         Self {
-            peers: status["peers"].as_array().map_or(0, Vec::len),
+            peers,
+            // The file does not say who serves: until the API answers, all of them.
+            serving: peers,
             dht_searches: status["public_dht"]
                 .is_object()
                 .then(|| status["public_dht"]["searches"].as_u64().unwrap_or(0)),
@@ -29,11 +35,14 @@ impl NodeFacts {
     }
 
     /// The peers as the API counts them (the "Pares" row of the Home card), when it has
-    /// answered. The status file also lists links that serve nothing (a bootstrap node),
-    /// so the two figures can differ; the connection says what the row says.
-    pub fn counting(self, api_peers: Option<usize>) -> Self {
+    /// answered: `(connected, serving layers)`. The status file lists every link, this
+    /// machine's other process too, so the figures can differ; the connection says what
+    /// the row says.
+    pub fn counting(self, api_peers: Option<(usize, usize)>) -> Self {
+        let (peers, serving) = api_peers.unwrap_or((self.peers, self.serving));
         Self {
-            peers: api_peers.unwrap_or(self.peers),
+            peers,
+            serving,
             ..self
         }
     }
@@ -47,6 +56,8 @@ pub enum Connection {
     SearchingDht,
     Alone,
     Connected(usize),
+    /// Connected nodes, none of which serves layers.
+    ConnectedIdle(usize),
 }
 
 impl Connection {
@@ -58,6 +69,11 @@ impl Connection {
             Self::SearchingDht => tr("Looking on the internet (DHT)…"),
             Self::Alone => tr("No peers connected"),
             Self::Connected(peers) => tr_n("{} peer connected", "{} peers connected", peers as u64),
+            Self::ConnectedIdle(peers) => tr_n(
+                "Connected to {} node (none serves layers)",
+                "Connected to {} nodes (none serves layers)",
+                peers as u64,
+            ),
         }
     }
 
@@ -78,7 +94,11 @@ pub fn connection(running: bool, node: Option<NodeFacts>, up_for: Duration) -> C
         return Connection::Starting;
     };
     if node.peers > 0 {
-        Connection::Connected(node.peers)
+        if node.serving == 0 {
+            Connection::ConnectedIdle(node.peers)
+        } else {
+            Connection::Connected(node.peers)
+        }
     } else if up_for < LAN_SEARCH {
         Connection::SearchingLan
     } else if node.dht_searches == Some(0) {
@@ -98,6 +118,7 @@ mod tests {
     fn facts(peers: usize, dht_searches: Option<u64>) -> Option<NodeFacts> {
         Some(NodeFacts {
             peers,
+            serving: peers,
             dht_searches,
         })
     }
@@ -134,6 +155,7 @@ mod tests {
             NodeFacts::from_json(&old),
             NodeFacts {
                 peers: 1,
+                serving: 1,
                 dht_searches: Some(0)
             }
         );
@@ -142,6 +164,7 @@ mod tests {
             NodeFacts::from_json(&local),
             NodeFacts {
                 peers: 0,
+                serving: 0,
                 dht_searches: None
             }
         );
@@ -150,22 +173,35 @@ mod tests {
 
     #[test]
     fn the_connection_counts_the_peers_the_api_counts() {
-        // The file lists one link (a bootstrap node) but the API sees no peer serving:
-        // "Pares 0" and the connection must agree.
+        // The file lists one link; the API sees none connected: "Pares 0" and the
+        // connection must agree.
         let file = NodeFacts::from_json(&json!({"public_dht": {"searches": 1}, "peers": [{}]}));
         assert_eq!(file.peers, 1);
         assert_eq!(
-            connection(true, Some(file.counting(Some(0))), LONG),
+            connection(true, Some(file.counting(Some((0, 0)))), LONG),
             Connection::Alone
         );
         assert_eq!(
-            connection(true, Some(file.counting(Some(2))), LONG),
+            connection(true, Some(file.counting(Some((2, 2)))), LONG),
             Connection::Connected(2)
         );
         // Before the API answers, the file is all there is.
         assert_eq!(
             connection(true, Some(file.counting(None)), LONG),
             Connection::Connected(1)
+        );
+    }
+
+    #[test]
+    fn connected_nodes_that_serve_nothing_are_not_alone() {
+        let file = NodeFacts::from_json(&json!({"public_dht": {"searches": 1}, "peers": [{}]}));
+        assert_eq!(
+            connection(true, Some(file.counting(Some((3, 0)))), LONG),
+            Connection::ConnectedIdle(3)
+        );
+        assert_eq!(
+            connection(true, Some(file.counting(Some((3, 1)))), LONG),
+            Connection::Connected(3)
         );
     }
 
@@ -179,6 +215,14 @@ mod tests {
             (Connection::Alone, "Sin pares conectados"),
             (Connection::Connected(1), "1 par conectado"),
             (Connection::Connected(4), "4 pares conectados"),
+            (
+                Connection::ConnectedIdle(1),
+                "Conectado a 1 nodo (ninguno sirve capas)",
+            ),
+            (
+                Connection::ConnectedIdle(3),
+                "Conectado a 3 nodos (ninguno sirve capas)",
+            ),
         ];
         for (step, text) in texts {
             assert_eq!(step.text(), text);
@@ -186,5 +230,6 @@ mod tests {
         let progress: Vec<_> = texts.iter().filter(|(s, _)| s.in_progress()).collect();
         assert_eq!(progress.len(), 3);
         assert!(!Connection::Connected(2).in_progress());
+        assert!(!Connection::ConnectedIdle(2).in_progress());
     }
 }

@@ -9,6 +9,8 @@ pub mod chats;
 pub mod client;
 pub mod connection;
 pub mod control;
+pub mod cuda;
+pub mod downloads;
 pub mod hardware;
 pub mod i18n;
 pub mod instance;

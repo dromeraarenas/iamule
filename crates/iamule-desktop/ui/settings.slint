@@ -104,6 +104,8 @@ export component SettingsPage inherits Rectangle {
     in property <bool> require-key;
     in property <bool> require-key-known;
     in property <string> models-folder;
+    // The models folders in order of preference: the first one gets the new downloads.
+    in property <[string]> models-folders;
     in property <bool> models-folder-locked;
     in property <string> settings-notice;
     in property <bool> read-only;
@@ -130,6 +132,11 @@ export component SettingsPage inherits Rectangle {
     in property <string> update-version;
     in property <string> update-status;
     in property <bool> update-busy;
+    // llama.cpp's CUDA libraries: the line that says how they stand ("" hides the section),
+    // the label of its button ("" for none), and whether they are being downloaded.
+    in property <string> cuda-status;
+    in property <string> cuda-button;
+    in property <bool> cuda-busy;
 
     callback share-toggled(bool);
     callback tray-toggled(bool);
@@ -142,14 +149,16 @@ export component SettingsPage inherits Rectangle {
     // A language set by its name (accessibility); Rust finds its code.
     callback language-named(string);
     callback models-folder-chosen(string);
+    callback models-folder-removed(int);
+    callback models-folder-raised(int);
     callback pick-models-folder();
     callback internet-toggled(bool);
     callback memory-shares-chosen(int, int);
     callback updates-toggled(bool);
     callback update-clicked();
+    callback cuda-clicked();
 
-    in-out property <string> folder-text: root.models-folder;
-    changed models-folder => { root.folder-text = root.models-folder; }
+    in-out property <string> folder-text;
     in-out property <string> searxng-text: root.searxng-url;
     changed searxng-url => { root.searxng-text = root.searxng-url; }
 
@@ -283,10 +292,35 @@ export component SettingsPage inherits Rectangle {
                             accessible-role: none;
                         }
                         Text {
-                            text: root.models-folder-locked ? @tr("Fixed by the IAMULE_MODELS_DIR variable.") : @tr("Changing it restarts the node. Models already downloaded are not moved.");
+                            text: root.models-folder-locked ? @tr("Fixed by the IAMULE_MODELS_DIR variable.") : @tr("New downloads go to the first folder; a file is looked for in order. Changing the list restarts the node. Models already downloaded are not moved.");
                             font-size: Theme.font-body;
                             color: Theme.muted;
                             wrap: word-wrap;
+                        }
+                        for folder[index] in root.models-folders: HorizontalLayout {
+                            spacing: Theme.space-m;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: folder;
+                                font-size: Theme.font-body;
+                                color: Theme.text;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            Button {
+                                text: @tr("Move up");
+                                enabled: index > 0 && !root.read-only && !root.models-folder-locked;
+                                clicked => {
+                                    root.models-folder-raised(index);
+                                }
+                            }
+                            Button {
+                                text: @tr("Remove");
+                                enabled: root.models-folders.length > 1 && !root.read-only && !root.models-folder-locked;
+                                clicked => {
+                                    root.models-folder-removed(index);
+                                }
+                            }
                         }
                         HorizontalLayout {
                             spacing: Theme.space-m;
@@ -304,8 +338,8 @@ export component SettingsPage inherits Rectangle {
                                 enabled: !root.read-only && !root.models-folder-locked;
                             }
                             Button {
-                                text: @tr("Change folder");
-                                enabled: !root.read-only && !root.models-folder-locked && root.folder-text != "" && root.folder-text != root.models-folder;
+                                text: @tr("Add folder");
+                                enabled: !root.read-only && !root.models-folder-locked && root.models-folders.length > 0 && root.folder-text != "";
                                 clicked => {
                                     root.models-folder-chosen(root.folder-text);
                                 }
@@ -378,6 +412,30 @@ export component SettingsPage inherits Rectangle {
                             enabled: !root.read-only && (round(root.ram-draft) != root.ram-share || round(root.gpu-draft) != root.gpu-share);
                             clicked => {
                                 root.memory-shares-chosen(round(root.ram-draft), round(root.gpu-draft));
+                            }
+                        }
+                    }
+                }
+
+                if root.cuda-status != "": SettingsSection {
+                    title: @tr("NVIDIA acceleration");
+
+                    HorizontalLayout {
+                        spacing: Theme.space-m;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.cuda-status;
+                            font-size: Theme.font-body;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                        if root.cuda-button != "": Button {
+                            text: root.cuda-button;
+                            primary: true;
+                            enabled: !root.cuda-busy;
+                            clicked => {
+                                root.cuda-clicked();
                             }
                         }
                     }

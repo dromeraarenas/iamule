@@ -37,15 +37,6 @@ fn missing(window: &AppWindow, label: &str) -> bool {
         .is_none()
 }
 
-fn has_value(window: &AppWindow, value: &str) -> bool {
-    let value = value.to_string();
-    i_slint_backend_testing::ElementQuery::from_root(window)
-        .match_descendants()
-        .match_predicate(move |element| element.accessible_value().is_some_and(|v| v == value))
-        .find_first()
-        .is_some()
-}
-
 fn counter() -> Rc<Cell<u32>> {
     Rc::new(Cell::new(0))
 }
@@ -235,7 +226,7 @@ fn read_only_disables_internet_sharing_and_the_folder() {
     let internet = find(&window, "Conectar a internet");
     let share = find(&window, "Compartir mi GPU y memoria");
     let key = find(&window, "Solo agentes con clave");
-    let change = find(&window, "Cambiar carpeta");
+    let change = find(&window, "Añadir carpeta");
     assert_eq!(internet.accessible_enabled(), Some(false));
     assert_eq!(share.accessible_enabled(), Some(false));
     assert_eq!(key.accessible_enabled(), Some(false));
@@ -346,27 +337,62 @@ fn choosing_a_language_by_name_is_sent_and_the_selector_follows_it() {
 }
 
 #[test]
-fn the_folder_is_shown_and_a_new_one_is_sent() {
+fn a_folder_cannot_be_added_before_the_list_is_known() {
     let window = window();
-    window.set_models_folder("D:\\a".into());
-    assert!(has_value(&window, "D:\\a"));
+    find(&window, "Carpeta de modelos").set_accessible_value("D:\\c");
     assert_eq!(
-        find(&window, "Cambiar carpeta").accessible_enabled(),
+        find(&window, "Añadir carpeta").accessible_enabled(),
         Some(false)
+    );
+}
+
+#[test]
+fn the_folders_are_listed_and_edited() {
+    let window = window();
+    let list = |names: &[&str]| {
+        let rows: Vec<slint::SharedString> = names.iter().map(|n| (*n).into()).collect();
+        slint::ModelRc::new(slint::VecModel::from(rows))
+    };
+    window.set_models_folders(list(&["D:\\a", "D:\\b"]));
+    find(&window, "D:\\a");
+    find(&window, "D:\\b");
+    assert_eq!(
+        find(&window, "Añadir carpeta").accessible_enabled(),
+        Some(false),
+        "nothing typed"
     );
 
     let sent = calls();
     window.on_models_folder_chosen({
         let sent = sent.clone();
-        move |folder| sent.borrow_mut().push(folder.to_string())
+        move |folder| sent.borrow_mut().push(format!("add {folder}"))
     });
-    find(&window, "Carpeta de modelos").set_accessible_value("D:\\b");
+    window.on_models_folder_removed({
+        let sent = sent.clone();
+        move |index| sent.borrow_mut().push(format!("remove {index}"))
+    });
+    window.on_models_folder_raised({
+        let sent = sent.clone();
+        move |index| sent.borrow_mut().push(format!("raise {index}"))
+    });
+    find(&window, "Carpeta de modelos").set_accessible_value("D:\\c");
+    click(&window, "Añadir carpeta");
+    // The first folder cannot go up; the second can, and any can go.
+    let ups: Vec<_> = ElementHandle::find_by_accessible_label(&window, "Subir").collect();
+    assert_eq!(ups.len(), 2);
+    assert_eq!(ups[0].accessible_enabled(), Some(false));
+    ups[1].invoke_accessible_default_action();
+    let removes: Vec<_> = ElementHandle::find_by_accessible_label(&window, "Quitar").collect();
+    removes[0].invoke_accessible_default_action();
     assert_eq!(
-        find(&window, "Cambiar carpeta").accessible_enabled(),
-        Some(true)
+        sent.borrow().as_slice(),
+        &["add D:\\c", "raise 1", "remove 0"]
     );
-    click(&window, "Cambiar carpeta");
-    assert_eq!(sent.borrow().as_slice(), &["D:\\b"]);
+
+    // The last folder stays.
+    window.set_models_folders(list(&["D:\\a"]));
+    let removes: Vec<_> = ElementHandle::find_by_accessible_label(&window, "Quitar").collect();
+    assert_eq!(removes[0].accessible_enabled(), Some(false));
 }
 
 #[test]
@@ -403,7 +429,7 @@ fn a_locked_folder_cannot_be_changed() {
         Some(false)
     );
     assert_eq!(
-        find(&window, "Cambiar carpeta").accessible_enabled(),
+        find(&window, "Añadir carpeta").accessible_enabled(),
         Some(false)
     );
     assert!(

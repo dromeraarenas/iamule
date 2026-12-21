@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use iamule_net::{Holdings, Link, Multiaddr, NetEvent, PeerId, Protocol, Reachability, Tramo};
+use iamule_net::{
+    Holdings, Ledger, Link, Multiaddr, NetEvent, PeerId, Protocol, Reachability, Tramo,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tracing::info;
@@ -102,6 +104,9 @@ pub struct PeerTable {
     own_gpu_trunk: Vec<Range<u32>>,
     /// What this node has done for others, published in the status JSON.
     counters: Arc<Counters>,
+    /// What this node and each peer have done for each other, published in the
+    /// status JSON and saved next to the status file.
+    ledger: Ledger,
 }
 
 struct Published {
@@ -127,6 +132,7 @@ impl PeerTable {
             own_gpu: Vec::new(),
             own_gpu_trunk: Vec::new(),
             counters: Arc::new(Counters::default()),
+            ledger: Ledger::default(),
         }
     }
 
@@ -140,6 +146,11 @@ impl PeerTable {
     /// Shares the node's real counters with the table that publishes the JSON.
     pub fn set_counters(&mut self, counters: Arc<Counters>) {
         self.counters = counters;
+    }
+
+    /// Shares the node's ledger with this table: it is published, and saved at the heartbeat.
+    pub fn set_ledger(&mut self, ledger: Ledger) {
+        self.ledger = ledger;
     }
 
     /// A table of node `me`, kept in memory only (tests).
@@ -513,6 +524,13 @@ impl PeerTable {
                 Err(e) => tracing::debug!("could not save the nodes seen: {e:#}"),
             }
         }
+        if let Some(p) = &self.publish
+            && let Err(e) = self
+                .ledger
+                .save_if_changed(&p.file.with_extension("ledger"))
+        {
+            tracing::debug!("could not save the ledger: {e}");
+        }
         self.write();
     }
 
@@ -603,6 +621,7 @@ impl PeerTable {
                 "bytes_shared": self.counters.bytes_shared(),
             },
             "turns_whole": self.counters.turns_whole(),
+            "ledger": ledger_json(&self.ledger),
             "newer_network": self.newer_network,
             "newer_app": self.newer_app,
             // Where this node's engine computes, for the API (another process).
@@ -949,6 +968,28 @@ pub fn render_network(
         ));
     }
     out
+}
+
+/// The most peers the status lists in its ledger: the busiest ones.
+const LEDGER_PEERS_SHOWN: usize = 50;
+
+/// The ledger for the status JSON: the totals, and each peer's account.
+fn ledger_json(ledger: &Ledger) -> Value {
+    let total = ledger.total();
+    let mut accounts = ledger.accounts();
+    accounts.sort_by_key(|(_, a)| std::cmp::Reverse(a.served.saturating_add(a.received)));
+    accounts.truncate(LEDGER_PEERS_SHOWN);
+    json!({
+        "served": total.served,
+        "confirmed": total.confirmed,
+        "received": total.received,
+        "peers": accounts.iter().map(|(peer, a)| json!({
+            "peer": peer.to_string(),
+            "served": a.served,
+            "confirmed": a.confirmed,
+            "received": a.received,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 // The local GPU ranges are one more thing to show, not one more thing to decide.

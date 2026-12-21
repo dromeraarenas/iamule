@@ -74,7 +74,7 @@ component Bar inherits Rectangle {
 }
 
 // A small button of the catalogue. Its accessible label names the model it acts on.
-component Action inherits Rectangle {
+export component Action inherits Rectangle {
     in property <string> text;
     in property <string> label;
     in property <bool> enabled: true;

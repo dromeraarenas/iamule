@@ -348,8 +348,8 @@ fn load_mtp(store: &PieceStore, assume_yes: bool, device: &Device) -> Result<Opt
 }
 
 /// The tokenizer of `model`, from `dir` (the models' directory).
-pub fn load_tokenizer(dir: &std::path::Path, model: ModelId) -> Result<Tokenizer> {
-    Tokenizer::from_file(dir.join(model.tokenizer().name))
+pub fn load_tokenizer(model: ModelId) -> Result<Tokenizer> {
+    Tokenizer::from_file(crate::models_dir::locate(&model.tokenizer()))
         .map_err(|e| anyhow!("loading the tokenizer: {e}"))
 }
 
@@ -933,7 +933,7 @@ pub fn client_parts(model: ModelId) -> Result<(Vec<ModelFile<'static>>, Vec<Piec
 /// What this machine needs to be a client of `model`, its pieces in `store`.
 pub fn needed(model: ModelId, store: &PieceStore) -> Result<Vec<Needed>> {
     let (files, pieces) = client_parts(model)?;
-    let missing = models::missing(&models::default_dir(), &files);
+    let missing = models::missing_in(crate::models_dir::folders(), &files);
     let mut needed: Vec<Needed> = (files.iter())
         .map(|f| Needed {
             name: f.name.to_string(),
@@ -1005,7 +1005,7 @@ fn load_small(
     device: &Device,
     vocab: Option<&DraftVocab>,
 ) -> Result<Stage> {
-    let path = models::default_dir().join(file.name);
+    let path = crate::models_dir::locate(&file);
     let config = ModelConfig::read(&path)?;
     let stage = Stage::load(
         &mut GgufFile::open(&path)?,
@@ -1080,8 +1080,7 @@ impl ModelParts {
             }
         }
         let assume_yes = downloads == Downloads::Yes;
-        let dir = models::default_dir();
-        let fetch_dir = dir.clone();
+        let fetch_dir = models::default_dir();
         let kind = draft_kind_here(model)?;
         let vocab = draft_vocab::here(model)?;
         // A small draft model only for a model with one: never for GLM.
@@ -1131,7 +1130,7 @@ impl ModelParts {
         };
         let ends = Arc::new(ends);
 
-        let tokenizer = load_tokenizer(&dir, model)?;
+        let tokenizer = load_tokenizer(model)?;
         let draft = match (kind, draft) {
             (_, Loaded::Small(stage)) => DraftSource::Model(drafts.keep(stage)),
             (DraftKind::Mtp(k), Loaded::Mtp(mtp)) => DraftSource::Mtp {

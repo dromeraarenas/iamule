@@ -16,7 +16,7 @@ use iamule_model::{
     ExpertBank, GgufFile, LOOKUP_MAX, ModelConfig, Stage, StageSpec, generate, generate_lookup,
     generate_pipelined, generate_speculative,
 };
-use iamule_net::{Gateway, Multiaddr, NetEvent, NodeConfig, PeerId, Protocol};
+use iamule_net::{Gateway, Ledger, Multiaddr, NetEvent, NodeConfig, PeerId, Protocol};
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::timeout;
@@ -24,6 +24,7 @@ use tracing::{info, warn};
 
 use crate::client::{eos_tokens, new_session, tokenize};
 use crate::models::ModelId;
+use crate::models_dir;
 use crate::node::{self, Held, InjectedRtt};
 use crate::peers::PeerTable;
 use crate::remote::{Hop, RemoteTarget};
@@ -118,7 +119,6 @@ pub async fn run(mut args: BenchArgs, model_id: Option<ModelId>, assume_yes: boo
     );
     // Files not given on the command line come from the models directory,
     // fetched on first use.
-    let dir = models::default_dir();
     let id = model_id.unwrap_or(ModelId::Qwen3_4b);
     let target_file = model_id.map_or(models::TARGET, ModelId::file);
     let wanted = [
@@ -131,7 +131,7 @@ pub async fn run(mut args: BenchArgs, model_id: Option<ModelId>, assume_yes: boo
         .filter(|(given, _)| given.is_none())
         .filter_map(|(_, file)| *file)
         .collect();
-    let fetch_dir = dir.clone();
+    let fetch_dir = models::default_dir();
     let ready =
         tokio::task::spawn_blocking(move || models::ensure(&fetch_dir, &defaults, assume_yes))
             .await??;
@@ -139,7 +139,7 @@ pub async fn run(mut args: BenchArgs, model_id: Option<ModelId>, assume_yes: boo
     let [model_path, draft_path, tokenizer_path] = wanted.map(|(given, file)| {
         given
             .clone()
-            .or_else(|| file.map(|file| dir.join(file.name)))
+            .or_else(|| file.map(|file| models_dir::locate(&file)))
     });
     let (model_path, tokenizer_path) = (
         model_path.expect("the target has a default"),
@@ -611,6 +611,7 @@ pub(crate) fn loopback(bootstrap: Vec<Multiaddr>) -> NodeConfig {
         external: Vec::new(),
         remembered: Vec::new(),
         amino_budget: None,
+        ledger: Ledger::default(),
     }
 }
 

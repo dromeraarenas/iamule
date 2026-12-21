@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 
 use crate::agents::{ActivityReply, Agent, AgentsReply, Entry};
+use crate::downloads::Downloads;
 use crate::library::Library;
 use crate::status::Status;
 
@@ -96,6 +97,12 @@ pub fn activity(agent: &ureq::Agent, api: &str) -> Option<Vec<Entry>> {
 /// `GET http://{api}/api/models`, the catalogue; `None` if the API is down, starting or not JSON.
 pub fn library(agent: &ureq::Agent, api: &str) -> Option<Library> {
     get_json(agent, format!("http://{api}/api/models")).ok()
+}
+
+/// `GET http://{api}/api/downloads`, every transfer; `None` if the API is down, still
+/// starting or older than this app (it has no such route).
+pub fn downloads(agent: &ureq::Agent, api: &str) -> Option<Downloads> {
+    get_json(agent, format!("http://{api}/api/downloads")).ok()
 }
 
 /// An order of the person for the API.
@@ -227,6 +234,38 @@ mod tests {
     fn fixture(name: &str) -> &'static str {
         let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         Box::leak(std::fs::read_to_string(path).unwrap().into_boxed_str())
+    }
+
+    #[test]
+    fn the_downloads_of_the_fixture_parse() {
+        let addr = serve(http("200 OK", fixture("downloads.json")));
+        let downloads = downloads(&agent(), &addr).unwrap();
+        assert!(downloads.active);
+        assert_eq!(downloads.rows.len(), 6);
+        assert_eq!(downloads.uploads.total, 4096);
+        assert_eq!(downloads.last.state, "ready");
+        assert_eq!(downloads.rows[4].http_status, Some(503));
+        assert_eq!(downloads.rows[2].peers.len(), 2);
+    }
+
+    #[test]
+    fn an_api_without_downloads_gives_none() {
+        let addr = serve(http("404 Not Found", ""));
+        assert!(downloads(&agent(), &addr).is_none());
+        let addr = serve(http("503 Service Unavailable", "starting"));
+        assert!(downloads(&agent(), &addr).is_none());
+    }
+
+    #[test]
+    fn unknown_fields_and_missing_ones_still_parse() {
+        let addr = serve(http("200 OK", "{}"));
+        let empty = downloads(&agent(), &addr).unwrap();
+        assert!(!empty.active && empty.rows.is_empty());
+        let addr = serve(http(
+            "200 OK",
+            r#"{"new":1,"rows":[{"state":"later","extra":true}]}"#,
+        ));
+        assert_eq!(downloads(&agent(), &addr).unwrap().rows[0].state, "later");
     }
 
     fn closed_port() -> String {

@@ -81,6 +81,14 @@ pub struct ChatSession {
     query: Option<String>,
     /// The search of `query` has not been handed out yet (see `due_search`).
     search_due: bool,
+    /// A message waiting for the selected model to become ready.
+    pending_send: Option<String>,
+    /// A queued message that was dropped (another model or chat, stop): the window puts it
+    /// back in the text field, see `take_discarded`.
+    discarded: Option<String>,
+    /// What the wait for the selected model is doing, `Some` while waiting (see
+    /// `set_waiting_notice`). Apart from `notice`, which keeps the failures.
+    preparing: Option<String>,
 }
 
 impl ChatSession {
@@ -106,6 +114,9 @@ impl ChatSession {
             searches: 0,
             query: None,
             search_due: false,
+            pending_send: None,
+            discarded: None,
+            preparing: None,
         }
     }
 
@@ -126,9 +137,29 @@ impl ChatSession {
         &self.answering
     }
 
-    /// What to tell the person: "Pensando…", a wait notice, or the last failure. Empty for none.
+    /// What to tell the person: "Pensando…", or the last failure. Empty for none.
     pub fn notice(&self) -> &str {
         &self.notice
+    }
+
+    /// The message queued for when the model is ready; empty for none.
+    pub fn pending(&self) -> &str {
+        self.pending_send.as_deref().unwrap_or("")
+    }
+
+    /// The queued message that was dropped since the last call, to give back to the person.
+    pub fn take_discarded(&mut self) -> Option<String> {
+        self.discarded.take()
+    }
+
+    /// Tells the person something until the next question.
+    pub fn set_notice(&mut self, text: &str) {
+        self.notice = text.to_string();
+    }
+
+    /// What the wait for the selected model is doing; empty when not waiting.
+    pub fn action(&self) -> &str {
+        self.preparing.as_deref().unwrap_or("")
     }
 
     /// The system message for the chats that start from now on. A chat keeps the one it
@@ -212,6 +243,7 @@ impl ChatSession {
 
     /// `None` is Auto. Saved with the chat.
     pub fn set_model(&mut self, model: Option<String>) {
+        self.drop_waiting();
         self.open.model = model;
         // The system message names the model, and the cache is lost with the model anyway.
         self.open.system = self.system.clone();
@@ -227,6 +259,7 @@ impl ChatSession {
         if self.busy || text.is_empty() {
             return None;
         }
+        self.drop_waiting();
         if self.open.messages.is_empty() {
             self.open.title = title_of(text);
             self.open.system = self.system.clone();
@@ -240,6 +273,64 @@ impl ChatSession {
         self.open.updated = now;
         self.save();
         Some(self.ask())
+    }
+
+    /// Queues a message to send when the selected model becomes ready. Returns `false` when
+    /// the text is blank, an answer is in flight or another message already waits (the
+    /// caller gives the text back to the person: one question waits at a time).
+    pub fn queue_send(&mut self, text: &str) -> bool {
+        let text = text.trim();
+        if text.is_empty() || self.busy {
+            return false;
+        }
+        if self.pending_send.is_some() {
+            self.discarded = Some(text.to_string());
+            return false;
+        }
+        self.pending_send = Some(text.to_string());
+        self.set_waiting_notice("");
+        true
+    }
+
+    /// Whether a message is queued or the wait notice is showing.
+    pub fn is_waiting(&self) -> bool {
+        self.pending_send.is_some() || self.preparing.is_some()
+    }
+
+    /// Shows how the wait for the selected model goes, queued message or not. `true` when
+    /// the text shown changed.
+    pub fn set_waiting_notice(&mut self, detail: &str) -> bool {
+        if self.busy {
+            return false;
+        }
+        let shown = Some(match detail {
+            "" => tr("Preparing the model…"),
+            detail => format!("{} {detail}", tr("Preparing the model…")),
+        });
+        let changed = self.preparing != shown;
+        self.preparing = shown;
+        changed
+    }
+
+    /// The model is ready: drops the wait notice and sends the queued message, if any.
+    pub fn finish_waiting(&mut self, now: u64) -> Option<(u64, Request)> {
+        let text = self.pending_send.take();
+        self.drop_waiting();
+        let text = text?;
+        let sent = self.send(&text, now);
+        if sent.is_none() {
+            // Not accepted (an answer is in flight): the question goes back to the person.
+            self.discarded = Some(text);
+        }
+        sent
+    }
+
+    /// Forgets the wait notice; the queued message is kept to give back (`take_discarded`).
+    fn drop_waiting(&mut self) {
+        if let Some(text) = self.pending_send.take() {
+            self.discarded = Some(text);
+        }
+        self.preparing = None;
     }
 
     /// Asks again the last question that failed, dropping what the failed answer left
@@ -410,6 +501,7 @@ impl ChatSession {
 
     /// Ends the answer in flight, if any: what it wrote is kept and its events stop counting.
     fn halt(&mut self, now: u64) {
+        self.drop_waiting();
         if !self.busy {
             return;
         }
@@ -436,6 +528,7 @@ impl ChatSession {
         self.forget_search();
         self.raw.clear();
         self.answering.clear();
+        self.drop_waiting();
         self.notice.clear();
         self.open = Chat {
             id: now_ms,
@@ -1017,5 +1110,92 @@ mod tests {
         assert_eq!(session.notice(), "Escribiendo en esta máquina…");
         session.on_event(g, Event::Text("a".into()), 11);
         assert_eq!(session.notice(), "");
+    }
+
+    #[test]
+    fn session_pending_message_is_sent_when_model_becomes_ready() {
+        let (_dir, mut session) = session();
+        assert!(session.queue_send("  hola  "));
+        assert!(session.is_waiting());
+        let (_, request) = session.finish_waiting(1).expect("queued message");
+        assert!(!session.is_waiting());
+        assert!(request.messages.iter().any(|m| m.content == "hola"));
+        assert!(session.busy());
+    }
+
+    #[test]
+    fn session_shows_progress_while_waiting_and_clears_it_when_ready() {
+        let (_dir, mut session) = session();
+        assert!(!session.queue_send("   "));
+        // Progress shows with no message queued too.
+        session.set_waiting_notice("Descargando 40 %");
+        assert!(session.is_waiting());
+        assert!(session.action().contains("40 %"), "{}", session.action());
+        assert_eq!(session.notice(), "", "the wait is not a notice");
+        assert!(session.finish_waiting(1).is_none());
+        assert_eq!(session.action(), "");
+    }
+
+    #[test]
+    fn session_drops_the_queued_message_when_the_chat_or_model_changes() {
+        let (_dir, mut session) = session();
+        assert!(session.queue_send("hola"));
+        session.set_model(Some("qwen3-4b".into()));
+        assert!(!session.is_waiting());
+        assert_eq!(session.action(), "");
+        assert!(session.queue_send("hola"));
+        session.new_chat(1000);
+        assert!(session.finish_waiting(1).is_none());
+        assert!(session.queue_send("hola"));
+        session.stop(1);
+        assert!(!session.is_waiting());
+    }
+
+    #[test]
+    fn a_dropped_queued_message_is_given_back_once() {
+        let (_dir, mut session) = session();
+        assert!(session.queue_send("hola"));
+        assert_eq!(session.pending(), "hola");
+        session.set_model(Some("qwen3-4b".into()));
+        assert_eq!(session.pending(), "");
+        assert_eq!(session.take_discarded().as_deref(), Some("hola"));
+        assert_eq!(session.take_discarded(), None);
+        // A sent message is not given back.
+        assert!(session.queue_send("otra"));
+        assert!(session.finish_waiting(1).is_some());
+        assert_eq!(session.take_discarded(), None);
+        // New chat and stop give it back too.
+        session.stop(2);
+        assert!(session.queue_send("tercera"));
+        session.new_chat(2000);
+        assert_eq!(session.take_discarded().as_deref(), Some("tercera"));
+    }
+
+    #[test]
+    fn a_queued_message_that_cannot_be_sent_is_given_back() {
+        let (_dir, mut session) = session();
+        assert!(session.queue_send("hola"));
+        // An answer started meanwhile (a retry, say).
+        session.busy = true;
+        assert!(session.finish_waiting(1).is_none());
+        assert_eq!(session.take_discarded().as_deref(), Some("hola"));
+        assert!(!session.is_waiting());
+    }
+
+    #[test]
+    fn a_second_message_does_not_replace_the_queued_one() {
+        let (_dir, mut session) = session();
+        assert!(session.queue_send("primera"));
+        assert!(!session.queue_send("segunda"));
+        assert_eq!(session.pending(), "primera");
+        assert_eq!(session.take_discarded().as_deref(), Some("segunda"));
+    }
+
+    #[test]
+    fn the_wait_notice_reports_whether_its_text_changed() {
+        let (_dir, mut session) = session();
+        assert!(session.set_waiting_notice("40 %"));
+        assert!(!session.set_waiting_notice("40 %"));
+        assert!(session.set_waiting_notice("41 %"));
     }
 }

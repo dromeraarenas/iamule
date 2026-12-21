@@ -25,6 +25,7 @@ use tracing::{debug, info, warn};
 use crate::node::lock;
 use crate::peers::{PeerEntry, PeerTable};
 use crate::store::{PeerPieces, PieceStore};
+use crate::transfers::{self, PeerRow};
 use crate::ui_status::Counters;
 
 /// Set to `0` to download from the HTTP sources only (diagnostics).
@@ -170,6 +171,7 @@ impl PieceLane {
     /// Adds `bytes` given to `peer` and, every `SERVING_LOG_EVERY`, says how much.
     fn count(&self, peer: PeerId, bytes: u64) {
         self.counters.share_bytes(bytes);
+        transfers::global().gave(&short_peer(&peer), bytes);
         let mut served = lock(&self.served);
         served.bytes += bytes;
         served.peers.insert(peer);
@@ -182,6 +184,12 @@ impl PieceLane {
             *served = Given::new();
         }
     }
+}
+
+/// The last 8 characters of a peer id: how the screens name a node.
+pub(crate) fn short_peer(peer: &PeerId) -> String {
+    let text = peer.to_string();
+    text[text.len().saturating_sub(8)..].to_string()
 }
 
 /// The bytes of `request` from a piece stored in `store`, or the reason they are not given.
@@ -443,6 +451,39 @@ impl PeerPieces for NetPieces {
         }
     }
 
+    fn given(&self) -> Vec<PeerRow> {
+        let state = lock(&self.state);
+        let mut rows: Vec<PeerRow> = state
+            .given
+            .iter()
+            .map(|(peer, stats)| PeerRow {
+                peer: short_peer(peer),
+                pieces: stats.pieces,
+                bytes: stats.bytes,
+                bytes_per_s: (stats.bytes as u128 * 1_000_000_000)
+                    .checked_div(stats.nanos)
+                    .unwrap_or(0) as u64,
+                failed: state.aside.contains(peer),
+            })
+            .collect();
+        // A node that failed before giving anything is listed too.
+        rows.extend(
+            state
+                .aside
+                .iter()
+                .filter(|p| !state.given.contains_key(*p))
+                .map(|peer| PeerRow {
+                    peer: short_peer(peer),
+                    pieces: 0,
+                    bytes: 0,
+                    bytes_per_s: 0,
+                    failed: true,
+                }),
+        );
+        rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.peer.cmp(&b.peer)));
+        rows
+    }
+
     fn rejected(&self, id: &PieceId) {
         let Some(peer) = lock(&self.state).reject(id) else {
             return;
@@ -690,6 +731,18 @@ mod tests {
         lane.answer(PeerId::random(), request(&full, &id, 0, 1), reply);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!(counters.bytes_shared(), (slice.len() + all.len()) as u64);
+    }
+
+    #[tokio::test]
+    async fn bytes_given_to_a_peer_show_in_the_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = tiny_store(&dir, "full", true);
+        let id = node_pieces(&full)[0];
+        let lane = test_lane(vec![full.clone()]);
+        let before = transfers::global().uploads().total;
+        let slice = ask_lane(&lane, request(&full, &id, 3, 5)).await.unwrap();
+        // Other tests may serve at the same time: at least these bytes were added.
+        assert!(transfers::global().uploads().total >= before + slice.len() as u64);
     }
 
     #[tokio::test]

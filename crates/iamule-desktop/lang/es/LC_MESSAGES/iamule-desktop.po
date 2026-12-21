@@ -369,11 +369,17 @@ msgstr "Carpeta de modelos"
 msgid "Fixed by the IAMULE_MODELS_DIR variable."
 msgstr "La fija la variable IAMULE_MODELS_DIR."
 
-msgid "Changing it restarts the node. Models already downloaded are not moved."
-msgstr "Cambiarla reinicia el nodo. Los modelos ya descargados no se mueven."
+msgid "New downloads go to the first folder; a file is looked for in order. Changing the list restarts the node. Models already downloaded are not moved."
+msgstr "Los modelos nuevos van a la primera carpeta; un fichero se busca en orden. Cambiar la lista reinicia el nodo. Los modelos ya descargados no se mueven."
 
-msgid "Change folder"
-msgstr "Cambiar carpeta"
+msgid "Add folder"
+msgstr "Añadir carpeta"
+
+msgid "Move up"
+msgstr "Subir"
+
+msgid "Remove"
+msgstr "Quitar"
 
 msgid "Performance and GPU"
 msgstr "Rendimiento y GPU"
@@ -413,6 +419,24 @@ msgstr "Una vez al día la app pregunta a GitHub por la última versión, así q
 
 msgid "Update to {}"
 msgstr "Actualizar a {}"
+
+msgid "Update available: {}"
+msgstr "Actualización disponible: {}"
+
+msgid "A newer network version is out: {}"
+msgstr "Hay una versión de red más nueva: {}"
+
+msgid "IAMule {} → {}"
+msgstr "IAMule {} → {}"
+
+msgid "Nodes are running a newer network version: {}"
+msgstr "Hay nodos con una versión de red más nueva: {}"
+
+msgid "Update IAMule when a release with it is out."
+msgstr "Actualiza IAMule cuando salga una versión que la incluya."
+
+msgid "Release notes"
+msgstr "Novedades"
 
 msgid "Update IAMule to {}?"
 msgstr "¿Actualizar IAMule a {}?"
@@ -564,8 +588,8 @@ msgid "Bytes shared"
 msgstr "Bytes compartidos"
 
 msgctxt "rust"
-msgid "local estimate"
-msgstr "estimación local"
+msgid "given to others"
+msgstr "dados a otros"
 
 msgctxt "rust"
 msgid "Ready"
@@ -608,12 +632,26 @@ msgid "Downloading {} %"
 msgstr "Descargando {} %"
 
 msgctxt "rust"
-msgid "On disk"
-msgstr "En disco"
+msgid "Complete on this PC"
+msgstr "Completo en este equipo"
 
 msgctxt "rust"
-msgid "Partial {} %"
-msgstr "Parcial {} %"
+msgid "On disk, imported when used"
+msgstr "En disco, se importa al usarlo"
+
+msgctxt "rust"
+msgid "Client ready: served by {} node"
+msgid_plural "Client ready: served by {} nodes"
+msgstr[0] "Listo como cliente: lo sirve {} nodo"
+msgstr[1] "Listo como cliente: lo sirven {} nodos"
+
+msgctxt "rust"
+msgid "Client ready: the network serves the layers"
+msgstr "Listo como cliente: las capas las sirve la red"
+
+msgctxt "rust"
+msgid "Partial {} %: {} missing"
+msgstr "Parcial {} %: faltan {}"
 
 msgctxt "rust"
 msgid "Not downloaded"
@@ -664,12 +702,24 @@ msgid "{}/{} files · {} on disk · {} pending"
 msgstr "{}/{} ficheros · {} en disco · {} pendiente"
 
 msgctxt "rust"
-msgid "Credits (local estimate)"
-msgstr "Créditos (estimación local)"
+msgid "Credits given"
+msgstr "Créditos dados"
 
 msgctxt "rust"
 msgid "Formula"
 msgstr "Fórmula"
+
+msgctxt "rust"
+msgid "Credits confirmed by receipts"
+msgstr "Créditos confirmados por recibos"
+
+msgctxt "rust"
+msgid "Credits received"
+msgstr "Créditos recibidos"
+
+msgctxt "rust"
+msgid "given {} · received {} · confirmed {}"
+msgstr "dado {} · recibido {} · confirmado {}"
 
 msgctxt "rust"
 msgid "Other client"
@@ -832,6 +882,14 @@ msgid "That path is a file, not a folder."
 msgstr "Esa ruta es un fichero, no una carpeta."
 
 msgctxt "rust"
+msgid "The models folders are not known yet. Try again in a moment."
+msgstr "Aún no se conocen las carpetas de modelos. Prueba de nuevo en un momento."
+
+msgctxt "rust"
+msgid "The models in {} no longer show up; they are not deleted."
+msgstr "Los modelos de {} dejarán de verse; no se borran."
+
+msgctxt "rust"
 msgid "The folder is fixed by the {} variable."
 msgstr "La carpeta la fija la variable {}."
 
@@ -968,18 +1026,6 @@ msgid "System"
 msgstr "Del sistema"
 
 msgctxt "rust"
-msgid "{} node"
-msgid_plural "{} nodes"
-msgstr[0] "{} nodo"
-msgstr[1] "{} nodos"
-
-msgctxt "rust"
-msgid "{} peer"
-msgid_plural "{} peers"
-msgstr[0] "{} par"
-msgstr[1] "{} pares"
-
-msgctxt "rust"
 msgid "{} request"
 msgid_plural "{} requests"
 msgstr[0] "{} petición"
@@ -990,6 +1036,16 @@ msgid "{} peer connected"
 msgid_plural "{} peers connected"
 msgstr[0] "{} par conectado"
 msgstr[1] "{} pares conectados"
+
+msgctxt "rust"
+msgid "Connected to {} node (none serves layers)"
+msgid_plural "Connected to {} nodes (none serves layers)"
+msgstr[0] "Conectado a {} nodo (ninguno sirve capas)"
+msgstr[1] "Conectado a {} nodos (ninguno sirve capas)"
+
+msgctxt "rust"
+msgid "{} ({} serving layers)"
+msgstr "{} ({} sirven capas)"
 
 msgctxt "rust"
 msgid "Network"
@@ -1074,3 +1130,274 @@ msgstr "La actualización ha fallado y se conserva IAMule {}: {}"
 msgctxt "rust"
 msgid "Closing IAMule to install the update…"
 msgstr "Cerrando IAMule para instalar la actualización…"
+
+msgctxt "rust"
+msgid "Download CUDA libraries ({})"
+msgstr "Descargar las librerías CUDA ({})"
+
+msgctxt "rust"
+msgid "llama.cpp's CUDA libraries are installed for your {}."
+msgstr "Las librerías CUDA de llama.cpp están instaladas para tu {}."
+
+msgctxt "rust"
+msgid "Remove CUDA libraries"
+msgstr "Quitar las librerías CUDA"
+
+msgctxt "rust"
+msgid "Your {} computes faster with llama.cpp's CUDA libraries ({}), which are not here yet."
+msgstr "Tu {} calcula más rápido con las librerías CUDA de llama.cpp ({}), que aún no están aquí."
+
+msgctxt "rust"
+msgid "Downloading the CUDA libraries: {} %"
+msgstr "Descargando las librerías CUDA: {} %"
+
+msgctxt "rust"
+msgid "the libraries could not be removed"
+msgstr "no se pudieron quitar las librerías"
+
+msgctxt "rust"
+msgid "The CUDA libraries were not changed: {}"
+msgstr "No se cambiaron las librerías CUDA: {}"
+
+msgctxt "rust"
+msgid "The node restarted to load the CUDA libraries again."
+msgstr "El nodo se reinició para cargar de nuevo las librerías CUDA."
+
+msgid "NVIDIA acceleration"
+msgstr "Aceleración NVIDIA"
+
+msgctxt "rust"
+msgid "Removing the CUDA libraries…"
+msgstr "Quitando las librerías CUDA…"
+
+msgid "Sent"
+msgstr "Enviado"
+
+msgid "Resume"
+msgstr "Reanudar"
+
+msgid "Resume {}"
+msgstr "Reanudar {}"
+
+msgid "No downloads yet."
+msgstr "Aún no hay descargas."
+
+msgid "On disk"
+msgstr "En disco"
+
+msgid "Nothing sent yet."
+msgstr "Aún no se ha enviado nada."
+
+msgid "A download is running"
+msgstr "Hay una descarga en marcha"
+
+msgctxt "rust"
+msgid "Use as a client"
+msgstr "Uso como cliente"
+
+msgctxt "rust"
+msgid "Layers this node serves"
+msgstr "Capas que sirve este nodo"
+
+msgctxt "rust"
+msgid "Layers this node serves ({})"
+msgstr "Capas que sirve este nodo ({})"
+
+msgctxt "rust"
+msgid "Draft model"
+msgstr "Modelo de borrador"
+
+msgctxt "rust"
+msgid "GPU libraries"
+msgstr "Librerías de la GPU"
+
+msgctxt "rust"
+msgid "Hugging Face"
+msgstr "Hugging Face"
+
+msgctxt "rust"
+msgid "Mirror ({})"
+msgstr "Espejo ({})"
+
+msgctxt "rust"
+msgid "Other nodes of the network"
+msgstr "Otros nodos de la red"
+
+msgctxt "rust"
+msgid "Local copy on this PC"
+msgstr "Copia local en este equipo"
+
+msgctxt "rust"
+msgid "Downloading"
+msgstr "Bajando"
+
+msgctxt "rust"
+msgid "Downloading (attempt {})"
+msgstr "Bajando (intento {})"
+
+msgctxt "rust"
+msgid "Verifying"
+msgstr "Verificando"
+
+msgctxt "rust"
+msgid "Done"
+msgstr "Terminada"
+
+msgctxt "rust"
+msgid "Stopped"
+msgstr "Parada"
+
+msgctxt "rust"
+msgid "No connection: the server could not be reached."
+msgstr "Sin red: no se pudo llegar al servidor."
+
+msgctxt "rust"
+msgid "The server answered {}."
+msgstr "El servidor respondió {}."
+
+msgctxt "rust"
+msgid "It gave up after {} attempts."
+msgstr "Se rindió tras {} intentos."
+
+msgctxt "rust"
+msgid "Not enough disk space."
+msgstr "No hay espacio en disco."
+
+msgctxt "rust"
+msgid "Cancelled: the node or the app was stopped."
+msgstr "Cancelada: se paró el nodo o la app."
+
+msgctxt "rust"
+msgid "The file did not pass its check and was discarded."
+msgstr "El fichero no pasó la comprobación y se descartó."
+
+msgctxt "rust"
+msgid "This node is set not to download."
+msgstr "Este nodo está configurado para no descargar."
+
+msgctxt "rust"
+msgid "Interrupted: IAMule was closed while it ran."
+msgstr "Interrumpida: IAMule se cerró mientras bajaba."
+
+msgctxt "rust"
+msgid "The node is not running."
+msgstr "El nodo no está en marcha."
+
+msgctxt "rust"
+msgid "It failed; the node's log has the details."
+msgstr "Falló; el detalle está en el registro del nodo."
+
+msgctxt "rust"
+msgid "Press Resume: it goes on from where it stopped."
+msgstr "Pulsa Reanudar: sigue desde donde se quedó."
+
+msgctxt "rust"
+msgid "Free some space, then press Resume."
+msgstr "Libera espacio y pulsa Reanudar."
+
+msgctxt "rust"
+msgid "The node tries again when it starts."
+msgstr "El nodo lo reintenta al arrancar."
+
+msgctxt "rust"
+msgid "It tries again the next time IAMule needs it."
+msgstr "Se reintenta la próxima vez que IAMule lo necesite."
+
+msgctxt "rust"
+msgid "{} {}/s"
+msgstr "{} {}/s"
+
+msgctxt "rust"
+msgid "{} did not answer"
+msgstr "{} no respondió"
+
+msgctxt "rust"
+msgid "{} pieces came from Hugging Face instead"
+msgstr "{} piezas vinieron de Hugging Face en su lugar"
+
+msgctxt "rust"
+msgid "Ready to use as a client ({}). The network serves the layers."
+msgstr "Listo para usar como cliente ({}). Las capas las sirve la red."
+
+msgctxt "rust"
+msgid "The whole model is on this PC."
+msgstr "Modelo completo en este equipo."
+
+msgctxt "rust"
+msgid "The last download stopped: {}"
+msgstr "La última descarga se paró: {}"
+
+msgctxt "rust"
+msgid "Sent to other nodes since the node started"
+msgstr "Enviado a otros nodos desde que arrancó el nodo"
+
+msgctxt "rust"
+msgid "{} of {} · {}/s · {} left"
+msgstr "{} de {} · {}/s · faltan {}"
+
+msgctxt "rust"
+msgid "{} of {}"
+msgstr "{} de {}"
+
+msgctxt "rust"
+msgid "{} piece"
+msgid_plural "{} pieces"
+msgstr[0] "{} pieza"
+msgstr[1] "{} piezas"
+
+msgctxt "rust"
+msgid "Auto"
+msgstr "Auto"
+
+msgctxt "rust"
+msgid "Auto (picks: {})"
+msgstr "Auto (elige: {})"
+
+msgctxt "rust"
+msgid "Does not fit and the network does not serve it"
+msgstr "No cabe y la red no lo sirve"
+
+msgctxt "rust"
+msgid "Not downloaded: {} to download"
+msgstr "Sin descargar: se bajan {}"
+
+msgctxt "rust"
+msgid "Preparing the model…"
+msgstr "Preparando modelo…"
+
+msgctxt "rust"
+msgid "Importing the model…"
+msgstr "Importando modelo…"
+
+msgctxt "rust"
+msgid "Spreading the layers…"
+msgstr "Repartiendo capas…"
+
+msgid "See downloads"
+msgstr "Ver descargas"
+
+msgid "Waiting to send: {}"
+msgstr "Pendiente de enviar: {}"
+
+msgid "Search models"
+msgstr "Buscar modelos"
+
+msgctxt "rust"
+msgid "The network can serve it (offers {} of {})"
+msgstr "La red puede servirlo (ofrece {} de {})"
+
+msgctxt "rust"
+msgid "The network falls short (offers {} of {}): it waits for more nodes"
+msgstr "La red no llega (ofrece {} de {}): la pregunta espera a que se unan más nodos"
+
+msgctxt "rust"
+msgid "The network falls short (offers {} of {}): it runs only here"
+msgstr "La red no llega (ofrece {} de {}): solo funcionará aquí"
+
+msgctxt "rust"
+msgid "{} connected, {} serve layers"
+msgstr "{} conectados, {} sirven capas"
+
+msgctxt "rust"
+msgid "no layers"
+msgstr "sin capas"

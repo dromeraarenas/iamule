@@ -14,6 +14,11 @@ pub const MODELS_POINTER_FILE: &str = "models-dir.txt";
 /// The file in the config directory that holds the memory shares (`memory_share`).
 pub const MEMORY_SHARE_FILE: &str = "memory-share.txt";
 
+/// The file beside the status file where the node saves its transfers.
+pub const DOWNLOADS_NODE_FILE: &str = "iamule-downloads-node.json";
+/// The file beside the status file where the API process saves its transfers.
+pub const DOWNLOADS_API_FILE: &str = "iamule-downloads-api.json";
+
 /// A status file older than this belongs to a node that is no longer running.
 pub const STALE_AFTER: Duration = Duration::from_secs(45);
 

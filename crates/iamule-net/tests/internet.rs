@@ -1004,6 +1004,7 @@ async fn a_search_cut_short_finds_an_announcement_cut_short() {
 /// either side answer or tell its consumer anything new.
 #[tokio::test]
 async fn a_keepalive_is_the_same_announcement_and_gets_no_echo() {
+    let started = std::time::Instant::now();
     let (a, mut a_events) = spawn(local_config(QUIC, vec![])).unwrap();
     let a_addr = listening(&mut a_events).await;
     let mut t = libp2p::SwarmBuilder::with_new_identity()
@@ -1078,9 +1079,19 @@ async fn a_keepalive_is_the_same_announcement_and_gets_no_echo() {
     while let Ok(message) = announced.try_recv() {
         got.push(message);
     }
-    // The first one, and one keepalive 30 s after A started.
-    assert_eq!(got.len(), 2, "A sent T {} announcements", got.len());
-    assert_eq!(got[0], got[1], "the keepalive is not the same announcement");
+    // The first one, and at least one keepalive; and no more than fit in the
+    // time since A started (a slow runner may stretch the window over a
+    // second keepalive).
+    let most = (started.elapsed().as_secs() / iamule_net::KEEPALIVE.as_secs()) as usize + 1;
+    assert!(
+        (2..=most).contains(&got.len()),
+        "A sent T {} announcements, expected 2 to {most}",
+        got.len()
+    );
+    assert!(
+        got.iter().all(|message| *message == got[0]),
+        "a keepalive is not the same announcement"
+    );
     drop(a);
 }
 
