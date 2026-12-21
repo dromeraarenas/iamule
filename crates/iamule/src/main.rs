@@ -918,6 +918,14 @@ async fn fixed_auto(
     }))
 }
 
+/// The mask of the ladder's rungs a node accepts: all of them if it may download, and
+/// otherwise only those whose pieces (`on_disk`, per rung) are all there already.
+fn rungs_accepted(may_download: bool, on_disk: &[bool]) -> u8 {
+    (0..on_disk.len())
+        .filter(|&i| may_download || on_disk[i])
+        .fold(0u8, |mask, i| mask | 1 << i)
+}
+
 /// An automatic node of the ladder (red estable 5.2): it asks once whether it may
 /// download the three models. If not, it serves only those whose pieces are all on
 /// disk already, and its memory counts only for those; `None` if there are none.
@@ -963,9 +971,8 @@ async fn ladder_auto(pieces: Option<PathBuf>, assume_yes: bool) -> Result<Option
     let served: Vec<auto::Served> = (served.into_iter())
         .map(|m| auto::Served { download: ok, ..m })
         .collect();
-    let accepts = (0..served.len())
-        .filter(|&i| ok || served[i].store.has_node_pieces())
-        .fold(0u8, |mask, i| mask | 1 << i);
+    let on_disk: Vec<bool> = served.iter().map(|m| m.store.has_node_pieces()).collect();
+    let accepts = rungs_accepted(ok, &on_disk);
     if accepts == 0 {
         return Ok(None);
     }
@@ -1229,6 +1236,18 @@ mod tests {
         assert!(may_download(GB, true, answer(false)).unwrap());
         assert!(may_download(0, false, answer(false)).unwrap());
         assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn a_node_that_may_download_accepts_rungs_without_pieces_on_disk() {
+        // Five rungs, none on disk (a new PC): with permission it accepts all of them.
+        assert_eq!(rungs_accepted(true, &[false; 5]), 0b11111);
+        // Without it, only the rungs whose pieces are all there.
+        assert_eq!(rungs_accepted(false, &[false; 5]), 0);
+        assert_eq!(
+            rungs_accepted(false, &[false, true, false, true, false]),
+            0b01010
+        );
     }
 
     #[test]

@@ -136,6 +136,7 @@ export component AppWindow inherits Window {
 
     // Settings
     in property <bool> share: true;
+    in property <bool> download: true;
     in property <bool> keep-in-tray: true;
     in property <bool> tell-hardware: false;
     in property <bool> web-search: false;
@@ -169,6 +170,7 @@ export component AppWindow inherits Window {
     in property <bool> folder-hint;
     property <bool> folder-picker-enabled: !root.read-only && !root.models-folder-locked;
     callback share-toggled(bool);
+    callback download-toggled(bool);
     callback tray-toggled(bool);
     callback hardware-toggled(bool);
     callback search-toggled(bool);
@@ -369,6 +371,7 @@ export component AppWindow inherits Window {
                 }
                 if root.page == Page.settings: SettingsPage {
                     share: root.share;
+                    download: root.download;
                     keep-in-tray: root.keep-in-tray;
                     tell-hardware: root.tell-hardware;
                     web-search: root.web-search;
@@ -405,6 +408,7 @@ export component AppWindow inherits Window {
                     updates-toggled(v) => { root.updates-toggled(v); }
                     update-clicked => { root.confirm-update = true; }
                     share-toggled(v) => { root.share-toggled(v); }
+                    download-toggled(v) => { root.download-toggled(v); }
                     tray-toggled(v) => { root.tray-toggled(v); }
                     hardware-toggled(v) => { root.hardware-toggled(v); }
                     search-toggled(v) => { root.search-toggled(v); }

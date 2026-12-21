@@ -13,6 +13,10 @@ of each tag are its section below.
 
 - Network: the Auto ladder has five rungs chosen by an explicit criterion (tool format for agents, open license, steps in memory): Qwen3.6-35B-A3B, GLM-4.7-Flash, Qwen3-14B, Qwen3.5-9B and Qwen3-4B (before: GLM-4.7-Flash, Qwen3-14B and Qwen3-4B). Nodes announce the rungs they accept by position, so ladders of different releases cannot be mixed: the network version goes to 0.12.2 and a 0.12.0 or 0.12.1 node no longer finds a 0.12.2 one (#223).
 
+### Added
+
+- Desktop: the node the app starts may download the pieces of the network's models it chooses to serve (it starts with `-y`), so a new PC without models serves its part of the ladder instead of waiting for pieces that never come (#240). It stays within the disk budget (70 % of the free disk space) and the models folder, and `-y` also lets it download the GPU libraries it needs (CUDA, Vulkan, relay), which that budget does not count; in Local mode (`--no-internet`) the app never passes it; Settings has a «Download model pieces» switch, on by default, that says so; off, the node serves only what is already on disk.
+
 ### Fixed
 
 - Desktop: the Downloads screen shows an import from a local copy as an import, not a download (#233). It says «Importando», its cut reads «Interrumpida: IAMule se cerró mientras importaba» and its origin «Copia local en este equipo: no usa internet»; the models adopted at start (new transfer purpose `adopted`, «Ya estaba en este equipo») no longer say «Uso como cliente».

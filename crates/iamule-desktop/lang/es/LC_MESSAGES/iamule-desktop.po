@@ -390,6 +390,12 @@ msgstr "Compartir mi GPU y memoria"
 msgid "Off: this computer uses the network without serving models."
 msgstr "Apagado: este equipo usa la red sin servir modelos."
 
+msgid "Download model pieces"
+msgstr "Descargar trozos de modelos"
+
+msgid "On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it never downloads."
+msgstr "Activado: este nodo puede descargar los trozos de los modelos de la red que elige servir, hasta el 70 % del espacio libre en disco, y las librerías de GPU que necesite. Apagado: sirve solo lo que ya hay en este equipo. En modo Local nunca descarga."
+
 msgid "Memory"
 msgstr "Memoria"
 

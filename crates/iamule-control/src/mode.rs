@@ -13,6 +13,9 @@ pub const DRAFT_FILE: &str = "iamule-ui-draft.txt";
 /// `off` makes the node `join` the network instead of `serve` it.
 pub const SHARE_FILE: &str = "iamule-ui-share.txt";
 
+/// `off` stops the node from downloading model pieces (no `-y`): it serves only what is on disk.
+pub const DOWNLOAD_FILE: &str = "iamule-ui-download.txt";
+
 /// Local is `--no-internet`: mDNS and LAN, no public DHT, UPnP or relays.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -59,6 +62,11 @@ pub fn write_switch(file: &Path, on: bool) -> anyhow::Result<()> {
 
 /// Whether the node shares its resources; anything but `off` is yes.
 pub fn read_share(file: &Path) -> bool {
+    read_unless_off(file)
+}
+
+/// Whether the node may download the pieces it chooses to serve; anything but `off` is yes.
+pub fn read_download(file: &Path) -> bool {
     read_unless_off(file)
 }
 

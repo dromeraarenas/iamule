@@ -300,6 +300,21 @@ pub fn switch_share(
         .map(|restarted| Switch::Changed { restarted })
 }
 
+/// The person moved "download model pieces" to `on`. Never writes while `read_only`.
+pub fn switch_download(
+    supervisor: &mut Supervisor,
+    on: bool,
+    read_only: bool,
+    model: Option<&str>,
+) -> std::result::Result<Switch, ControlError> {
+    if read_only || on == supervisor.download() {
+        return Ok(Switch::Ignored);
+    }
+    supervisor
+        .set_download(on, model)
+        .map(|restarted| Switch::Changed { restarted })
+}
+
 /// What to tell the person after a setting that restarts the children: nothing if it
 /// went well, the "saved, applies on the next start" text if Internet needs its
 /// confirmation, the supervisor's explanation otherwise.
@@ -574,6 +589,27 @@ mod tests {
             Ok(Switch::Changed { restarted: false })
         );
         assert!(!s.share());
+    }
+
+    #[test]
+    fn turning_downloads_off_is_saved_and_refused_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = offline_supervisor(dir.path());
+        assert!(s.download(), "downloading is on by default");
+        assert_eq!(
+            switch_download(&mut s, false, true, None),
+            Ok(Switch::Ignored)
+        );
+        assert!(s.download());
+        assert_eq!(
+            switch_download(&mut s, false, false, None),
+            Ok(Switch::Changed { restarted: false })
+        );
+        assert!(!s.download());
+        assert_eq!(
+            switch_download(&mut s, false, false, None),
+            Ok(Switch::Ignored)
+        );
     }
 
     #[test]

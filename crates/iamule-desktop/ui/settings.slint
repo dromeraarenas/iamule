@@ -97,6 +97,7 @@ component PercentSlider inherits HorizontalLayout {
 
 export component SettingsPage inherits Rectangle {
     in property <bool> share: true;
+    in property <bool> download: true;
     in property <bool> keep-in-tray: true;
     in property <bool> tell-hardware: false;
     in property <bool> web-search: false;
@@ -139,6 +140,7 @@ export component SettingsPage inherits Rectangle {
     in property <bool> cuda-busy;
 
     callback share-toggled(bool);
+    callback download-toggled(bool);
     callback tray-toggled(bool);
     callback hardware-toggled(bool);
     callback search-toggled(bool);
@@ -362,6 +364,21 @@ export component SettingsPage inherits Rectangle {
                             enabled: !root.read-only;
                             toggled(on) => {
                                 root.share-toggled(on);
+                            }
+                        }
+                    }
+
+                    // Performance and GPU: downloading pieces of the network's models
+                    SettingRow {
+                        title: @tr("Download model pieces");
+                        hint: @tr("On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it never downloads.");
+                        Toggle {
+                            label: @tr("Download model pieces");
+                            show-label: false;
+                            on: root.download;
+                            enabled: !root.read-only;
+                            toggled(on) => {
+                                root.download-toggled(on);
                             }
                         }
                     }

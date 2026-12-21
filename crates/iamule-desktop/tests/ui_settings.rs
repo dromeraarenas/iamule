@@ -117,6 +117,27 @@ fn the_sharing_switch_asks_through_its_callback_and_shows_what_is_saved() {
 }
 
 #[test]
+fn the_download_switch_asks_through_its_callback_and_shows_what_is_saved() {
+    let window = window();
+    let called = Rc::new(Cell::new(None));
+    window.on_download_toggled({
+        let called = called.clone();
+        move |on| called.set(Some(on))
+    });
+    click(&window, "Descargar trozos de modelos");
+    assert_eq!(called.get(), Some(false));
+    assert_eq!(
+        find(&window, "Descargar trozos de modelos").accessible_checked(),
+        Some(true)
+    );
+    window.set_download(false);
+    assert_eq!(
+        find(&window, "Descargar trozos de modelos").accessible_checked(),
+        Some(false)
+    );
+}
+
+#[test]
 fn the_tray_switch_fires_its_callback() {
     let window = window();
     let called = Rc::new(Cell::new(None));

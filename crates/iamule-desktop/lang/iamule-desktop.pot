@@ -390,6 +390,12 @@ msgstr ""
 msgid "Off: this computer uses the network without serving models."
 msgstr ""
 
+msgid "Download model pieces"
+msgstr ""
+
+msgid "On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it never downloads."
+msgstr ""
+
 msgid "Memory"
 msgstr ""
 

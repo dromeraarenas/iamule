@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use crate::CONTROL_ENV;
 use crate::files::{beside, read_status_json, status_json_file, write_atomic};
-use crate::mode::{MODE_FILE, Mode, SHARE_FILE, read_mode, read_share, write_switch};
+use crate::mode::{
+    DOWNLOAD_FILE, MODE_FILE, Mode, SHARE_FILE, read_download, read_mode, read_share, write_switch,
+};
 use crate::registry::{self, CHILDREN_FILE, Owner, Pair, Registry};
 
 /// What the supervisor says about the children of this identity.
@@ -64,6 +66,8 @@ pub struct Spec<'a> {
     pub mode: Mode,
     /// `serve` (offer this PC's resources) or `join` (only use the network).
     pub share: bool,
+    /// The node may download the pieces it chooses to serve (`-y`), within its disk budget.
+    pub download: bool,
     pub identity: &'a Path,
     /// The library id passed to the API as `--model-id`.
     pub model: Option<&'a str>,
@@ -82,6 +86,11 @@ pub fn child_args(spec: &Spec) -> (Vec<String>, Vec<String>) {
         "--identity".into(),
         identity.clone(),
     ];
+    // `--no-internet` does not block downloads from Hugging Face or the CDN, so Local
+    // never gets the permission.
+    if spec.download && spec.mode == Mode::Internet {
+        node.push("-y".into());
+    }
     let mut api = vec![
         "api".into(),
         "--http".into(),
@@ -267,6 +276,7 @@ impl Supervisor {
         let (node_args, api_args) = child_args(&Spec {
             mode,
             share,
+            download: self.download(),
             identity: &self.identity,
             model,
             origin: &self.origin,
@@ -381,6 +391,26 @@ impl Supervisor {
         read_share(&beside(&self.identity, SHARE_FILE))
     }
 
+    /// Whether the node may download the pieces it chooses to serve.
+    pub fn download(&self) -> bool {
+        read_download(&beside(&self.identity, DOWNLOAD_FILE))
+    }
+
+    /// Saves whether the node downloads and restarts running children. `Ok(true)` if
+    /// it restarted.
+    pub fn set_download(
+        &mut self,
+        download: bool,
+        model: Option<&str>,
+    ) -> Result<bool, ControlError> {
+        if download == self.download() {
+            return Ok(false);
+        }
+        write_switch(&beside(&self.identity, DOWNLOAD_FILE), download)
+            .map_err(|e| ControlError::Save(format!("{e:#}")))?;
+        self.restart(model)
+    }
+
     /// Restarts the children if they are running, with what is saved now. `Ok(true)`
     /// if it restarted. If the restart would need the Internet confirmation, nothing
     /// is stopped: the children keep running as they were.
@@ -478,6 +508,7 @@ mod tests {
         let spec = |mode, share, model| Spec {
             mode,
             share,
+            download: true,
             identity: &identity,
             model,
             origin: ORIGIN,
@@ -490,6 +521,10 @@ mod tests {
         assert!(api.contains(&"--no-internet".to_string()));
         let has =
             |args: &[String], a: &str, b: &str| args.windows(2).any(|w| w[0] == a && w[1] == b);
+        assert!(!node.contains(&"-y".to_string()), "Local never downloads");
+        let (node, _) = child_args(&spec(Mode::Internet, true, None));
+        assert!(node.contains(&"-y".to_string()), "Internet may download");
+        assert!(!api.contains(&"-y".to_string()));
         assert!(has(&api, "--http", API_HTTP));
         assert!(has(&api, "--panel-origin", ORIGIN));
         assert!(has(&api, "--model-id", "qwen3-4b"));
@@ -499,6 +534,12 @@ mod tests {
             ..spec(Mode::Local, true, None)
         });
         assert!(has(&api, "--http", "127.0.0.1:5123"));
+
+        let (node, _) = child_args(&Spec {
+            download: false,
+            ..spec(Mode::Internet, true, None)
+        });
+        assert!(!node.contains(&"-y".to_string()), "no download, no -y");
 
         let (node, api) = child_args(&spec(Mode::Internet, false, None));
         assert_eq!(node[0], "join");
@@ -701,6 +742,21 @@ mod tests {
         let mut sup = supervisor(dir.path());
         assert_eq!(sup.set_share(true, None), Ok(false));
         assert!(!dir.path().join(SHARE_FILE).exists());
+    }
+
+    #[test]
+    fn downloading_is_on_by_default_and_the_choice_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sup = supervisor(dir.path());
+        assert!(sup.download());
+        assert_eq!(sup.set_download(true, None), Ok(false));
+        assert!(!dir.path().join(DOWNLOAD_FILE).exists());
+        assert_eq!(sup.set_download(false, None), Ok(false));
+        assert!(!sup.download());
+        assert_eq!(
+            fs::read_to_string(dir.path().join(DOWNLOAD_FILE)).unwrap(),
+            "off"
+        );
     }
 
     #[test]
