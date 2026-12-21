@@ -146,8 +146,36 @@ pub struct Contribution {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Credits {
-    pub value: Option<f64>,
+    /// Layer-tokens given to other peers.
+    #[serde(deserialize_with = "count")]
+    pub value: Option<u64>,
+    /// Of those, what the peers signed receipts for.
+    #[serde(deserialize_with = "count")]
+    pub confirmed: Option<u64>,
+    /// Layer-tokens other peers ran for this node.
+    #[serde(deserialize_with = "count")]
+    pub received: Option<u64>,
+    pub peers: Vec<CreditPeer>,
     pub formula: String,
+}
+
+/// A count that a node of an earlier version sent as a decimal number (its credits
+/// were an estimate: `15.0`): taken rounded, so its status still reads.
+fn count<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    let number = Option::<f64>::deserialize(deserializer)?;
+    Ok(number
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| n.round() as u64))
+}
+
+/// One peer's account.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CreditPeer {
+    pub peer: String,
+    pub given: u64,
+    pub confirmed: u64,
+    pub received: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -218,5 +246,27 @@ mod tests {
             "nodes": [{"local": true, "loading": [[0, 4]]}],
         }]);
         assert!(serde_json::from_value::<Status>(json).unwrap().loading());
+    }
+    #[test]
+    fn the_credits_of_a_node_of_an_earlier_version_still_read() {
+        let mut json = fixture();
+        json["credits"] = serde_json::json!({
+            "value": 15.0, "formula": "2 por turno", "note": "estimación local",
+        });
+        let old: Status = serde_json::from_value(json).unwrap();
+        assert_eq!(old.credits.value, Some(15));
+        assert_eq!(old.credits.confirmed, None);
+        assert!(old.credits.peers.is_empty());
+        let mut json = fixture();
+        json["credits"] = serde_json::json!({ "value": 7, "confirmed": 3, "received": null });
+        let new: Status = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            (
+                new.credits.value,
+                new.credits.confirmed,
+                new.credits.received
+            ),
+            (Some(7), Some(3), None)
+        );
     }
 }

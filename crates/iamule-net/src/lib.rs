@@ -11,10 +11,12 @@ mod experts;
 mod gateway;
 mod holdings;
 mod identity;
+mod ledger;
 mod links;
 mod nat;
 mod pieces;
 mod protocol;
+mod receipt;
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -42,6 +44,7 @@ pub use holdings::{
     HOLDINGS_PROTOCOL, Holdings, MAX_DISK_TRAMOS, NO_DISK_MICROS, OFFER_UNIT, Tramo,
 };
 pub use identity::load_or_create as load_or_create_identity;
+pub use ledger::{Account, Ledger, Refused};
 pub use libp2p::identity::Keypair;
 pub use libp2p::multiaddr::Protocol;
 pub use libp2p::{Multiaddr, PeerId};
@@ -54,6 +57,7 @@ pub use protocol::{
     Activations, CACHE_LOST, NO_ROOM_MEMORY, NO_ROOM_QUOTA, STAGE_PROTOCOL, StageFailed,
     StageRequest, StageResponse, is_cache_lost, is_no_room_memory, is_no_room_quota, node_said,
 };
+pub use receipt::{RECEIPT_PROTOCOL, Receipt};
 
 /// The version of the network, apart from the app's (`Cargo.toml`): raised, to
 /// the version of the release that brings it, only when a wire protocol changes
@@ -113,6 +117,8 @@ const HOLDINGS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const EXPERTS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// A chunk of a piece is a few MiB: long enough for a slow home uplink.
 const PIECES_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a receipt may take to open its stream and be written.
+const RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a question waits for the stream to its coordinator to open.
 const CHAT_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an IAMule peer may be reached only through a relay, with no word
@@ -161,6 +167,9 @@ pub struct NodeConfig {
     /// in `IAMULE_AMINO_BUDGET`, or 60 (`amino::budget`). For tests.
     #[doc(hidden)]
     pub amino_budget: Option<u32>,
+    /// What this node and each peer have done for each other, kept by the
+    /// caller across runs (`Ledger::load`). Empty by default.
+    pub ledger: Ledger,
 }
 
 /// How a client on this PC and the node on it share the node's connections.
@@ -198,6 +207,7 @@ impl Default for NodeConfig {
             external: Vec::new(),
             remembered: Vec::new(),
             amino_budget: None,
+            ledger: Ledger::default(),
         }
     }
 }
@@ -293,6 +303,18 @@ pub enum Link {
     RelayOnly { error: Option<String> },
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The layer-tokens a stage call asks for: each of its layers over each of its rows.
+fn layer_tokens(request: &StageRequest) -> u64 {
+    u64::from(request.layers.end.saturating_sub(request.layers.start))
+        * u64::from(request.hidden.rows)
+}
+
 /// Cheap to clone; the node stops when every handle and the event receiver are gone.
 #[derive(Clone)]
 pub struct NodeHandle {
@@ -300,6 +322,8 @@ pub struct NodeHandle {
     commands: mpsc::UnboundedSender<Command>,
     /// Opens the streams questions go over, without the swarm's task.
     chat: libp2p_stream::Control,
+    keypair: Keypair,
+    ledger: Ledger,
 }
 
 impl NodeHandle {
@@ -309,6 +333,7 @@ impl NodeHandle {
 
     /// Runs `request` on the stage served by `peer` and returns its output.
     pub async fn forward(&self, peer: PeerId, request: StageRequest) -> Result<Activations> {
+        let units = layer_tokens(&request);
         let (reply, response) = oneshot::channel();
         self.commands
             .send(Command::Forward {
@@ -317,10 +342,14 @@ impl NodeHandle {
                 reply,
             })
             .map_err(|_| anyhow!("node stopped"))?;
-        response
+        let answer = response
             .await
             .map_err(|_| anyhow!("node stopped"))?
-            .map_err(|said| protocol::stage_failed(peer, said))
+            .map_err(|said| protocol::stage_failed(peer, said))?;
+        if peer != self.peer_id {
+            self.ledger.receive(peer, units);
+        }
+        Ok(answer)
     }
 
     /// Runs the experts in `request` on `peer`. Each output comes with the id
@@ -382,6 +411,42 @@ impl NodeHandle {
             .map_err(|_| anyhow!("no stream to {peer} after {CHAT_OPEN_TIMEOUT:?}"))?
             .map_err(|e| anyhow!("cannot ask {peer}: {e}"))?;
         ChatReply::ask(peer, stream, &request).await
+    }
+
+    /// What this node and each peer have done for each other.
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// Signs and sends `peer` a receipt for everything it has run for this node
+    /// that no receipt covered yet, if there is anything. `session` and `model`
+    /// are those of the turn that just ended. Best effort: a peer that does not
+    /// take it (an older node, or gone) loses nothing, and the next receipt
+    /// covers this one's work too.
+    pub async fn send_receipt(&self, peer: PeerId, model: &str, session: u64) -> Result<()> {
+        let Some(total) = self.ledger.unreceipted(peer) else {
+            return Ok(());
+        };
+        let receipt = Receipt {
+            server: peer,
+            session,
+            model: model.to_string(),
+            total,
+            issued_at: unix_now(),
+        };
+        let frame = receipt::sign(&self.keypair, &receipt)?;
+        let mut control = self.chat.clone();
+        let open = control.open_stream(peer, RECEIPT_PROTOCOL);
+        let mut stream = tokio::time::timeout(RECEIPT_TIMEOUT, open)
+            .await
+            .map_err(|_| anyhow!("no receipt stream to {peer} after {RECEIPT_TIMEOUT:?}"))?
+            .map_err(|e| anyhow!("cannot send a receipt to {peer}: {e}"))?;
+        tokio::time::timeout(RECEIPT_TIMEOUT, protocol::write_frame(&mut stream, &frame))
+            .await
+            .map_err(|_| anyhow!("receipt to {peer} timed out"))??;
+        // Only now is it taken as sent: a failed send is tried again with the next turn.
+        self.ledger.receipted(peer, total);
+        Ok(())
     }
 
     /// Replaces what this node announces and pushes it to every connected peer
@@ -491,7 +556,7 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
             "Amino: lookups cut short at this many requests"
         );
     }
-    let mut swarm = libp2p::SwarmBuilder::with_existing_identity(keypair)
+    let mut swarm = libp2p::SwarmBuilder::with_existing_identity(keypair.clone())
         .with_tokio()
         .with_tcp(
             tcp::Config::default(),
@@ -660,12 +725,22 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
     let questions = chat
         .accept(CHAT_PROTOCOL)
         .expect("the chat protocol is accepted once");
+    let receipts = chat
+        .accept(RECEIPT_PROTOCOL)
+        .expect("the receipt protocol is accepted once");
     let handle = NodeHandle {
         peer_id: *swarm.local_peer_id(),
         commands: commands_tx,
         chat,
+        keypair,
+        ledger: config.ledger.clone(),
     };
     tokio::spawn(chat::accept(questions, events_tx.clone()));
+    tokio::spawn(receipt::accept(
+        receipts,
+        handle.peer_id,
+        config.ledger.clone(),
+    ));
     let (respond_tx, respond_rx) = mpsc::unbounded_channel();
     tokio::spawn(
         EventLoop {
@@ -701,6 +776,7 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
             externals: HashSet::new(),
             externals_since: Instant::now(),
             gateway: config.gateway,
+            ledger: config.ledger,
             loopback: HashMap::new(),
             pending_gateway: HashMap::new(),
             gateway_peer: None,
@@ -867,6 +943,8 @@ struct EventLoop {
     via_gateway: HashMap<PeerId, GatewayPeer>,
     /// Stage requests sent through the gateway, and who waits for each.
     pending_via_gateway: HashMap<OutboundRequestId, oneshot::Sender<StageResponse>>,
+    /// Counts the stage calls this node answers for its peers.
+    ledger: Ledger,
 }
 
 impl EventLoop {
@@ -1524,6 +1602,7 @@ impl EventLoop {
                 if self.through_relay(peer, connection_id, "stage request") {
                     return;
                 }
+                let units = layer_tokens(&request);
                 let (reply, answer) = oneshot::channel();
                 self.emit(NetEvent::StageRequest {
                     peer,
@@ -1531,6 +1610,7 @@ impl EventLoop {
                     reply,
                 });
                 let respond = self.respond.clone();
+                let ledger = self.ledger.clone();
                 tokio::spawn(async move {
                     // A caller that gave up closes `channel`: dropping `answer` then
                     // tells the work loop to skip the call instead of computing it.
@@ -1544,6 +1624,9 @@ impl EventLoop {
                             .unwrap_or_else(|_| Err("this node does not serve a stage".into())),
                         () = gone => return,
                     };
+                    if response.is_ok() {
+                        ledger.serve(peer, units);
+                    }
                     let _ = respond.send(Command::Respond { channel, response });
                 });
             }

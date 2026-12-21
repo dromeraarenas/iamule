@@ -14,8 +14,11 @@
     "turns_for_peers": null
   },
   "credits": {
+    "confirmed": null,
     "formula": "",
     "note": "",
+    "peers": [],
+    "received": null,
     "value": null
   },
   "downloads": {

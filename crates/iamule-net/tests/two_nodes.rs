@@ -530,3 +530,75 @@ async fn a_piece_of_the_largest_chunk_crosses() {
         assert_a_piece_request_reaches(listen, MAX_PIECE_CHUNK as u32).await;
     }
 }
+
+/// Waits until `done` holds, for a receipt crosses the network after the call that sent it.
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    timeout(Duration::from_secs(5), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+#[tokio::test]
+async fn both_sides_count_the_work_and_a_receipt_confirms_it() {
+    let ((a, a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/udp/0/quic-v1").await;
+    serve_doubling_stage(a_events, b.peer_id());
+    let (a_id, b_id) = (a.peer_id(), b.peer_id());
+    // `request` runs 2 layers over 2 rows: 4 layer-tokens a call.
+    b.forward(a_id, request(0)).await.unwrap();
+    b.forward(a_id, request(2)).await.unwrap();
+    assert_eq!(a.ledger().account(&b_id).served, 8, "the server's measure");
+    assert_eq!(b.ledger().account(&a_id).received, 8, "the asker's measure");
+    assert_eq!(a.ledger().account(&b_id).confirmed, 0, "no receipt yet");
+
+    b.send_receipt(a_id, "m.gguf", 1).await.unwrap();
+    eventually("the receipt", || a.ledger().account(&b_id).confirmed == 8).await;
+
+    // Nothing new since: no second receipt, and nothing changes.
+    b.send_receipt(a_id, "m.gguf", 1).await.unwrap();
+    assert_eq!(b.ledger().account(&a_id).receipted, 8);
+    // A turn-over notice (no rows) is no work.
+    let mut over = request(0);
+    over.hidden = Activations::default();
+    let _ = b.forward(a_id, over).await;
+    assert_eq!(b.ledger().account(&a_id).received, 8);
+}
+
+#[tokio::test]
+async fn a_failed_call_is_not_counted_and_a_receipt_needs_work() {
+    let ((a, mut a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/tcp/0").await;
+    let (a_id, b_id) = (a.peer_id(), b.peer_id());
+    tokio::spawn(async move {
+        while let Some(event) = a_events.recv().await {
+            if let NetEvent::StageRequest { reply, .. } = event {
+                let _ = reply.send(Err("no room".into()));
+            }
+        }
+    });
+    assert!(b.forward(a_id, request(0)).await.is_err());
+    assert_eq!(a.ledger().account(&b_id).served, 0);
+    assert_eq!(b.ledger().account(&a_id).received, 0);
+    // Nothing received: nothing to sign, and no stream is opened for it.
+    b.send_receipt(a_id, "m.gguf", 1).await.unwrap();
+    assert_eq!(a.ledger().account(&b_id).confirmed, 0);
+}
+
+#[tokio::test]
+async fn a_receipt_to_a_peer_that_is_not_there_fails_without_losing_the_work() {
+    let ((a, a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/udp/0/quic-v1").await;
+    serve_doubling_stage(a_events, b.peer_id());
+    b.forward(a.peer_id(), request(0)).await.unwrap();
+    let stranger = PeerId::random();
+    b.ledger().receive(stranger, 5);
+    assert!(b.send_receipt(stranger, "m.gguf", 1).await.is_err());
+    // The work is still counted, and the real server still gets its receipt.
+    assert_eq!(b.ledger().account(&stranger).received, 5);
+    b.send_receipt(a.peer_id(), "m.gguf", 1).await.unwrap();
+    eventually("the receipt", || {
+        a.ledger().account(&b.peer_id()).confirmed == 4
+    })
+    .await;
+}

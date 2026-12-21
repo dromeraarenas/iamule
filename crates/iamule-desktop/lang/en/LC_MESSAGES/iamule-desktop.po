@@ -588,8 +588,8 @@ msgid "Bytes shared"
 msgstr "Bytes shared"
 
 msgctxt "rust"
-msgid "local estimate"
-msgstr "local estimate"
+msgid "given to others"
+msgstr "given to others"
 
 msgctxt "rust"
 msgid "Ready"
@@ -702,12 +702,24 @@ msgid "{}/{} files · {} on disk · {} pending"
 msgstr "{}/{} files · {} on disk · {} pending"
 
 msgctxt "rust"
-msgid "Credits (local estimate)"
-msgstr "Credits (local estimate)"
+msgid "Credits given"
+msgstr "Credits given"
 
 msgctxt "rust"
 msgid "Formula"
 msgstr "Formula"
+
+msgctxt "rust"
+msgid "Credits confirmed by receipts"
+msgstr "Credits confirmed by receipts"
+
+msgctxt "rust"
+msgid "Credits received"
+msgstr "Credits received"
+
+msgctxt "rust"
+msgid "given {} · received {} · confirmed {}"
+msgstr "given {} · received {} · confirmed {}"
 
 msgctxt "rust"
 msgid "Other client"

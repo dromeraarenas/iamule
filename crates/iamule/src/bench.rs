@@ -16,7 +16,7 @@ use iamule_model::{
     ExpertBank, GgufFile, LOOKUP_MAX, ModelConfig, Stage, StageSpec, generate, generate_lookup,
     generate_pipelined, generate_speculative,
 };
-use iamule_net::{Gateway, Multiaddr, NetEvent, NodeConfig, PeerId, Protocol};
+use iamule_net::{Gateway, Ledger, Multiaddr, NetEvent, NodeConfig, PeerId, Protocol};
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::timeout;
@@ -611,6 +611,7 @@ pub(crate) fn loopback(bootstrap: Vec<Multiaddr>) -> NodeConfig {
         external: Vec::new(),
         remembered: Vec::new(),
         amino_budget: None,
+        ledger: Ledger::default(),
     }
 }
 

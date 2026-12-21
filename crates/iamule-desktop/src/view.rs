@@ -216,10 +216,12 @@ fn join_or(parts: Vec<String>, empty: &str) -> String {
 
 /// The credits figure, or "not measured" while the API has none.
 fn credits_text(status: &Status) -> String {
-    status
-        .credits
-        .value
-        .map_or_else(unmeasured, |v| decimal(v, 0))
+    count_text(status.credits.value)
+}
+
+/// A count of layer-tokens, or "not measured".
+fn count_text(count: Option<u64>) -> String {
+    count.map_or_else(unmeasured, |n| decimal(n as f64, 0))
 }
 
 /// What this node did for others, as `(name, value)` rows.
@@ -308,7 +310,7 @@ pub fn network_view(status: &Status) -> NetworkView {
         summary,
         traffic,
         credits: credits_text(status),
-        credits_note: tr("local estimate"),
+        credits_note: tr("given to others"),
     }
 }
 
@@ -898,13 +900,32 @@ fn pending_bytes(progress: &Progress) -> u64 {
         .saturating_sub(progress.bytes.bytes)
 }
 
+/// The most peers the Credits screen lists, the busiest first (as the node sends them).
+const PEERS_SHOWN: usize = 12;
+
 /// The Credits screen, as `(name, value)`.
 pub fn credits_view(status: &Status) -> Vec<(String, String)> {
+    let credits = &status.credits;
     let mut rows = vec![
-        (tr("Credits (local estimate)"), credits_text(status)),
-        (tr("Formula"), status.credits.formula.clone()),
+        (tr("Credits given"), credits_text(status)),
+        (
+            tr("Credits confirmed by receipts"),
+            count_text(credits.confirmed),
+        ),
+        (tr("Credits received"), count_text(credits.received)),
+        (tr("Formula"), credits.formula.clone()),
     ];
     rows.extend(contribution_rows(&status.contribution));
+    rows.extend(credits.peers.iter().take(PEERS_SHOWN).map(|p| {
+        let figures = [p.given, p.received, p.confirmed].map(|n| decimal(n as f64, 0));
+        (
+            short_peer(&p.peer),
+            fill(
+                &tr("given {} · received {} · confirmed {}"),
+                &[&figures[0], &figures[1], &figures[2]],
+            ),
+        )
+    }));
     rows
 }
 
@@ -1120,7 +1141,7 @@ pub fn node_summary(status: Option<&Status>) -> Vec<(String, String)> {
     let peers = status.map_or_else(unknown, |s| s.nodes.peers.len().to_string());
     let credits = status
         .and_then(|s| s.credits.value)
-        .map_or_else(unknown, |v| decimal(v, 1));
+        .map_or_else(unknown, |v| decimal(v as f64, 0));
     let gpu = status
         .map(|s| s.nodes.local.device.as_str())
         .filter(|device| !device.is_empty() && *device != "unknown")
@@ -2059,7 +2080,7 @@ mod tests {
     #[test]
     fn the_node_summary_counts_peers_credits_and_device() {
         let mut status = fixture();
-        status.credits.value = Some(12.34);
+        status.credits.value = Some(1234);
         let rows = node_summary(Some(&status));
         let names: Vec<_> = rows.iter().map(|r| r.0.as_str()).collect();
         assert_eq!(names, ["Pares", "Créditos", "GPU", "Red"]);
@@ -2074,7 +2095,7 @@ mod tests {
         assert_eq!(node_summary(Some(&status))[3].1, UNKNOWN, "an older API");
         let peer_count = status.nodes.peers.len();
         assert_eq!(rows[0].1, peer_count.to_string());
-        assert_eq!(rows[1].1, "12,3");
+        assert_eq!(rows[1].1, "1234");
         assert_eq!(rows[2].1, status.nodes.local.device);
         let summary = network_view(&status).summary;
         let peer_text = if peer_count == 1 {

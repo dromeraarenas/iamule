@@ -479,24 +479,65 @@ fn node_file(status_file: &Path) -> Option<serde_json::Value> {
     read_status_json(&status_json_file(status_file)).ok()
 }
 
-const CREDITS_FORMULA: &str =
-    "2 por turno atendido a otros + 1 por capa servida + 1 por pieza guardada";
-const CREDITS_NOTE: &str = "estimación local; M3 no activo, sin economía P2P ni crédito canjeable";
+const CREDITS_FORMULA: &str = "1 crédito = 1 capa × 1 token que este nodo ejecutó para otro par";
+const CREDITS_NOTE: &str = "contabilidad por par; los recibos firmados confirman parte de lo dado; sin economía ni crédito canjeable";
 
-/// A local estimate, not a P2P economy or a redeemable credit. Without measured
-/// turns not even the total is invented.
-fn credits_for(turns: Option<u64>, layers: usize, pieces: usize) -> Option<f64> {
-    turns.map(|turns| 2.0 * turns as f64 + layers as f64 + pieces as f64)
-}
-
-/// A local estimate, with its formula and its notice so it is not mistaken for M3.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// What this node has given to and received from the network, in layer-tokens
+/// (one layer over one position of a call), per its ledger. Without a running
+/// node's ledger nothing is invented: every figure is `None`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Credits {
-    pub value: Option<f64>,
+    /// Given: layer-tokens this node ran for other peers.
+    pub value: Option<u64>,
+    /// Of `value`, what the peers signed receipts for.
+    pub confirmed: Option<u64>,
+    /// Received: layer-tokens other peers ran for this node.
+    pub received: Option<u64>,
+    /// The busiest peers, with what each gave and received.
+    #[serde(default)]
+    pub peers: Vec<CreditPeer>,
     #[serde(skip_deserializing, default)]
     pub formula: &'static str,
     #[serde(skip_deserializing, default)]
     pub note: &'static str,
+}
+
+/// One peer's account: its id only, as the peers list shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreditPeer {
+    pub peer: String,
+    pub given: u64,
+    pub confirmed: u64,
+    pub received: u64,
+}
+
+impl Credits {
+    /// The ledger in the node's status file; without it, nothing is known.
+    fn of_node(json: Option<&serde_json::Value>) -> Self {
+        let ledger = json.and_then(|json| json.get("ledger"));
+        let figure = |key: &str| ledger?.get(key)?.as_u64();
+        let peers = ledger
+            .and_then(|ledger| ledger.get("peers")?.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                Some(CreditPeer {
+                    peer: p.get("peer")?.as_str()?.to_string(),
+                    given: p.get("served")?.as_u64()?,
+                    confirmed: p.get("confirmed")?.as_u64()?,
+                    received: p.get("received")?.as_u64()?,
+                })
+            })
+            .collect();
+        Self {
+            value: figure("served"),
+            confirmed: figure("confirmed"),
+            received: figure("received"),
+            peers,
+            formula: CREDITS_FORMULA,
+            note: CREDITS_NOTE,
+        }
+    }
 }
 
 /// A client of the API, without keys or addresses: only its kind, the route it
@@ -799,11 +840,7 @@ pub(crate) fn snapshot(
         bytes: Memory::of(pieces_bytes),
         node_status_at: node.map(|node| node.updated),
     };
-    let credits = Credits {
-        value: credits_for(turns_for_peers, served_layers, pieces),
-        formula: CREDITS_FORMULA,
-        note: CREDITS_NOTE,
-    };
+    let credits = Credits::of_node(node_json.as_ref());
 
     let node_text =
         |key: &str| (node_json.as_ref()).and_then(|json| json.get(key)?.as_str().map(String::from));
@@ -1266,9 +1303,8 @@ pub fn offline_status() -> Status {
             node_status_at: None,
         },
         credits: Credits {
-            value: None,
-            formula: "",
             note: "the API is not running",
+            ..Credits::default()
         },
         clients: Vec::new(),
         network: Vec::new(),
@@ -1918,11 +1954,7 @@ mod tests {
                 bytes: Memory::of(0),
                 node_status_at: None,
             },
-            credits: Credits {
-                value: None,
-                formula: "",
-                note: "",
-            },
+            credits: Credits::default(),
             clients: Vec::new(),
             network: Vec::new(),
             votes: Vec::new(),
@@ -2286,16 +2318,40 @@ mod tests {
         assert!(json["turns_for_peers"].is_null());
         assert!(json["bytes_shared"].is_null());
         assert!(json["node_status_at"].is_null());
-        assert_eq!(credits_for(None, 2, 7), None);
-        assert_eq!(credits_for(Some(3), 2, 7), Some(15.0));
-        let credits = Credits {
-            value: credits_for(Some(3), 2, 7),
-            formula: CREDITS_FORMULA,
-            note: CREDITS_NOTE,
-        };
-        let json = serde_json::to_value(&credits).unwrap();
-        assert_eq!(json["value"], 15.0);
-        assert!(json["note"].as_str().unwrap().contains("M3 no activo"));
+        let credits = Credits::of_node(None);
+        assert_eq!(credits.value, None);
+        assert!(credits.peers.is_empty());
+    }
+
+    #[test]
+    fn the_credits_are_read_from_the_ledger_of_the_node() {
+        let json = serde_json::json!({
+            "ledger": {
+                "served": 120, "confirmed": 80, "received": 30,
+                "peers": [
+                    { "peer": "12D3KooWa", "served": 120, "confirmed": 80, "received": 0 },
+                    { "peer": "broken" },
+                ],
+            },
+        });
+        let credits = Credits::of_node(Some(&json));
+        assert_eq!(
+            (credits.value, credits.confirmed, credits.received),
+            (Some(120), Some(80), Some(30))
+        );
+        assert_eq!(
+            credits.peers,
+            [CreditPeer {
+                peer: "12D3KooWa".into(),
+                given: 120,
+                confirmed: 80,
+                received: 0
+            }]
+        );
+        assert!(credits.note.contains("sin economía"));
+        // A status file from a node without a ledger says nothing.
+        let old = Credits::of_node(Some(&serde_json::json!({ "updated": 1 })));
+        assert_eq!((old.value, old.confirmed, old.received), (None, None, None));
     }
     #[test]
     fn the_chosen_model_is_read_from_the_saved_choice() {

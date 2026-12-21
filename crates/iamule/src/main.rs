@@ -72,7 +72,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use iamule_model::{ExpertBank, Stage, StageSpec};
-use iamule_net::{Gateway, Holdings, Keypair, Multiaddr, NetEvent, NodeConfig, Tramo};
+use iamule_net::{Gateway, Holdings, Keypair, Ledger, Multiaddr, NetEvent, NodeConfig, Tramo};
 use tracing::{info, warn};
 
 use crate::fixed::Weights;
@@ -284,7 +284,9 @@ impl NetArgs {
         let keypair = iamule_net::load_or_create_identity(&identity)?;
         info!(file = %identity.display(), "identity loaded");
         let remembered = Remembered::load(&identity.with_extension("nodes"), SystemTime::now());
-        self.node_config(Some(keypair), remembered.addrs())
+        let mut config = self.node_config(Some(keypair), remembered.addrs())?;
+        config.ledger = Ledger::load(&identity.with_extension("ledger"));
+        Ok(config)
     }
 
     /// The node's configuration, without touching the disk or the network.

@@ -502,6 +502,21 @@ impl RemoteTarget {
                     tokio::time::timeout(TURN_OVER_TIMEOUT, stages.forward(peer, request)).await;
             });
         }
+        // The servers get a receipt for the work they did (best effort, like the
+        // notice: an older node cannot take it).
+        let servers: HashSet<PeerId> = self.chain.iter().map(|hop| hop.peer).collect();
+        for peer in servers {
+            let (node, model, session) =
+                (self.stages.node.clone(), self.model.clone(), self.session);
+            runtime.spawn(async move {
+                let sent = node.send_receipt(peer, &model, session);
+                match tokio::time::timeout(TURN_OVER_TIMEOUT, sent).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::debug!(%peer, "no receipt sent: {e:#}"),
+                    Err(_) => tracing::debug!(%peer, "no receipt sent: timed out"),
+                }
+            });
+        }
     }
 
     /// Whether its next call would run whole in llama.cpp.
