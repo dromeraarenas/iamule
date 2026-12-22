@@ -22,6 +22,8 @@ Fecha: 22-12-2026. Plan: sección «#229» de `2026-12-22-plan-228-230.md` (deci
 
 ## Límites
 
+- Un servidor de una versión anterior rechaza los recibos de piezas. Al actualizarse no tiene anotados los bytes que sirvió antes, así que el total acumulado de quien los recibió supera lo que el servidor midió y sus recibos se rechazan hasta que lo servido de nuevo lo alcance, lo que puede no ocurrir nunca. No se relaja el rechazo: un recibo nunca puede superar lo medido por quien sirve.
+- Cada par tiene como mucho dos recibos leyéndose a la vez (uno por tipo; el tipo solo se sabe tras leerlo).
 - Si el que sirve se va antes de que acabe la descarga, sus bytes los cubre el recibo de la siguiente. No hay temporizador.
 - Una descarga hecha por un proceso corto (`iamule ask`) puede salir antes de enviar el recibo.
 - Si el cliente se cierra sin avisar del fin de turno, el nodo del PC lo firma con el siguiente turno que acabe con ese servidor.

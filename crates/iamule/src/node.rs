@@ -3495,8 +3495,6 @@ pub(crate) mod tests {
         ledger
     }
 
-    /// Only the work a PC did for this node counts: not what this node did for
-    /// it, however much it signs for.
     #[test]
     fn a_ring_of_peers_gains_no_priority() {
         let honest = PeerId::random();
@@ -3519,6 +3517,8 @@ pub(crate) mod tests {
         assert_eq!(fair.pop(|p| sessions.weight_of(p)), Some(honest));
     }
 
+    /// Only the work a PC did for this node counts: not what this node did for
+    /// it, however much it signs for.
     #[test]
     fn a_peer_this_node_signed_receipts_for_weighs_more() {
         let (gave, took) = (PeerId::random(), PeerId::random());

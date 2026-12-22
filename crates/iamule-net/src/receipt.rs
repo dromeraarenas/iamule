@@ -248,21 +248,24 @@ impl Signer {
     }
 }
 
-/// The place of a peer whose receipt is being read, given back when dropped.
+/// One of the places of a peer whose receipt is being read, given back when
+/// dropped. A peer has one per kind, so that the receipt of its pieces does not
+/// push out that of its layers; which kind a stream carries is only known once
+/// it is read.
 struct OnePerPeer {
-    reading: Arc<Mutex<HashSet<PeerId>>>,
-    peer: PeerId,
+    reading: Arc<Mutex<HashSet<(PeerId, usize)>>>,
+    place: (PeerId, usize),
 }
 
 impl OnePerPeer {
-    fn take(reading: &Arc<Mutex<HashSet<PeerId>>>, peer: PeerId) -> Option<Self> {
-        let first = reading
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(peer);
-        first.then(|| Self {
+    fn take(reading: &Arc<Mutex<HashSet<(PeerId, usize)>>>, peer: PeerId) -> Option<Self> {
+        let mut taken = reading.lock().unwrap_or_else(PoisonError::into_inner);
+        let place = (0..Kind::ALL.len())
+            .map(|n| (peer, n))
+            .find(|place| taken.insert(*place))?;
+        Some(Self {
             reading: reading.clone(),
-            peer,
+            place,
         })
     }
 }
@@ -270,7 +273,7 @@ impl OnePerPeer {
 impl Drop for OnePerPeer {
     fn drop(&mut self) {
         let mut reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
-        reading.remove(&self.peer);
+        reading.remove(&self.place);
     }
 }
 
@@ -283,8 +286,8 @@ pub(crate) async fn accept(
     let reading = Arc::new(Semaphore::new(MAX_READING));
     let by_peer = Arc::new(Mutex::new(HashSet::new()));
     while let Some((peer, mut stream)) = incoming.next().await {
-        // One at a time per peer, so that one cannot take every place: the next
-        // receipt of a peer carries the same total and more.
+        // A few at a time per peer, so that one cannot take every place: the
+        // next receipt of a peer carries the same total and more.
         let Some(own) = OnePerPeer::take(&by_peer, peer) else {
             tracing::debug!(%peer, "receipt dropped: another of its own is arriving");
             continue;
@@ -425,10 +428,11 @@ mod tests {
     }
 
     #[test]
-    fn only_one_receipt_per_peer_is_read_at_a_time() {
+    fn a_peer_has_one_receipt_of_each_kind_read_at_a_time() {
         let reading = Arc::new(Mutex::new(HashSet::new()));
         let (a, b) = (key().public().to_peer_id(), key().public().to_peer_id());
         let first = OnePerPeer::take(&reading, a).unwrap();
+        let _other_kind = OnePerPeer::take(&reading, a).expect("one of each kind");
         assert!(OnePerPeer::take(&reading, a).is_none());
         assert!(OnePerPeer::take(&reading, b).is_some());
         drop(first);

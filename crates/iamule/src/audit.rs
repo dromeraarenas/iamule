@@ -73,8 +73,8 @@ impl Audit {
 
     /// Makes the audited hop's `request` through `send`, and the same one to
     /// the verifier. If the answers differ, the hop is cooled, the
-    /// verifier's answer is used and, once, both lose half of their credit:
-    /// there is no telling which of the two lied. A verifier that fails or answers nonsense
+    /// verifier's answer is used and, once, both lose credit alike
+    /// ([`Ledger::forfeit`]). A verifier that fails or answers nonsense
     /// turns the audit off, without blame.
     pub async fn check<F, Fut>(&mut self, request: StageRequest, mut send: F) -> Result<Activations>
     where
@@ -114,8 +114,7 @@ impl Audit {
                     self.caught = true;
                     warn!(%hop, %verifier, "audit found a mismatch: {reason}; cooling the hop and using the verifier");
                     self.cooling.cool(hop);
-                    self.ledger.forfeit(hop);
-                    self.ledger.forfeit(verifier);
+                    self.ledger.forfeit(hop, verifier);
                 }
                 Ok(verified)
             }
@@ -577,6 +576,23 @@ mod tests {
         for peer in [hop_id, verifier] {
             assert_eq!(ledger.account(&peer).receipted, 50);
         }
+    }
+
+    #[tokio::test]
+    async fn a_verifier_without_credit_cannot_take_the_hops() {
+        let [hop_id, verifier] = [(); 2].map(|_| PeerId::random());
+        let ledger = Ledger::default();
+        ledger.receive(hop_id, 100);
+        ledger.receipted(hop_id, 100);
+        let mut audit = audit(hop_id, verifier, Cooling::default());
+        audit.ledger = ledger.clone();
+        check_with(
+            &mut audit,
+            Ok(act(&[1.0, 2.0, 3.0, 4.0])),
+            Ok(act(&[1.0, 2.0, 3.0, 9.0])),
+        )
+        .await;
+        assert_eq!(ledger.account(&hop_id).receipted, 100);
     }
 
     #[tokio::test]

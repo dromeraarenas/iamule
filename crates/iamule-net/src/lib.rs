@@ -316,12 +316,15 @@ fn layer_tokens(request: &StageRequest) -> u64 {
         * u64::from(request.hidden.rows)
 }
 
-/// Whether `answer` is the work of `rows` hidden states: as many rows, each
-/// with a width, and the data to match. Anything else earns its sender nothing.
-fn is_the_work(rows: u32, answer: &Activations) -> bool {
+/// Whether `answer` is the work of `rows` hidden states: as many rows, each of
+/// width `cols` (any, if the caller does not know it), the data to match and
+/// every value finite. Anything else earns its sender nothing. Made up values
+/// of the right shape cannot be told apart here.
+fn is_the_work(rows: u32, cols: Option<u32>, answer: &Activations) -> bool {
     answer.rows == rows
-        && (rows == 0 || answer.cols > 0)
+        && (rows == 0 || (answer.cols > 0 && cols.is_none_or(|cols| cols == answer.cols)))
         && answer.data.len() as u64 == u64::from(rows) * u64::from(answer.cols)
+        && answer.data.iter().all(|x| x.is_finite())
 }
 
 /// Cheap to clone; the node stops when every handle and the event receiver are gone.
@@ -341,6 +344,17 @@ impl NodeHandle {
 
     /// Runs `request` on the stage served by `peer` and returns its output.
     pub async fn forward(&self, peer: PeerId, request: StageRequest) -> Result<Activations> {
+        self.forward_expecting(peer, request, None).await
+    }
+
+    /// As [`NodeHandle::forward`]; `cols` is the width the answer must have to
+    /// earn its sender credit, if the caller knows it.
+    pub async fn forward_expecting(
+        &self,
+        peer: PeerId,
+        request: StageRequest,
+        cols: Option<u32>,
+    ) -> Result<Activations> {
         let (units, rows) = (layer_tokens(&request), request.hidden.rows);
         let (reply, response) = oneshot::channel();
         self.commands
@@ -354,7 +368,7 @@ impl NodeHandle {
             .await
             .map_err(|_| anyhow!("node stopped"))?
             .map_err(|said| protocol::stage_failed(peer, said))?;
-        if peer != self.peer_id && is_the_work(rows, &answer) {
+        if peer != self.peer_id && is_the_work(rows, cols, &answer) {
             self.ledger().receive(peer, units);
         }
         Ok(answer)
@@ -442,8 +456,7 @@ impl NodeHandle {
     /// take it (an older node, or gone) loses nothing, and the next receipt
     /// covers this one's work too.
     pub async fn send_receipt(&self, peer: PeerId, model: &str, session: u64) -> Result<()> {
-        let signer = &self.signer;
-        signer.send(Kind::Layers, peer, model, session).await
+        self.signer.send(Kind::Layers, peer, model, session).await
     }
 
     /// Replaces what this node announces and pushes it to every connected peer
@@ -2016,7 +2029,7 @@ impl EventLoop {
     /// turn is over.
     fn count_relayed(&self, call: &Relayed, response: &StageResponse) {
         let peer = call.peer;
-        let done = matches!(response, Ok(answer) if is_the_work(call.rows, answer));
+        let done = matches!(response, Ok(answer) if is_the_work(call.rows, None, answer));
         if !done || peer == *self.swarm.local_peer_id() {
             return;
         }

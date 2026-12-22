@@ -1634,6 +1634,7 @@ mod tests {
             "run with IAMULE_WRITE_FIXTURE=1 to rewrite it"
         );
     }
+
     #[test]
     fn memory_carries_bytes_gib_and_gb() {
         let m = Memory::of(1 << 30);
@@ -2582,6 +2583,7 @@ mod tests {
         let old = Credits::of_node(Some(&serde_json::json!({ "updated": 1 })));
         assert_eq!((old.value, old.confirmed, old.received), (None, None, None));
     }
+
     #[test]
     fn the_piece_credits_are_read_from_the_node() {
         let json = serde_json::json!({

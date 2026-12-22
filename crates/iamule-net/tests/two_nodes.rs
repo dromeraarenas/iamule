@@ -628,6 +628,44 @@ async fn an_answer_of_another_shape_earns_no_credit() {
 }
 
 #[tokio::test]
+async fn an_answer_of_the_wrong_width_or_not_finite_earns_no_credit() {
+    let ((a, mut a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/tcp/0").await;
+    tokio::spawn(async move {
+        while let Some(event) = a_events.recv().await {
+            if let NetEvent::StageRequest { request, reply, .. } = event {
+                let (cols, value) = match request.offset {
+                    0 => (3, 0.0),
+                    1 => (2, f32::NAN),
+                    2 => (2, f32::INFINITY),
+                    _ => (2, 0.0),
+                };
+                let _ = reply.send(Ok(Activations {
+                    rows: 2,
+                    cols,
+                    data: vec![value; 2 * cols as usize],
+                    compute_micros: 0,
+                }));
+            }
+        }
+    });
+    let a_id = a.peer_id();
+    let received = || b.ledger().account(&a_id).received;
+    for offset in 0..3 {
+        b.forward_expecting(a_id, request(offset), Some(2))
+            .await
+            .unwrap();
+    }
+    assert_eq!(received(), 0);
+    b.forward_expecting(a_id, request(3), Some(2))
+        .await
+        .unwrap();
+    assert_eq!(received(), 4);
+    // The last hop of a chain: the caller does not fix the width.
+    b.forward(a_id, request(0)).await.unwrap();
+    assert_eq!(received(), 8);
+}
+
+#[tokio::test]
 async fn a_receipt_to_a_peer_that_is_not_there_fails_without_losing_the_work() {
     let ((a, a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/udp/0/quic-v1").await;
     serve_doubling_stage(a_events, b.peer_id());

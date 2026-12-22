@@ -152,7 +152,7 @@ impl PeerTable {
         self.counters = counters;
     }
 
-    /// Shares the node's ledger with this table: it is published, and saved at the heartbeat.
+    /// Shares the node's ledgers with this table: published, and saved at the heartbeat.
     pub fn set_ledgers(&mut self, ledger: Ledger, pieces: Ledger) {
         self.piece_ledger = pieces;
         self.ledger = ledger;

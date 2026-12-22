@@ -1351,6 +1351,16 @@ async fn the_gateway_counts_and_signs_for_the_clients_on_its_pc() {
     assert_eq!(l.ledger().account(&r_id).received, 4);
     assert_eq!(r.ledger().account(&l_id).confirmed, 0, "the turn goes on");
 
+    // Values that are not finite are no work: R counts what it sent, L does not.
+    let mut broken = request(3);
+    broken.hidden.data[0] = f32::NAN;
+    timeout(Duration::from_secs(10), c.forward(r_id, broken))
+        .await
+        .expect("the stage did not answer")
+        .unwrap();
+    assert_eq!(r.ledger().account(&l_id).served, 8);
+    assert_eq!(l.ledger().account(&r_id).received, 4);
+
     let mut over = request(3);
     over.hidden = Activations::default();
     timeout(Duration::from_secs(10), c.forward(r_id, over))

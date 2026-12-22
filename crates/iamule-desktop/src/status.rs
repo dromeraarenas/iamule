@@ -291,6 +291,7 @@ mod tests {
         }]);
         assert!(serde_json::from_value::<Status>(json).unwrap().loading());
     }
+
     #[test]
     fn a_status_without_piece_credits_still_reads() {
         let mut json = fixture();

@@ -111,16 +111,25 @@ impl Ledger {
         inner.dirty = true;
     }
 
-    /// Halves what `peer` has earned here, for an answer of its that did not
-    /// stand up to another node's: both what it ran for this node and what this
-    /// node signed for, which is what its priority comes from. A peer with no
-    /// account gets none.
-    pub fn forfeit(&self, peer: PeerId) {
+    /// For two answers that do not agree: there is no telling which of the two
+    /// peers lied, so each loses the same, half of the smaller of their credits
+    /// here (`receipted`, what priority comes from). A lie thus costs its teller
+    /// as much as it can take from the other, and one without credit takes
+    /// nothing. What each ran for this node goes down by as much, or the next
+    /// receipt would give the credit back.
+    pub fn forfeit(&self, one: PeerId, other: PeerId) {
         let mut inner = lock(&self.0);
-        if let Some(account) = inner.accounts.get_mut(&peer) {
-            account.received /= 2;
-            account.receipted /= 2;
-            inner.dirty = true;
+        let credit = |peer| inner.accounts.get(peer).map_or(0, |a| a.receipted);
+        let cut = credit(&one).min(credit(&other)) / 2;
+        if cut == 0 {
+            return;
+        }
+        for peer in [one, other] {
+            if let Some(account) = inner.accounts.get_mut(&peer) {
+                account.receipted -= cut;
+                account.received -= cut;
+                inner.dirty = true;
+            }
         }
     }
 
@@ -347,29 +356,56 @@ mod tests {
         assert_eq!(ledger.account(&busy).served, 1_000_000);
     }
 
+    /// A ledger where each peer ran `received` layer-tokens for this node, of
+    /// which `receipted` are signed for.
+    fn gave(accounts: &[(PeerId, u64, u64)]) -> Ledger {
+        let ledger = Ledger::default();
+        for &(peer, received, receipted) in accounts {
+            ledger.receive(peer, received);
+            ledger.receipted(peer, receipted);
+        }
+        ledger
+    }
+
+    fn credit(ledger: &Ledger, peer: PeerId) -> (u64, u64) {
+        let account = ledger.account(&peer);
+        (account.received, account.receipted)
+    }
+
     #[test]
-    fn forfeiting_halves_what_a_peer_earned_here() {
-        let (ledger, a) = (Ledger::default(), peer());
-        ledger.receive(a, 200);
-        ledger.receipted(a, 100);
+    fn a_forfeit_costs_both_half_of_the_smaller_credit() {
+        let (a, b) = (peer(), peer());
+        let ledger = gave(&[(a, 1000, 1000), (b, 300, 200)]);
         ledger.serve(a, 40);
-        ledger.forfeit(a);
-        let account = ledger.account(&a);
-        assert_eq!((account.received, account.receipted), (100, 50));
-        assert_eq!(account.served, 40, "what this node did is not touched");
-        ledger.forfeit(peer());
-        assert_eq!(ledger.accounts().len(), 1, "no account is opened");
+        ledger.forfeit(a, b);
+        assert_eq!(credit(&ledger, a), (900, 900));
+        assert_eq!(credit(&ledger, b), (200, 100));
+        assert_eq!(ledger.account(&a).served, 40, "what this node did stays");
+    }
+
+    #[test]
+    fn a_peer_without_credit_costs_and_loses_nothing() {
+        let (a, unsigned, stranger) = (peer(), peer(), peer());
+        let ledger = gave(&[(a, 100, 100), (unsigned, 100, 0)]);
+        ledger.forfeit(a, unsigned);
+        ledger.forfeit(unsigned, a);
+        ledger.forfeit(a, stranger);
+        ledger.forfeit(stranger, a);
+        assert_eq!(credit(&ledger, a), (100, 100));
+        assert_eq!(credit(&ledger, unsigned), (100, 0));
+        assert_eq!(ledger.accounts().len(), 2, "no account is opened");
     }
 
     #[test]
     fn a_forfeit_never_leaves_more_receipted_than_received() {
-        let (ledger, a) = (Ledger::default(), peer());
-        ledger.receive(a, 3);
-        ledger.receipted(a, 3);
-        for _ in 0..3 {
-            ledger.forfeit(a);
-            let account = ledger.account(&a);
-            assert!(account.receipted <= account.received, "{account:?}");
+        let (a, b) = (peer(), peer());
+        let ledger = gave(&[(a, 7, 3), (b, 101, 101)]);
+        for _ in 0..5 {
+            ledger.forfeit(a, b);
+            for peer in [a, b] {
+                let (received, receipted) = credit(&ledger, peer);
+                assert!(receipted <= received, "{receipted} of {received}");
+            }
         }
     }
 
