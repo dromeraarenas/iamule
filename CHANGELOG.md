@@ -7,6 +7,12 @@ All notable changes to IAMule are recorded here. The format follows
 moves only when nodes of the previous release could not follow. The release notes
 of each tag are its section below.
 
+## [Unreleased]
+
+### Added
+
+- Memory: when a long turn's cache does not fit on the GPU of an automatic node, it moves just enough of its last GPU layers to the RAM and serves the turn, instead of answering `no-room-memory` (#196).
+
 ## [0.12.2] - 2026-12-21
 
 ### Changed

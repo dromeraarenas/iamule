@@ -32,8 +32,8 @@ use crate::ladder::{
 use crate::manifest::Manifest;
 use crate::memory::{self, Adjust, Footprint, Hysteresis, Meter, Unreadable};
 use crate::node::{
-    CacheMemory, CacheStatus, DiskReads, DiskRuns, DiskTramo, GpuCacheMemory, Held, InjectedRtt,
-    Job, Measure, Shared, current, lock, run_node,
+    CacheMemory, CacheNeed, CacheStatus, DiskReads, DiskRuns, DiskTramo, GpuCacheMemory, Held,
+    InjectedRtt, Job, Measure, Shared, current, lock, run_node,
 };
 use crate::peers::{
     Network, PeerTable, describe, describe_with_gpu, peer_key, render_network, show_layers,
@@ -1203,6 +1203,11 @@ struct Adjuster {
     disk_build_failures: u32,
     /// The memory of its GPU, if it has one.
     gpu: Option<GpuMemory>,
+    /// The PC whose turn it last left to another node instead of moving layers for
+    /// it, and when.
+    left_elsewhere: Option<(PeerId, Instant)>,
+    /// When it last lent GPU layers to the caches.
+    lent_at: Instant,
     /// Where the trunk of what it serves runs.
     placement: Placement,
     /// How its disk tramo runs, and how fast.
@@ -1342,6 +1347,8 @@ async fn adjust_with(
         others_bytes,
         taking_disk: None,
         gpu: gpu.map(|side| GpuMemory::new(side, &timing.hysteresis)),
+        left_elsewhere: None,
+        lent_at: Instant::now(),
         placement: Placement::default(),
         disk_runner: DiskRunner {
             store: served.store.clone(),
@@ -1377,6 +1384,11 @@ async fn adjust_with(
         shared,
         grown,
     };
+    // Turns the GPU has no room for. Without a GPU nobody sends any.
+    let (short, mut turns) = mpsc::unbounded_channel();
+    if adjuster.gpu.is_some() {
+        let _ = adjuster.jobs.send(Job::Relief(short));
+    }
     let mut tick = tokio::time::interval(adjuster.timing.sample_every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1384,8 +1396,36 @@ async fn adjust_with(
             _ = tick.tick() => adjuster.tick().await,
             Some(grown) = done.recv() => adjuster.grown(grown).await,
             Some(fetched) = fetched.recv() => adjuster.disk_fetched(fetched).await,
+            Some(need) = turns.recv() => adjuster.relieve(need).await,
         }
     }
+}
+
+/// A turn asked again within this of being left to another node found none: the
+/// node makes room for it itself.
+const RELIEF_RETRY: Duration = Duration::from_secs(600);
+
+/// Why the planner leaves a turn refused instead of moving layers for it.
+#[derive(Debug, PartialEq, Eq)]
+enum NoRelief {
+    ShortTurn,
+    CoveredElsewhere,
+    NoRoomInRam,
+    Busy,
+}
+
+/// Whether moving `moved` piece bytes and `cache` bytes of their caches to the RAM
+/// keeps it within `target`, `caches` bytes of cache held there and `in_ram` piece
+/// bytes already.
+fn fits_in_ram(
+    footprint: Footprint,
+    target: u64,
+    caches: u64,
+    in_ram: u64,
+    moved: u64,
+    cache: u64,
+) -> bool {
+    footprint.piece_budget(target, caches.saturating_add(cache)) >= in_ram + moved
 }
 
 /// The GPU cache memory to publish, only when layers actually run on the GPU
@@ -1417,8 +1457,7 @@ impl Adjuster {
         // The first sample, with nothing loaded: what the process takes without
         // pieces (kept across a change of model).
         self.baseline.get_or_insert(own);
-        let held = self.gpu_held();
-        let gpu = self.gpu.as_mut().and_then(|gpu| gpu.readings(held));
+        let gpu = self.read_gpu();
         self.follow_offer(target, gpu);
         self.announce_offer();
         if !self.climb().await {
@@ -1437,6 +1476,7 @@ impl Adjuster {
         let now = Instant::now();
         self.follow_memory(&layout, footprint, (free, own, target), gpu, now)
             .await;
+        self.give_back(&layout).await;
         self.follow_disk(&layout, footprint, target, now).await;
         self.follow_disk_speed();
     }
@@ -1594,6 +1634,13 @@ impl Adjuster {
         (self.layout.as_ref()).map_or(0, |layout| self.placement.gpu_bytes(layout, &self.mine))
     }
 
+    /// Free memory of the GPU and what the node takes there, if it has one and can
+    /// read it (`GpuMemory::readings`).
+    fn read_gpu(&mut self) -> Option<(u64, u64)> {
+        let held = self.gpu_held();
+        self.gpu.as_mut().and_then(|gpu| gpu.readings(held))
+    }
+
     /// What the GPU's memory calls for, with `read` (free and own memory there) taken
     /// at `now`: its hysteresis, with a band of the larger of a trunk piece and one
     /// layer's experts, the two movements the GPU can make. `Hold` without a GPU or
@@ -1610,9 +1657,9 @@ impl Adjuster {
         }
     }
 
-    /// The piece bytes the GPU may take (0 without one).
+    /// The piece bytes the GPU may take (0 without one; `GpuMemory::room_to_fill`).
     fn gpu_room(&self, layout: &Layout) -> u64 {
-        self.gpu.as_ref().map_or(0, |gpu| gpu.room_for(layout))
+        (self.gpu.as_ref()).map_or(0, |gpu| gpu.room_to_fill(layout, &self.mine))
     }
 
     /// The trunk's layers that run on the GPU, as ranges for the log and the status:
@@ -1627,7 +1674,10 @@ impl Adjuster {
 
     /// Where the trunk of `h` would run with the GPU's room as it stands.
     fn placement_of(&self, layout: &Layout, h: &Holdings) -> Placement {
-        Placement::of(layout, h, self.gpu_room(layout))
+        match &self.gpu {
+            Some(gpu) => gpu.placement(layout, h),
+            None => Placement::of(layout, h, 0),
+        }
     }
 
     /// candle's device of its GPU, if it has one (else no layer goes there).
@@ -1654,6 +1704,172 @@ impl Adjuster {
             "moving layers"
         );
         self.rebuild(layout, self.mine.clone()).await;
+    }
+
+    /// A turn the GPU has no room for (issue #196): moves the fewest last layers to
+    /// the RAM that make room for its cache, unless refusing costs less, and tells
+    /// the work loop which.
+    async fn relieve(&mut self, need: CacheNeed) {
+        let made = self.make_room_for(&need).await;
+        if let Err(why) = &made {
+            info!(
+                ?why,
+                positions = need.positions,
+                "a turn does not fit on the GPU: refused, no layer moves"
+            );
+        }
+        let _ = self.jobs.send(Job::Relieved(need.ask, made.is_ok()));
+    }
+
+    /// Moves the layers `relief` says, if any, and publishes the memory left for
+    /// caches, so that the work loop sees it before it runs the turn again.
+    async fn make_room_for(&mut self, need: &CacheNeed) -> Result<(), NoRelief> {
+        let layout = self.layout.clone().ok_or(NoRelief::Busy)?;
+        let layers = self.relief(&layout, need, Instant::now()).await?;
+        // None to move: it fits the memory published below (the one set now may be
+        // lower, trimmed by a shrink of the GPU).
+        if layers > 0 {
+            self.lend(&layout, layers, need.positions).await?;
+        }
+        // The turn runs again whatever can be published.
+        if let (Some(caches), Some(gpu)) = (self.caches().await, &mut self.gpu) {
+            gpu.caches = caches.gpu_held;
+        }
+        let read = self.read_gpu();
+        if let Some((free, own)) = self.readings() {
+            self.publish(memory::target(free, own), read);
+        }
+        Ok(())
+    }
+
+    /// Moves the last `layers` GPU layers to the RAM for a turn of `positions`.
+    async fn lend(
+        &mut self,
+        layout: &Arc<Layout>,
+        layers: u32,
+        positions: u64,
+    ) -> Result<(), NoRelief> {
+        let cap = self.placement.gpu_layers() - layers;
+        let gpu = self.gpu.as_mut().ok_or(NoRelief::Busy)?;
+        let before = gpu.layer_cap.replace(cap);
+        info!(
+            layers,
+            positions,
+            "moving the last GPU layers to the RAM: a turn's cache needs the GPU's memory"
+        );
+        if !self.rebuild(layout, self.mine.clone()).await {
+            // It said why.
+            if let Some(gpu) = &mut self.gpu {
+                gpu.layer_cap = before;
+            }
+            return Err(NoRelief::Busy);
+        }
+        self.lent_at = Instant::now();
+        Ok(())
+    }
+
+    /// How many of the last GPU layers to move to the RAM for `need`, or why none.
+    async fn relief(
+        &mut self,
+        layout: &Arc<Layout>,
+        need: &CacheNeed,
+        now: Instant,
+    ) -> Result<u32, NoRelief> {
+        let (Some(footprint), Some(gpu)) = (self.footprint, &self.gpu) else {
+            return Err(NoRelief::Busy);
+        };
+        let gpu_footprint = gpu.footprint;
+        if self.growing.is_some() {
+            return Err(NoRelief::Busy);
+        }
+        if need.positions < memory::RESERVED_TOKENS {
+            return Err(NoRelief::ShortTurn);
+        }
+        if self.covered_elsewhere(layout, now) {
+            let asked_again = self.left_elsewhere.is_some_and(|(peer, at)| {
+                peer == need.asker && now.saturating_duration_since(at) < RELIEF_RETRY
+            });
+            if !asked_again {
+                self.left_elsewhere = Some((need.asker, now));
+                return Err(NoRelief::CoveredElsewhere);
+            }
+        }
+        let placement = self.placement.clone();
+        let on_gpu = placement.gpu_layers();
+        let start = placement.gpu.start as usize;
+        let mut per_layer =
+            current(&self.shared).trunk_layer_cache_bytes(start..placement.cpu.start as usize);
+        // Only the layers the turn runs take cache.
+        for (layer, bytes) in (placement.gpu.start..).zip(&mut per_layer) {
+            if !need.layers.contains(&layer) {
+                *bytes = 0;
+            }
+        }
+        // An indivisible trunk goes whole or not at all.
+        if layout.is_loop() {
+            per_layer = vec![per_layer.iter().sum()];
+        }
+        let held = placement.gpu_bytes(layout, &self.mine);
+        let moved = |k: u32| held - (placement.lending(layout, k)).gpu_bytes(layout, &self.mine);
+        let fewest = gpu::layers_to_ram(need, &per_layer, |k| gpu_footprint.real(moved(k)));
+        let layers = if layout.is_loop() && fewest > 0 {
+            on_gpu
+        } else {
+            fewest
+        };
+        if layers == 0 {
+            return Ok(0);
+        }
+        let cache: u64 = per_layer[per_layer.len() - fewest as usize..].iter().sum();
+        // Besides, what the turn takes in the layers that are in RAM already.
+        let cache = (cache.saturating_add(need.ram_per_position)).saturating_mul(need.positions);
+        let moved = moved(fewest);
+        let (free, own) = self.readings().ok_or(NoRelief::Busy)?;
+        let target = memory::target(free, own).saturating_sub(self.disk_work(layout, footprint));
+        let caches = self.caches().await.ok_or(NoRelief::Busy)?;
+        // Another turn started while this one waited: the move would drop its cache.
+        if caches.in_turn > need.in_turn {
+            return Err(NoRelief::Busy);
+        }
+        let in_ram = self.ram_bytes(layout);
+        // The move drops every session: only what coordinating holds stays.
+        if !fits_in_ram(footprint, target, caches.coordinating, in_ram, moved, cache) {
+            return Err(NoRelief::NoRoomInRam);
+        }
+        Ok(layers)
+    }
+
+    /// Whether other nodes serve every piece of its trunk, so a client can go there.
+    fn covered_elsewhere(&self, layout: &Layout, now: Instant) -> bool {
+        let trunk = Holdings {
+            tramos: (self.mine.tramos.iter())
+                .filter(|t| t.trunk)
+                .cloned()
+                .collect(),
+            ..Default::default()
+        };
+        let pieces = choose::pieces(layout, &trunk);
+        let network = lock(&self.peers).network(self.model(), now, self.timing.rival_window);
+        let coverage = Coverage::from_network(layout, self.model(), network.served.iter());
+        !pieces.is_empty() && pieces.iter().all(|piece| coverage.count(piece) >= 1)
+    }
+
+    /// Gives the lent layers back to the GPU once the node holds no conversation. Not
+    /// right after lending: the move dropped the caches, and its client is about to
+    /// compute its turn again.
+    async fn give_back(&mut self, layout: &Arc<Layout>) {
+        let lent = self.gpu.as_ref().is_some_and(|gpu| gpu.layer_cap.is_some());
+        if !lent || self.growing.is_some() || self.lent_at.elapsed() < self.timing.retry {
+            return;
+        }
+        if self.caches().await.is_none_or(|c| c.conversations > 0) {
+            return;
+        }
+        if let Some(gpu) = &mut self.gpu {
+            gpu.layer_cap = None;
+        }
+        info!("no conversation left: the lent layers go back to the GPU");
+        self.follow_placement(layout).await;
     }
 
     /// Free RAM and own memory, or `None` (said once until they come back).
@@ -2031,6 +2247,9 @@ impl Adjuster {
         self.served = served;
         self.layout = None;
         self.placement = Placement::default();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.layer_cap = None;
+        }
         self.headers_due = now;
         // Another model takes another factor, from the same baseline.
         self.footprint = None;
@@ -2249,7 +2468,9 @@ impl Adjuster {
     /// says, built from what it serves now: no piece is read but those that move to
     /// another device. Less than it holds is announced before it goes, so peers stop
     /// asking for it.
-    async fn rebuild(&mut self, layout: &Arc<Layout>, keep: Holdings) {
+    ///
+    /// Returns whether it serves that now (else it said why, and serves what it did).
+    async fn rebuild(&mut self, layout: &Arc<Layout>, keep: Holdings) -> bool {
         let less = choose::pieces(layout, &keep) != choose::pieces(layout, &self.mine);
         if less {
             self.announce(&keep);
@@ -2292,6 +2513,7 @@ impl Adjuster {
                     Some(Err(e)) => warn!("could not time the layers: {e:#}"),
                     None => {}
                 }
+                true
             }
             Err(e) => {
                 // Still serving everything: say so again, and try at the next sample.
@@ -2299,6 +2521,7 @@ impl Adjuster {
                 if less {
                     self.announce(&self.mine);
                 }
+                false
             }
         }
     }
@@ -2880,7 +3103,10 @@ mod tests {
         TINY_EXPERTS, TINY_HIDDEN, TINY_LAYERS, rows, tiny_dense_gguf_of, tiny_mla_gguf,
         tiny_moe_gguf, tiny_moe_gguf_of,
     };
-    use iamule_net::{Activations, Multiaddr, OFFER_UNIT, Protocol, StageRequest};
+    use iamule_net::{
+        Activations, Multiaddr, OFFER_UNIT, Protocol, StageRequest, StageResponse,
+        is_no_room_memory,
+    };
     use sha2::{Digest, Sha256};
     use tokio::time::timeout;
 
@@ -7280,6 +7506,170 @@ mod tests {
             &disk,
             0
         ));
+    }
+
+    /// Issue #196: moving layers only with room in RAM for them and their caches.
+    #[test]
+    fn moving_layers_fits_in_ram_only_with_room_for_them_and_their_cache() {
+        let footprint = Footprint::new(1000, false); // factor 2.4
+        // 200 held + 100 moved fit beside 300 of cache held and 200 more...
+        let target = 1000 + 720 + 500;
+        assert!(fits_in_ram(footprint, target, 300, 200, 100, 200));
+        // ...and not beside one byte more of it.
+        assert!(!fits_in_ram(footprint, target, 300, 200, 100, 201));
+    }
+
+    /// Issue #196: layers lent to the caches run in RAM though the GPU has room for
+    /// them.
+    #[test]
+    fn lent_layers_run_in_ram_and_are_not_counted_as_gpu_room() {
+        let layout = dense_layout(4);
+        let layer = choose::layer_bytes(&layout, 0..1);
+        let mut gpu = GpuMemory::new(vulkan(Arc::new(Dial::default())), &Hysteresis::new());
+        gpu.room = layer * 9 / 2;
+        let mine = holding(vec![tramo(0..4, true, 0..0)]);
+        assert_eq!(gpu.placement(&layout, &mine).cpu, 4..4);
+        assert_eq!(gpu.room_to_fill(&layout, &mine), gpu.room);
+        gpu.layer_cap = Some(3);
+        let lent = gpu.placement(&layout, &mine);
+        assert_eq!((lent.gpu_layers(), lent.cpu.clone()), (3, 3..4));
+        assert_eq!(lent.gpu_bytes(&layout, &mine), 3 * layer);
+        assert_eq!(gpu.room_to_fill(&layout, &mine), 3 * layer);
+        // The room moving while layers are lent moves none the caches did not take...
+        for room in [layer * 7 / 2, layer * 11 / 2] {
+            gpu.room = room;
+            assert_eq!(gpu.placement(&layout, &mine), lent);
+        }
+        // ...and takes more only once what is on the GPU no longer fits.
+        gpu.room = layer * 5 / 2;
+        assert_eq!(gpu.placement(&layout, &mine).cpu, 2..4);
+    }
+
+    /// A node holding the dense model of four layers whole on its Vulkan GPU, and the
+    /// cache bytes one position takes in one of its layers.
+    async fn all_on_vulkan(
+        dir: &tempfile::TempDir,
+        manifest: &'static Manifest,
+    ) -> (DiskNode, u64) {
+        let layout = dense_layout(4);
+        let gpu = gpu_for(choose::layer_bytes(&layout, 0..1) * 9 / 2);
+        let mut n = start_on_vulkan(dir, manifest, 1 << 30, gpu, DISK_AFTER).await;
+        let Step::Swapped(grown) = n.next().await else {
+            panic!("it grows");
+        };
+        assert_eq!(n.next().await, Step::Announced(grown));
+        assert_eq!(n.own_gpu(), (vec![0..4], vec![]));
+        let per = current(&n.worker.shared).trunk_layer_cache_bytes(0..1)[0];
+        (n, per)
+    }
+
+    /// The one PC whose turns these tests send.
+    fn asker() -> PeerId {
+        PeerId::from_bytes(&[0, 2, 1, 1]).unwrap()
+    }
+
+    /// A turn of `positions` the node pretends is short of GPU memory, with room there
+    /// for the caches of `layers` layers: its answer.
+    fn long_turn(
+        n: &DiskNode,
+        session: u64,
+        positions: u64,
+        per: u64,
+        layers: u64,
+    ) -> oneshot::Receiver<StageResponse> {
+        let need = CacheNeed {
+            ask: 0,
+            asker: asker(),
+            layers: 0..4,
+            positions,
+            // Far from the memory's floor: every byte freed adds one to that room.
+            memory: GpuCacheMemory {
+                target: positions * per * layers,
+                own: 1 << 40,
+                trim: false,
+            },
+            caches: 1 << 40,
+            coordinating: 0,
+            ram_per_position: 0,
+            in_turn: 0,
+        };
+        n.worker.jobs.send(Job::PretendShort(need)).unwrap();
+        let mut request = request_for(0..4, session, 0, hidden(2, session));
+        request.asker = asker();
+        request.until = 64;
+        let (reply, answer) = oneshot::channel();
+        n.worker.jobs.send(Job::Stage { request, reply }).unwrap();
+        answer
+    }
+
+    /// Issue #196: moving layers drops every cache, so none moves once another turn
+    /// started while the short one waited.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_starting_meanwhile_keeps_the_layers_where_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest, _) = dense_online(&dir, 4);
+        let (n, per) = all_on_vulkan(&dir, manifest).await;
+        let answer = long_turn(&n, 1, 10_000, per, 3);
+        let mut request = request_for(0..4, 2, 0, hidden(2, 2));
+        request.asker = asker();
+        request.until = 64;
+        let (reply, other) = oneshot::channel();
+        n.worker.jobs.send(Job::Stage { request, reply }).unwrap();
+        other.await.unwrap().unwrap();
+        assert!(is_no_room_memory(&answer.await.unwrap().unwrap_err()));
+        assert_eq!(n.own_gpu(), (vec![0..4], vec![]));
+    }
+
+    /// The two steps of a move of layers, and where they leave the node.
+    async fn moved_to(n: &mut DiskNode, gpu_layers: u32) {
+        let Step::Swapped(held) = n.next().await else {
+            panic!("it moves layers");
+        };
+        assert_eq!(n.next().await, Step::Announced(held));
+        assert_eq!(n.own_gpu(), (vec![0..gpu_layers], vec![]));
+    }
+
+    /// Issue #196: a turn that does not fit on the GPU moves just the layers it needs
+    /// to the RAM, and the turn is then served. Once no conversation is left, the
+    /// layers go back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_too_long_for_the_gpu_moves_the_last_layers_to_the_ram() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest, _) = dense_online(&dir, 4);
+        let (mut n, per) = all_on_vulkan(&dir, manifest).await;
+        let answer = long_turn(&n, 1, 10_000, per, 3);
+        moved_to(&mut n, 3).await;
+        assert_eq!(n.trunk_parts(), vec![0..3, 3..4]);
+        answer.await.unwrap().unwrap();
+        // A longer turn needs one more.
+        let answer = long_turn(&n, 1, 16_000, per, 2);
+        moved_to(&mut n, 2).await;
+        answer.await.unwrap().unwrap();
+        // The conversation ends: its client says so with no rows.
+        let mut request = request_for(0..4, 1, 0, Activations::default());
+        request.asker = asker();
+        let (reply, ended) = oneshot::channel();
+        n.worker.jobs.send(Job::Stage { request, reply }).unwrap();
+        ended.await.unwrap().unwrap();
+        moved_to(&mut n, 4).await;
+    }
+
+    /// Issue #196: a short turn, or one the network covers without this node, is
+    /// refused and no layer moves; asked again, the covered one is served.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_another_node_can_take_moves_no_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest, layout) = dense_online(&dir, 4);
+        let (mut n, per) = all_on_vulkan(&dir, manifest).await;
+        let answer = long_turn(&n, 1, memory::RESERVED_TOKENS - 1, per, 3);
+        assert!(is_no_room_memory(&answer.await.unwrap().unwrap_err()));
+        n.hears(whole(&layout));
+        let answer = long_turn(&n, 1, 10_000, per, 3);
+        assert!(is_no_room_memory(&answer.await.unwrap().unwrap_err()));
+        assert_eq!(n.own_gpu(), (vec![0..4], vec![]));
+        let answer = long_turn(&n, 1, 10_000, per, 3);
+        moved_to(&mut n, 3).await;
+        answer.await.unwrap().unwrap();
     }
 
     /// Issue #182: a model the ggml trunk cannot run (here with experts) keeps every

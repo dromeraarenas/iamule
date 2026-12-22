@@ -160,6 +160,45 @@ pub struct Call {
     pub max_positions: usize,
 }
 
+/// What an announced turn the GPU had no room for needs there once layers move
+/// (which drops every cache): the turn's positions, and what the GPU's cache memory
+/// will be worked out from then (`CacheNeed::room_after`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CacheNeed {
+    /// Which of the work loop's questions this is: its answer says so (`Relieved`).
+    pub ask: u64,
+    /// The PC whose turn it is.
+    pub asker: PeerId,
+    /// The layers the call runs: only those take cache.
+    pub layers: Range<u32>,
+    /// Positions its caches reserve: `kv::capacity_to(0, until, max_positions)`.
+    pub positions: u64,
+    /// The GPU's cache memory as last set, and what the caches there took then.
+    pub memory: GpuCacheMemory,
+    pub caches: u64,
+    /// Bytes of cache on the GPU the node's coordinator keeps whatever moves.
+    pub coordinating: u64,
+    /// Bytes of cache one position takes in the layers it already runs off the GPU.
+    pub ram_per_position: u64,
+    /// Conversations with a turn in progress when the call started waiting.
+    pub in_turn: usize,
+}
+
+impl CacheNeed {
+    /// Bytes the turn's caches may take on the GPU once every other cache is gone and
+    /// the layers leaving it gave back `freed` real bytes. Not just the room now plus
+    /// `freed`: the memory set now may sit on its floor (`GpuCacheMemory::bytes`),
+    /// which the first bytes freed do not raise.
+    pub fn room_after(&self, freed: u64) -> u64 {
+        let after = GpuCacheMemory {
+            own: self.memory.own.saturating_sub(freed),
+            trim: false,
+            ..self.memory
+        };
+        (after.bytes(self.caches, self.coordinating)).saturating_sub(self.coordinating)
+    }
+}
+
 /// How this node's caches stand, for the network status. With a cache memory of its
 /// GPU (`Sessions::gpu_memory`), `held` and `droppable` are those in RAM, and the
 /// GPU's are apart.
@@ -176,6 +215,8 @@ pub struct CacheStatus {
     /// `None` until measured: everything fits.
     pub cache_memory: Option<u64>,
     pub conversations: usize,
+    /// Of those, the ones with a turn in progress.
+    pub in_turn: usize,
     /// PCs above their share: their caches go first.
     pub over_share: usize,
 }
@@ -196,10 +237,18 @@ pub struct Sessions {
     /// Until then (and on a node of fixed layers) every cache counts against the
     /// cache memory.
     gpu_memory: Option<u64>,
+    /// What `gpu_memory` was last worked out from, and what the caches on the GPU
+    /// took then.
+    gpu_read: (GpuCacheMemory, u64),
     /// What the node's coordinator holds: one more holder of the cache memory, in
     /// RAM and on the GPU, whose memory no question uses goes before any cache of
     /// a session.
     coordinating: Arc<Loads>,
+    /// Tests run their GPU layers on the CPU, so no turn is ever short there: each
+    /// of the next announced calls is refused as if it needed one of these
+    /// (`Job::PretendShort`).
+    #[cfg(test)]
+    pretend_short: Vec<CacheNeed>,
 }
 
 /// What a trim dropped: sessions, and the bytes they freed in the memory trimmed (a
@@ -236,6 +285,7 @@ impl Sessions {
             on_gpu: self.on_gpu.clone(),
             uses: self.uses,
             gpu_memory: self.gpu_memory,
+            gpu_read: self.gpu_read,
             coordinating: self.coordinating.clone(),
             ..Self::default()
         };
@@ -355,6 +405,45 @@ impl Sessions {
         before - self.map.len()
     }
 
+    /// What coordinating holds in `memory` and no trim of it drops.
+    fn kept_by_coordinating(&self, memory: Memory) -> u64 {
+        let side = self.coordinating.usage().of(memory);
+        side.held.saturating_sub(side.droppable)
+    }
+
+    /// What `call`, an announced turn, would need on the GPU with every cache gone, if
+    /// it is short of room there even so and moving layers would hurt nobody: `None`
+    /// for an unannounced call, a node without a GPU memory or without GPU layers in
+    /// the call, another conversation with a turn in progress, or a turn that fits.
+    pub(crate) fn gpu_need(&self, call: &Call, layers: Range<u32>) -> Option<CacheNeed> {
+        let limit = self.gpu_memory?;
+        if call.until == 0 || call.gpu_per_position == 0 {
+            return None;
+        }
+        let busy = self.map.iter().any(|((peer, session, _), s)| {
+            s.commitment.is_some() && (*peer, *session) != (call.key.0, call.key.1)
+        });
+        if busy {
+            return None;
+        }
+        let target = call.until.max(call.offset + call.rows);
+        let positions = grown_by(None, call, target);
+        let coordinating = self.kept_by_coordinating(Memory::Gpu);
+        let room = limit.saturating_sub(coordinating);
+        let (memory, caches) = self.gpu_read;
+        (positions.saturating_mul(call.gpu_per_position) > room).then_some(CacheNeed {
+            ask: 0,
+            asker: call.key.0,
+            layers,
+            positions,
+            memory,
+            caches,
+            coordinating,
+            ram_per_position: call.per_position - call.gpu_per_position,
+            in_turn: 0,
+        })
+    }
+
     /// Makes room for `call` as the admission policy says, dropping other
     /// sessions if needed, or says why it does not fit in `cache_memory` (none
     /// before it is measured: everything fits); refused, nothing changes but
@@ -423,8 +512,7 @@ impl Sessions {
             // the cache memory the room_of reserve left: that mandatory memory
             // still has to have its turn's cache beside it (the node's share left
             // 30% of the memory free for just such a load).
-            let side = self.coordinating.usage().of(memory);
-            let in_use = side.held.saturating_sub(side.droppable);
+            let in_use = self.kept_by_coordinating(memory);
             // Only when the mandatory load itself is over the published memory:
             // a turn still needs its cache beside it. With no such overrun the
             // limit stays the policy's and oversized turns are refused as before.
@@ -497,7 +585,9 @@ impl Sessions {
         // The caches already on the GPU count there from now on, also in what `set`
         // stands for: its `own` includes them.
         self.gpu_memory.get_or_insert(0);
-        let memory = set.bytes(self.gpu_bytes(), self.gpu_taken());
+        let caches = self.gpu_bytes();
+        self.gpu_read = (set, caches);
+        let memory = set.bytes(caches, self.gpu_taken());
         self.gpu_memory = Some(memory);
         let taken = self.sessions_taken(Memory::Gpu);
         let room = self.room_for_sessions(Memory::Gpu, taken, memory);
@@ -526,7 +616,7 @@ impl Sessions {
     /// Which parts of the trunk run on a GPU from now on. When none do, the
     /// caches are all in RAM: forget their GPU memory, so no more of it is
     /// published for layers that left.
-    fn set_on_gpu(&mut self, on_gpu: Vec<bool>) {
+    pub(crate) fn set_on_gpu(&mut self, on_gpu: Vec<bool>) {
         self.on_gpu = on_gpu;
         if self.on_gpu.iter().all(|&on| !on) {
             self.gpu_memory = None;
@@ -575,6 +665,11 @@ impl Sessions {
             gpu_droppable: droppable(Memory::Gpu) + coordinating.gpu.droppable,
             cache_memory,
             conversations: self.len(),
+            in_turn: (self.map.iter())
+                .filter(|(_, s)| s.commitment.is_some())
+                .map(|((peer, session, _), _)| (*peer, *session))
+                .collect::<HashSet<_>>()
+                .len(),
             over_share: cache_memory
                 .map_or(0, |m| admission::over_share(&self.cached(Memory::Ram), m)),
         }
@@ -970,6 +1065,20 @@ impl Held {
                     .cache_bytes_per_position(part.layers.clone()),
             })
             .sum()
+    }
+
+    /// Cache bytes one position takes in each trunk layer of `layers`, in order.
+    pub(crate) fn trunk_layer_cache_bytes(&self, layers: Range<usize>) -> Vec<u64> {
+        (self.trunk.iter())
+            .flat_map(|stage| {
+                let held = stage.spec().layers.clone();
+                let asked = layers.start.max(held.start)..layers.end.min(held.end);
+                asked.map(move |layer| {
+                    let local = layer - held.start;
+                    stage.cache_bytes_per_position(local..local + 1)
+                })
+            })
+            .collect()
     }
 
     /// Of `cache_bytes_per_position`, the bytes in the parts that run on a GPU.
@@ -1430,13 +1539,40 @@ pub(crate) enum Job {
     SetGpuCacheMemory(GpuCacheMemory),
     /// How the caches stand now.
     Caches(oneshot::Sender<CacheStatus>),
+    /// The planner of an automatic node listens here for turns the GPU has no room
+    /// for (issue #196): such a call waits for its answer (`Relieved`).
+    Relief(mpsc::UnboundedSender<CacheNeed>),
+    /// The planner's answer for the call that waits: room was made (run it again) or
+    /// not (refuse it). It names the question it answers (`CacheNeed::ask`): the call
+    /// that waits may be a later one.
+    Relieved(u64, bool),
+    #[cfg(test)]
+    PretendShort(CacheNeed),
+}
+
+/// How long a call waits for the planner to make room before it is refused.
+const ROOM_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(120)
+};
+
+/// A stage call waiting for the planner to make room for it.
+struct Parked {
+    /// The question asked of the planner for it (`CacheNeed::ask`).
+    ask: u64,
+    request: Box<StageRequest>,
+    reply: oneshot::Sender<StageResponse>,
+    /// The refusal it gets if no room is made.
+    refused: String,
+    since: Instant,
 }
 
 /// The cache memory of a mixed node's GPU, as its memory was read: what its target
 /// there leaves next to what the node takes there but the caches (its weights, and
 /// its context and scratch memory). The work loop counts the caches, as it does for
 /// `CacheMemory::Free`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GpuCacheMemory {
     /// The real bytes the node may take on the GPU.
     pub target: u64,
@@ -1784,6 +1920,10 @@ async fn work(
     let mut remote = remote_for(held.model.clone());
     // Stage calls waiting, served one peer at a time; other jobs keep their place.
     let mut waiting = Fair::default();
+    // Where to ask for room on the GPU, and the one call that waits for it.
+    let mut relief: Option<mpsc::UnboundedSender<CacheNeed>> = None;
+    let mut parked: Option<Parked> = None;
+    let mut asks = 0;
     loop {
         while let Ok(job) = queue.try_recv() {
             let peer = match &job {
@@ -1800,7 +1940,17 @@ async fn work(
             },
         };
         match job {
-            Job::Expire => sessions.expire(Instant::now(), SESSION_TTL),
+            Job::Expire => {
+                sessions.expire(Instant::now(), SESSION_TTL);
+                let done =
+                    parked.take_if(|p| p.reply.is_closed() || p.since.elapsed() >= ROOM_WAIT);
+                if let Some(p) = done {
+                    reply_later(&rtt, p.reply, Err(p.refused));
+                }
+            }
+            Job::Relief(planner) => relief = Some(planner),
+            #[cfg(test)]
+            Job::PretendShort(need) => sessions.pretend_short.push(need),
             Job::Swap { held: new, done } => {
                 // Layers that moved between the parts of the trunk, or to another
                 // device, count as other layers: their caches are where they were.
@@ -1823,6 +1973,7 @@ async fn work(
                         );
                     }
                 }
+                let had_gpu = sessions.uses_gpu();
                 let had_gpu_memory = sessions.gpu_memory.is_some();
                 sessions.set_on_gpu(new.gpu_parts());
                 if had_gpu_memory && sessions.gpu_memory.is_none() {
@@ -1833,6 +1984,11 @@ async fn work(
                 }
                 *shared.write().unwrap_or_else(PoisonError::into_inner) = new.clone();
                 held = new;
+                // What the weights that left the GPU took goes back to the driver
+                // before whoever asked for the swap reads its memory.
+                if other_layers && had_gpu {
+                    iamule_model::cuda::trim_memory_pool();
+                }
                 let _ = done.send(());
             }
             Job::SetCacheMemory(set) => {
@@ -1897,45 +2053,93 @@ async fn work(
                 status_due = publish_caches(&sessions, cache_memory, &peers);
             }
             Job::Stage { request, reply } => {
-                let (held, remote) = (held.clone(), remote.clone());
-                let mut lent = sessions.lend();
-                let done = tokio::task::spawn_blocking(move || {
-                    // Alone on the GPU if its trunk starts there (`computing_on`).
-                    let device = held
-                        .trunk
-                        .first()
-                        .map_or(Device::Cpu, |s| s.device().clone());
-                    let out = iamule_model::computing_on(&device, || {
-                        run(
-                            &held,
-                            &held.model,
-                            &mut lent,
-                            request,
-                            &*remote,
-                            cache_memory,
-                        )
-                    });
-                    (out, lent)
-                })
-                .await;
-                let result = match done {
-                    Ok((result, back)) => {
-                        sessions = back;
-                        result.map_err(|e| format!("{e:#}"))
+                match compute(&held, &remote, &mut sessions, request, cache_memory).await {
+                    Ran::Done(result) => {
+                        reply_later(&rtt, reply, result.map_err(|e| format!("{e:#}")));
                     }
-                    // `run` catches the computation's panics; one anywhere
-                    // else takes every session with it, and their clients
-                    // start over.
-                    Err(e) => Err(format!("the request failed: {e}")),
-                };
-                reply_later(&rtt, reply, result);
+                    Ran::Short(request, mut need, refused) => match &relief {
+                        Some(planner)
+                            if parked.is_none() && {
+                                asks += 1;
+                                need.ask = asks;
+                                need.in_turn = sessions.status(cache_memory).in_turn;
+                                planner.send(need).is_ok()
+                            } =>
+                        {
+                            parked = Some(Parked {
+                                ask: asks,
+                                request,
+                                reply,
+                                refused,
+                                since: Instant::now(),
+                            });
+                        }
+                        _ => reply_later(&rtt, reply, Err(refused)),
+                    },
+                }
                 // After the reply, and not on every call: the status is for
                 // people, who can wait a second.
                 if Instant::now() >= status_due {
                     status_due = publish_caches(&sessions, cache_memory, &peers);
                 }
             }
+            Job::Relieved(ask, made) => {
+                let waited = parked.take_if(|p| p.ask == ask);
+                let Some(p) = waited.filter(|p| !p.reply.is_closed()) else {
+                    continue;
+                };
+                let result = if made {
+                    let request = *p.request;
+                    let ran = compute(&held, &remote, &mut sessions, request, cache_memory).await;
+                    // Still short, it is refused: a call waits only once.
+                    ran.result().map_err(|e| format!("{e:#}"))
+                } else {
+                    Err(p.refused)
+                };
+                reply_later(&rtt, p.reply, result);
+                status_due = publish_caches(&sessions, cache_memory, &peers);
+            }
         }
+    }
+}
+
+/// Runs one stage call on a blocking thread, the sessions lent to it meanwhile.
+async fn compute(
+    held: &Arc<Held>,
+    remote: &Arc<dyn ExpertCompute + Send + Sync>,
+    sessions: &mut Sessions,
+    request: StageRequest,
+    cache_memory: Option<u64>,
+) -> Ran {
+    let (held, remote) = (held.clone(), remote.clone());
+    let mut lent = sessions.lend();
+    let done = tokio::task::spawn_blocking(move || {
+        // Alone on the GPU if its trunk starts there (`computing_on`).
+        let device = held
+            .trunk
+            .first()
+            .map_or(Device::Cpu, |s| s.device().clone());
+        let out = iamule_model::computing_on(&device, || {
+            run(
+                &held,
+                &held.model,
+                &mut lent,
+                request,
+                &*remote,
+                cache_memory,
+            )
+        });
+        (out, lent)
+    })
+    .await;
+    match done {
+        Ok((ran, back)) => {
+            *sessions = back;
+            ran
+        }
+        // `run` catches the computation's panics; one anywhere else takes
+        // every session with it, and their clients start over.
+        Err(e) => Ran::Done(Err(anyhow!("the request failed: {e}"))),
     }
 }
 
@@ -1967,6 +2171,24 @@ fn reply_later<T: Send + 'static>(rtt: &InjectedRtt, reply: oneshot::Sender<T>, 
     });
 }
 
+/// How a stage call ended.
+enum Ran {
+    Done(Result<Activations>),
+    /// Refused for the GPU's cache memory, with what it would need there: handed
+    /// back whole so it can wait for the planner.
+    Short(Box<StageRequest>, CacheNeed, String),
+}
+
+impl Ran {
+    fn result(self) -> Result<Activations> {
+        match self {
+            Ran::Done(result) => result,
+            Ran::Short(_, _, refused) => Err(anyhow!(refused)),
+        }
+    }
+}
+
+/// Runs `request` on `held`, or hands it back if the GPU has no room for its turn.
 fn run(
     held: &Held,
     model: &str,
@@ -1974,7 +2196,36 @@ fn run(
     request: StageRequest,
     remote: &dyn ExpertCompute,
     cache_memory: Option<u64>,
-) -> Result<Activations> {
+) -> Ran {
+    let started = Instant::now();
+    let admitted = admit_call(held, model, sessions, &request, cache_memory, started);
+    match admitted {
+        Ok(Admitted::Yes(parts, commitment)) => Ran::Done(compute_call(
+            held, sessions, request, remote, parts, commitment, started,
+        )),
+        Ok(Admitted::Short(need, refused)) => Ran::Short(Box::new(request), need, refused),
+        Err(e) => Ran::Done(Err(e)),
+    }
+}
+
+/// What admitting a call came to.
+enum Admitted {
+    /// Its parts, and the room to keep for its turn.
+    Yes(Vec<Part>, Option<Commitment>),
+    /// No room on the GPU, and what it would need there.
+    Short(CacheNeed, String),
+}
+
+/// Checks that `request` can be served and makes room for it: nothing is computed,
+/// and a refused call leaves its session as it was, and starts none.
+fn admit_call(
+    held: &Held,
+    model: &str,
+    sessions: &mut Sessions,
+    request: &StageRequest,
+    cache_memory: Option<u64>,
+    started: Instant,
+) -> Result<Admitted> {
     // A client that expects other layers (or another model) heard of what this
     // node held before: its answer would be hidden states of the wrong layers.
     if held.trunk.is_empty() && held.disk.is_empty() {
@@ -1995,17 +2246,6 @@ fn run(
             request.model
         ));
     };
-    let with_extra;
-    let remote = if held.extra.bytes() == 0 {
-        remote
-    } else {
-        with_extra = LocalFirst {
-            bank: &held.extra,
-            remote,
-        };
-        &with_extra
-    };
-    let started = Instant::now();
     // Charge the cache to the PC that asked, not to the coordinator that
     // happened to make the call on its behalf.
     let key = (request.asker, request.session, request.visit);
@@ -2037,10 +2277,7 @@ fn run(
             asked.start
         );
     }
-    let first = held.trunk.first().map_or(&Device::Cpu, Stage::device);
-    let hidden = to_tensor(request.hidden, first)?;
-    // Admitted before anything is computed or touched: a refused call leaves
-    // the session as it was, and starts none.
+    check_activations(&request.hidden)?;
     let call = Call {
         key,
         offset,
@@ -2050,9 +2287,49 @@ fn run(
         gpu_per_position: held.gpu_cache_bytes_per_position(&parts),
         max_positions: held.max_positions(),
     };
-    let commitment = sessions
-        .admit(&call, cache_memory, started)
-        .map_err(|refused| anyhow!("{refused}"))?;
+    #[cfg(test)]
+    if call.until > 0
+        && let Some(need) = sessions.pretend_short.pop()
+    {
+        let refused = Refused::Memory { needed: 1, room: 0 };
+        return Ok(Admitted::Short(need, refused.to_string()));
+    }
+    match sessions.admit(&call, cache_memory, started) {
+        Ok(commitment) => Ok(Admitted::Yes(parts, commitment)),
+        Err(refused @ Refused::Memory { .. }) => {
+            match sessions.gpu_need(&call, request.layers.clone()) {
+                Some(need) => Ok(Admitted::Short(need, refused.to_string())),
+                None => Err(anyhow!("{refused}")),
+            }
+        }
+        Err(refused) => Err(anyhow!("{refused}")),
+    }
+}
+
+/// Runs an admitted call through `parts`.
+fn compute_call(
+    held: &Held,
+    sessions: &mut Sessions,
+    request: StageRequest,
+    remote: &dyn ExpertCompute,
+    parts: Vec<Part>,
+    commitment: Option<Commitment>,
+    started: Instant,
+) -> Result<Activations> {
+    let with_extra;
+    let remote = if held.extra.bytes() == 0 {
+        remote
+    } else {
+        with_extra = LocalFirst {
+            bank: &held.extra,
+            remote,
+        };
+        &with_extra
+    };
+    let key = (request.asker, request.session, request.visit);
+    let offset = request.offset as usize;
+    let first = held.trunk.first().map_or(&Device::Cpu, Stage::device);
+    let hidden = to_tensor(request.hidden, first)?;
     let session = sessions.session(key, || held.trunk.iter().map(Stage::new_cache).collect());
     if offset == 0 {
         session.start_over()?;
@@ -2448,6 +2725,171 @@ pub(crate) mod tests {
         // layers only left 1 750 for the caches, and that is what stays.
         assert_eq!(memory(false, 9_000).bytes(0, 0), 1_750);
         assert_eq!(memory(true, 9_000).bytes(0, 0), 0);
+    }
+
+    /// Issue #196: an announced turn too long for the GPU even with every cache gone
+    /// says what it needs there; one that fits, a call that announces nothing or a node
+    /// with another turn in progress say nothing.
+    #[test]
+    fn a_turn_too_long_for_the_gpu_says_what_it_needs_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let trunk = stage(&path, 0..TINY_LAYERS as usize, 0..TINY_EXPERTS, false);
+        let per_position = trunk.cache_bytes_per_position(0..TINY_LAYERS as usize);
+        let mut sessions = Sessions::default();
+        sessions.set_on_gpu(vec![true]);
+        let pc = PeerId::random();
+        let call = |session, until| Call {
+            key: (pc, session, 0),
+            offset: 0,
+            rows: 5,
+            until,
+            per_position,
+            gpu_per_position: per_position,
+            max_positions: 4096,
+        };
+        let positions = kv::capacity_to(0, 2_000, 4096) as u64;
+        let needs = per_position * positions;
+        let now = Instant::now();
+        let gpu = |sessions: &mut Sessions, room: u64| {
+            let set = GpuCacheMemory {
+                target: 1_000 + room,
+                own: 1_000,
+                trim: true,
+            };
+            sessions.trim_gpu(set, now);
+        };
+        assert_eq!(sessions.gpu_need(&call(1, 2_000), 0..1), None); // no GPU memory yet
+        gpu(&mut sessions, needs - 1);
+        let need = CacheNeed {
+            ask: 0,
+            asker: pc,
+            layers: 0..1,
+            positions,
+            memory: GpuCacheMemory {
+                target: 1_000 + needs - 1,
+                own: 1_000,
+                trim: true,
+            },
+            caches: 0,
+            coordinating: 0,
+            ram_per_position: 0,
+            in_turn: 0,
+        };
+        assert_eq!(sessions.gpu_need(&call(1, 2_000), 0..1), Some(need));
+        assert_eq!(sessions.gpu_need(&call(1, 0), 0..1), None);
+        gpu(&mut sessions, needs);
+        assert_eq!(sessions.gpu_need(&call(1, 2_000), 0..1), None);
+        // Another conversation has a turn in progress.
+        let commitment = sessions.admit(&call(2, 100), None, now).unwrap().unwrap();
+        sessions.session((pc, 2, 0), Vec::new);
+        sessions.commit((pc, 2, 0), commitment);
+        gpu(&mut sessions, needs - 1);
+        assert_eq!(sessions.gpu_need(&call(1, 2_000), 0..1), None);
+        assert!(sessions.gpu_need(&call(2, 2_000), 0..1).is_some());
+    }
+
+    /// A worker over a one-layer trunk, and a call of a turn it pretends to be short
+    /// of GPU memory for: the call, sent, and its answer.
+    fn short_turn(worker: &Worker, session: u64) -> oneshot::Receiver<StageResponse> {
+        worker.jobs.send(Job::PretendShort(pretended())).unwrap();
+        let mut request = request_for(0..1, session, 0, hidden(2, session));
+        request.until = 64;
+        let (reply, answer) = oneshot::channel();
+        worker.jobs.send(Job::Stage { request, reply }).unwrap();
+        answer
+    }
+
+    fn pretended() -> CacheNeed {
+        CacheNeed {
+            ask: 0,
+            asker: PeerId::from_bytes(&[0, 2, 1, 1]).unwrap(),
+            layers: 0..1,
+            positions: 9_000,
+            memory: GpuCacheMemory::default(),
+            caches: 0,
+            coordinating: 0,
+            ram_per_position: 0,
+            in_turn: 0,
+        }
+    }
+
+    fn one_layer_worker(dir: &tempfile::TempDir) -> Worker {
+        let path = tiny_file(dir);
+        Worker::spawn(Held::trunk(stage(&path, 0..1, 0..TINY_EXPERTS, false)))
+    }
+
+    /// Issue #196: with a planner listening, the refused turn waits; told that room was
+    /// made it runs, told it was not it is refused in the node's usual words. A second
+    /// short turn does not wait behind it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_short_of_gpu_memory_waits_for_the_planner() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = one_layer_worker(&dir);
+        let (planner, mut asked) = mpsc::unbounded_channel();
+        worker.jobs.send(Job::Relief(planner)).unwrap();
+        for made in [true, false] {
+            let mut answer = short_turn(&worker, u64::from(made));
+            let need = asked.recv().await.unwrap();
+            assert_eq!(need.positions, pretended().positions);
+            assert!(answer.try_recv().is_err(), "it waits");
+            let second = short_turn(&worker, 7);
+            assert!(is_no_room_memory(&second.await.unwrap().unwrap_err()));
+            worker.jobs.send(Job::Relieved(need.ask, made)).unwrap();
+            let answer = answer.await.unwrap();
+            assert_eq!(answer.is_ok(), made);
+            assert!(made || is_no_room_memory(&answer.unwrap_err()));
+        }
+        assert!(asked.try_recv().is_err());
+    }
+
+    /// Issue #196: a turn still short after room was made is refused, not parked again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_still_short_after_relief_is_refused_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = one_layer_worker(&dir);
+        let (planner, mut asked) = mpsc::unbounded_channel();
+        worker.jobs.send(Job::Relief(planner)).unwrap();
+        // Two needs queued: the retry pops the second one.
+        worker.jobs.send(Job::PretendShort(pretended())).unwrap();
+        let answer = short_turn(&worker, 1);
+        let ask = asked.recv().await.unwrap().ask;
+        worker.jobs.send(Job::Relieved(ask, true)).unwrap();
+        assert!(is_no_room_memory(&answer.await.unwrap().unwrap_err()));
+        assert!(asked.try_recv().is_err(), "no second ask");
+    }
+
+    /// Issue #196: without a planner (fixed layers) the turn is refused at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_without_a_planner_refuses_the_turn_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = one_layer_worker(&dir);
+        let answer = short_turn(&worker, 1);
+        assert!(is_no_room_memory(&answer.await.unwrap().unwrap_err()));
+    }
+
+    /// Issue #196: a parked call whose client left, or older than `ROOM_WAIT` at an
+    /// `Expire`, is dropped or refused, and the next short turn can wait in its place.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_parked_turn_does_not_wait_for_ever() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = one_layer_worker(&dir);
+        let (planner, mut asked) = mpsc::unbounded_channel();
+        worker.jobs.send(Job::Relief(planner)).unwrap();
+        let gone = short_turn(&worker, 1);
+        assert!(asked.recv().await.is_some());
+        drop(gone);
+        worker.jobs.send(Job::Expire).unwrap();
+        let answer = short_turn(&worker, 2);
+        let late = asked.recv().await.unwrap().ask;
+        // The answer to the call that left says nothing about this one.
+        worker.jobs.send(Job::Relieved(late - 1, true)).unwrap();
+        tokio::time::sleep(ROOM_WAIT).await;
+        worker.jobs.send(Job::Expire).unwrap();
+        assert!(is_no_room_memory(&answer.await.unwrap().unwrap_err()));
+        // A late answer of the planner finds nothing to run.
+        worker.jobs.send(Job::Relieved(late, true)).unwrap();
+        assert_eq!(worker.caches().await.conversations, 0);
     }
 
     #[test]
@@ -2882,6 +3324,7 @@ pub(crate) mod tests {
                 &self.experts,
                 Some(self.memory),
             )
+            .result()
             .map(drop)
             .map_err(|e| format!("{e:#}"))
         }
@@ -3220,6 +3663,7 @@ pub(crate) mod tests {
                 &NoExperts,
                 Some(memory),
             )
+            .result()
             .map(drop)
             .map_err(|e| format!("{e:#}"))
         };
@@ -3789,6 +4233,7 @@ pub(crate) mod tests {
                     remote,
                     None,
                 )
+                .result()
             })
             .unwrap()
         }
@@ -3933,6 +4378,7 @@ pub(crate) mod tests {
             let mut request = call(layers, session, 0, 3);
             request.asker = pc;
             run(&held, TINY, &mut sessions, request, &NoExperts, memory)
+                .result()
                 .map(drop)
                 .map_err(|e| format!("{e:#}"))
         };
@@ -4012,7 +4458,9 @@ pub(crate) mod tests {
         for (asker, seed) in [(a, 1), (b, 2)] {
             let mut request = request(7, 0, hidden(3, seed));
             request.asker = asker;
-            run(&held, TINY, &mut sessions, request, &NoExperts, None).unwrap();
+            run(&held, TINY, &mut sessions, request, &NoExperts, None)
+                .result()
+                .unwrap();
         }
         assert_eq!(sessions.status(None).conversations, 2);
     }
@@ -4079,6 +4527,7 @@ pub(crate) mod tests {
             let mut request = call(layers, session, 0, 3);
             request.asker = pc;
             run(&held, TINY, &mut sessions, request, &NoExperts, memory)
+                .result()
                 .map(drop)
                 .map_err(|e| format!("{e:#}"))
         };
@@ -4706,7 +5155,9 @@ pub(crate) mod tests {
         let mut call = |session, offset: u32, n, seed| {
             let mut request = request(session, offset, hidden(n, seed));
             request.asker = peer;
-            run(&trunk, TINY, &mut sessions, request, &remote, None).map_err(|e| format!("{e:#}"))
+            run(&trunk, TINY, &mut sessions, request, &remote, None)
+                .result()
+                .map_err(|e| format!("{e:#}"))
         };
         call(1, 0, 3, 1).unwrap();
         call(7, 0, 3, 2).unwrap();
@@ -5620,6 +6071,7 @@ pub(crate) mod tests {
                     let mut request = request(1, offset, hidden(n, seed));
                     request.asker = client;
                     run(&trunk, TINY, &mut sessions, request, &remote, None)
+                        .result()
                         .map_err(|e| format!("{e:#}"))
                 };
                 let first = call(0, 5, 1);
@@ -5665,7 +6117,9 @@ pub(crate) mod tests {
             for (offset, n, seed) in [(0, 5, 1), (5, 1, 2), (6, 1, 3), (7, 3, 4)] {
                 let mut request = request(1, offset, hidden(n, seed));
                 request.asker = peer;
-                let got = run(&trunk, TINY, &mut sessions, request, &remote, None).unwrap();
+                let got = run(&trunk, TINY, &mut sessions, request, &remote, None)
+                    .result()
+                    .unwrap();
                 let input = to_tensor(hidden(n, seed), &Device::Cpu).unwrap();
                 let want = whole
                     .forward(&input, offset as usize, &mut cache, &NoExperts)
