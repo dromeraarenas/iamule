@@ -1338,7 +1338,14 @@ impl ModelParts {
                 let verifier_session = new_session();
                 let (model, peers) = (&self.finder.model, &self.finder.peers);
                 let cooling = self.avoid.clone();
-                crate::audit::Audit::maybe_new(&chain_hops, model, peers, cooling, verifier_session)
+                crate::audit::Audit::maybe_new(
+                    &chain_hops,
+                    model,
+                    peers,
+                    cooling,
+                    verifier_session,
+                    stages.ledger().clone(),
+                )
             })
             .flatten();
         let target = RemoteTarget {

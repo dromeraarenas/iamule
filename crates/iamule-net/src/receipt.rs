@@ -257,6 +257,19 @@ mod tests {
     }
 
     #[test]
+    fn receipts_between_other_peers_change_nothing_here() {
+        let (asker, me, other) = (key(), key().public().to_peer_id(), key());
+        let from = asker.public().to_peer_id();
+        let ledger = Ledger::default();
+        let frame = |to, total| sign(&asker, &receipt(to, total)).unwrap();
+        // One made out to another peer, and one to this node without work before it.
+        let theirs = frame(other.public().to_peer_id(), 1_000_000);
+        assert!(judge(from, me, &theirs, &ledger).is_err());
+        assert!(judge(from, me, &frame(me, 1_000_000), &ledger).is_err());
+        assert!(ledger.accounts().is_empty());
+    }
+
+    #[test]
     fn the_server_only_takes_receipts_signed_by_the_sender_and_made_out_to_it() {
         let (asker, me, other) = (key(), key().public().to_peer_id(), key());
         let from = asker.public().to_peer_id();

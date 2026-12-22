@@ -587,6 +587,31 @@ async fn a_failed_call_is_not_counted_and_a_receipt_needs_work() {
 }
 
 #[tokio::test]
+async fn an_answer_of_another_shape_earns_no_credit() {
+    let ((a, mut a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/tcp/0").await;
+    tokio::spawn(async move {
+        // Nothing, the wrong number of rows, rows without width.
+        let shapes = [(0, 0, 0), (1, 2, 2), (2, 0, 0)];
+        let mut shapes = shapes.into_iter();
+        while let Some(event) = a_events.recv().await {
+            if let NetEvent::StageRequest { reply, .. } = event {
+                let (rows, cols, len) = shapes.next().unwrap();
+                let _ = reply.send(Ok(Activations {
+                    rows,
+                    cols,
+                    data: vec![0.0; len],
+                    compute_micros: 0,
+                }));
+            }
+        }
+    });
+    for offset in 0..3 {
+        b.forward(a.peer_id(), request(offset)).await.unwrap();
+    }
+    assert_eq!(b.ledger().account(&a.peer_id()).received, 0);
+}
+
+#[tokio::test]
 async fn a_receipt_to_a_peer_that_is_not_there_fails_without_losing_the_work() {
     let ((a, a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/udp/0/quic-v1").await;
     serve_doubling_stage(a_events, b.peer_id());

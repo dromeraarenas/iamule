@@ -3496,6 +3496,28 @@ pub(crate) mod tests {
     /// Only the work a PC did for this node counts: not what this node did for
     /// it, however much it signs for.
     #[test]
+    fn a_ring_of_peers_gains_no_priority() {
+        let honest = PeerId::random();
+        let ledger = ledger_crediting(honest, admission::FIRST_STEP);
+        let ring = [(); 3].map(|_| PeerId::random());
+        // What they claim to owe each other never reaches this ledger; what they
+        // take here and sign for does, and counts for nothing.
+        for peer in ring {
+            ledger.serve(peer, 1_000 * admission::FIRST_STEP);
+            ledger.confirm(peer, 1_000 * admission::FIRST_STEP).unwrap();
+        }
+        let sessions = Sessions::default().with_ledger(ledger);
+        assert_eq!(sessions.weight_of(&honest), 2);
+        let mut fair = crate::backlog::Fair::default();
+        for peer in ring {
+            assert_eq!(sessions.weight_of(&peer), 1);
+            fair.push(Some(peer), peer);
+        }
+        fair.push(Some(honest), honest);
+        assert_eq!(fair.pop(|p| sessions.weight_of(p)), Some(honest));
+    }
+
+    #[test]
     fn a_peer_this_node_signed_receipts_for_weighs_more() {
         let (gave, took) = (PeerId::random(), PeerId::random());
         let ledger = ledger_crediting(gave, admission::FIRST_STEP);

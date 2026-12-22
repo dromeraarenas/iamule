@@ -315,6 +315,14 @@ fn layer_tokens(request: &StageRequest) -> u64 {
         * u64::from(request.hidden.rows)
 }
 
+/// Whether `answer` is the work of `rows` hidden states: as many rows, each
+/// with a width, and the data to match. Anything else earns its sender nothing.
+fn is_the_work(rows: u32, answer: &Activations) -> bool {
+    answer.rows == rows
+        && (rows == 0 || answer.cols > 0)
+        && answer.data.len() as u64 == u64::from(rows) * u64::from(answer.cols)
+}
+
 /// Cheap to clone; the node stops when every handle and the event receiver are gone.
 #[derive(Clone)]
 pub struct NodeHandle {
@@ -333,7 +341,7 @@ impl NodeHandle {
 
     /// Runs `request` on the stage served by `peer` and returns its output.
     pub async fn forward(&self, peer: PeerId, request: StageRequest) -> Result<Activations> {
-        let units = layer_tokens(&request);
+        let (units, rows) = (layer_tokens(&request), request.hidden.rows);
         let (reply, response) = oneshot::channel();
         self.commands
             .send(Command::Forward {
@@ -346,7 +354,7 @@ impl NodeHandle {
             .await
             .map_err(|_| anyhow!("node stopped"))?
             .map_err(|said| protocol::stage_failed(peer, said))?;
-        if peer != self.peer_id {
+        if peer != self.peer_id && is_the_work(rows, &answer) {
             self.ledger.receive(peer, units);
         }
         Ok(answer)

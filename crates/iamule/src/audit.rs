@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, bail};
-use iamule_net::{Activations, PeerId, StageRequest};
+use iamule_net::{Activations, Ledger, PeerId, StageRequest};
 use tracing::warn;
 
 use crate::chain::{Cooling, LeftOut, UNKNOWN_RTT};
@@ -28,6 +28,8 @@ pub struct Audit {
     verifier: PeerId,
     session: u64,
     cooling: Cooling,
+    /// Where the hop and the verifier lose credit on a mismatch.
+    ledger: Ledger,
     on: bool,
     /// Whether a mismatch was already reported and the hop cooled.
     caught: bool,
@@ -43,6 +45,7 @@ impl Audit {
         peers: &Arc<Mutex<PeerTable>>,
         cooling: Cooling,
         session: u64,
+        ledger: Ledger,
     ) -> Option<Self> {
         let candidates = auditable_hops(chain, model, peers, &cooling);
         let (index, verifiers) = &candidates[random_index(candidates.len())?];
@@ -53,6 +56,7 @@ impl Audit {
             verifier,
             session,
             cooling,
+            ledger,
             on: true,
             caught: false,
         })
@@ -68,8 +72,9 @@ impl Audit {
     }
 
     /// Makes the audited hop's `request` through `send`, and the same one to
-    /// the verifier. If the answers differ, the hop is cooled and the
-    /// verifier's answer is used. A verifier that fails or answers nonsense
+    /// the verifier. If the answers differ, the hop is cooled, the
+    /// verifier's answer is used and, once, both lose half of their credit:
+    /// there is no telling which of the two lied. A verifier that fails or answers nonsense
     /// turns the audit off, without blame.
     pub async fn check<F, Fut>(&mut self, request: StageRequest, mut send: F) -> Result<Activations>
     where
@@ -109,6 +114,8 @@ impl Audit {
                     self.caught = true;
                     warn!(%hop, %verifier, "audit found a mismatch: {reason}; cooling the hop and using the verifier");
                     self.cooling.cool(hop);
+                    self.ledger.forfeit(hop);
+                    self.ledger.forfeit(verifier);
                 }
                 Ok(verified)
             }
@@ -296,6 +303,7 @@ mod tests {
             verifier,
             session: 99,
             cooling,
+            ledger: Ledger::default(),
             on: true,
             caught: false,
         }
@@ -338,7 +346,7 @@ mod tests {
         let cooling = Cooling::default();
         cooling.cool(cold);
 
-        let audit = Audit::maybe_new(&chain, "m", &table, cooling, 7).unwrap();
+        let audit = Audit::maybe_new(&chain, "m", &table, cooling, 7, Ledger::default()).unwrap();
         assert_eq!(audit.index(), 0);
         assert_eq!(audit.hop, hop_id);
         assert_eq!(audit.verifier, eligible);
@@ -350,12 +358,13 @@ mod tests {
         let chain = [hop(hop_id, 0..4, false)];
         let table = Arc::new(Mutex::new(PeerTable::new()));
         connect(&table, hop_id, MS(20), served("m", 0..4, true));
-        assert!(Audit::maybe_new(&chain, "m", &table, Cooling::default(), 7).is_none());
+        let audit = |cooling| Audit::maybe_new(&chain, "m", &table, cooling, 7, Ledger::default());
+        assert!(audit(Cooling::default()).is_none());
 
         connect(&table, verifier, MS(20), served("m", 0..4, true));
         let cooling = Cooling::default();
         cooling.cool(hop_id);
-        assert!(Audit::maybe_new(&chain, "m", &table, cooling, 7).is_none());
+        assert!(audit(cooling).is_none());
     }
 
     #[test]
@@ -365,7 +374,15 @@ mod tests {
         let table = Arc::new(Mutex::new(PeerTable::new()));
         connect(&table, hop_id, None, served("m", 0..4, true));
         connect(&table, verifier, MS(30), served("m", 0..4, true));
-        let audit = Audit::maybe_new(&chain, "m", &table, Cooling::default(), 7).unwrap();
+        let audit = Audit::maybe_new(
+            &chain,
+            "m",
+            &table,
+            Cooling::default(),
+            7,
+            Ledger::default(),
+        )
+        .unwrap();
         assert_eq!(audit.verifier, verifier);
     }
 
@@ -377,7 +394,15 @@ mod tests {
         let table = Arc::new(Mutex::new(PeerTable::new()));
         connect(&table, twice, MS(20), served("m", 0..4, true));
         connect(&table, verifier, MS(20), served("m", 2..4, true));
-        let audit = Audit::maybe_new(&chain, "m", &table, Cooling::default(), 7).unwrap();
+        let audit = Audit::maybe_new(
+            &chain,
+            "m",
+            &table,
+            Cooling::default(),
+            7,
+            Ledger::default(),
+        )
+        .unwrap();
         assert_eq!(audit.index(), 1);
         assert_eq!(audit.verifier, verifier);
     }
@@ -522,6 +547,49 @@ mod tests {
         assert_eq!(got.data, vec![1.0, 2.0, 3.0, 4.0]);
         assert!(!cooling.contains(&hop_id));
         assert!(!audit.is_on());
+    }
+
+    /// A ledger where each of `peers` has run 100 layer-tokens for this node, all signed.
+    fn credited(peers: [PeerId; 2]) -> Ledger {
+        let ledger = Ledger::default();
+        for peer in peers {
+            ledger.receive(peer, 100);
+            ledger.receipted(peer, 100);
+        }
+        ledger
+    }
+
+    #[tokio::test]
+    async fn a_mismatch_halves_the_credit_of_hop_and_verifier() {
+        let [hop_id, verifier] = [(); 2].map(|_| PeerId::random());
+        let ledger = credited([hop_id, verifier]);
+        let mut audit = audit(hop_id, verifier, Cooling::default());
+        audit.ledger = ledger.clone();
+        // The mismatch is paid for once, however many calls repeat it.
+        for _ in 0..2 {
+            check_with(
+                &mut audit,
+                Ok(act(&[1.0, 2.0, 3.0, 9.0])),
+                Ok(act(&[1.0, 2.0, 3.0, 4.0])),
+            )
+            .await;
+        }
+        for peer in [hop_id, verifier] {
+            assert_eq!(ledger.account(&peer).receipted, 50);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_verifier_costs_nobody_credit() {
+        let [hop_id, verifier] = [(); 2].map(|_| PeerId::random());
+        let ledger = credited([hop_id, verifier]);
+        let mut audit = audit(hop_id, verifier, Cooling::default());
+        audit.ledger = ledger.clone();
+        let says = act(&[1.0, 2.0, 3.0, 4.0]);
+        check_with(&mut audit, Ok(says), Err("connection closed")).await;
+        for peer in [hop_id, verifier] {
+            assert_eq!(ledger.account(&peer).receipted, 100);
+        }
     }
 
     #[tokio::test]

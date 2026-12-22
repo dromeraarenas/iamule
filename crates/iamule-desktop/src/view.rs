@@ -953,7 +953,7 @@ pub fn credits_view(status: &Status) -> Vec<(String, String)> {
         (
             tr("Priority"),
             tr(
-                "Who has done more work for this node goes first here: ×2 from 100,000 layer-tokens, ×3 from 1,000,000, ×4 from 10,000,000. One call in four still goes in turn, and the extra weight never takes from another PC what it holds within half of the cache memory.",
+                "Who has done more work for this node goes first here: ×2 from 100,000 layer-tokens, ×3 from 1,000,000, ×4 from 10,000,000. One call in four still goes in turn, and the extra weight never takes from another PC what it holds within half of the cache memory. Credits count only at the node that signed them.",
             ),
         ),
     ];
@@ -1514,7 +1514,11 @@ mod tests {
         let rows = credits_view(&status);
         let rule = &rows.iter().find(|(name, _)| *name == tr("Priority"));
         let rule = &rule.expect("a row explains the priority").1;
-        assert!(rule.contains("×4"), "{rule}");
+        // The whole rule, which ends saying where the credits count.
+        let text = tr(
+            "Who has done more work for this node goes first here: ×2 from 100,000 layer-tokens, ×3 from 1,000,000, ×4 from 10,000,000. One call in four still goes in turn, and the extra weight never takes from another PC what it holds within half of the cache memory. Credits count only at the node that signed them.",
+        );
+        assert_eq!(*rule, text);
         let peer = &rows.last().unwrap().1;
         let line = tr("given {} · received {} · confirmed {} · priority here ×{} · there ×{}");
         assert_eq!(*peer, fill(&line, &[&"1", &"2", &"0", &3, &1]));

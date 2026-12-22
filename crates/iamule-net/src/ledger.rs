@@ -49,7 +49,7 @@ pub enum Refused {
     NotNew,
 }
 
-/// Peers the ledger keeps: beyond it the ones with the least work give way, so
+/// Peers the ledger keeps: beyond it the ones that gave the least give way, so
 /// identities made up in bulk cannot make it grow without limit.
 const MAX_PEERS: usize = 4096;
 
@@ -61,10 +61,12 @@ struct Inner {
 }
 
 impl Inner {
-    /// Drops the peer with the least work, served and received together.
+    /// Drops the peer that gave this node the least and, among those that gave
+    /// the same, took the least: one that only takes never pushes out one that
+    /// gave.
     fn evict_quietest(&mut self) {
         let quietest = (self.accounts.iter())
-            .min_by_key(|(_, a)| a.served.saturating_add(a.received))
+            .min_by_key(|(_, a)| (a.received, a.served))
             .map(|(peer, _)| *peer);
         if let Some(peer) = quietest {
             self.accounts.remove(&peer);
@@ -104,6 +106,19 @@ impl Ledger {
         }
         apply(inner.accounts.entry(peer).or_default(), units);
         inner.dirty = true;
+    }
+
+    /// Halves what `peer` has earned here, for an answer of its that did not
+    /// stand up to another node's: both what it ran for this node and what this
+    /// node signed for, which is what its priority comes from. A peer with no
+    /// account gets none.
+    pub fn forfeit(&self, peer: PeerId) {
+        let mut inner = lock(&self.0);
+        if let Some(account) = inner.accounts.get_mut(&peer) {
+            account.received /= 2;
+            account.receipted /= 2;
+            inner.dirty = true;
+        }
     }
 
     /// Takes the receipt of `peer`, which says it received `total` layer-tokens
@@ -327,6 +342,52 @@ mod tests {
         }
         assert_eq!(ledger.accounts().len(), MAX_PEERS);
         assert_eq!(ledger.account(&busy).served, 1_000_000);
+    }
+
+    #[test]
+    fn forfeiting_halves_what_a_peer_earned_here() {
+        let (ledger, a) = (Ledger::default(), peer());
+        ledger.receive(a, 200);
+        ledger.receipted(a, 100);
+        ledger.serve(a, 40);
+        ledger.forfeit(a);
+        let account = ledger.account(&a);
+        assert_eq!((account.received, account.receipted), (100, 50));
+        assert_eq!(account.served, 40, "what this node did is not touched");
+        ledger.forfeit(peer());
+        assert_eq!(ledger.accounts().len(), 1, "no account is opened");
+    }
+
+    #[test]
+    fn a_forfeit_never_leaves_more_receipted_than_received() {
+        let (ledger, a) = (Ledger::default(), peer());
+        ledger.receive(a, 3);
+        ledger.receipted(a, 3);
+        for _ in 0..3 {
+            ledger.forfeit(a);
+            let account = ledger.account(&a);
+            assert!(account.receipted <= account.received, "{account:?}");
+        }
+    }
+
+    #[test]
+    fn a_peer_that_gave_work_outlives_those_that_only_took() {
+        let ledger = Ledger::default();
+        let gave = peer();
+        ledger.receive(gave, 1);
+        for _ in 0..MAX_PEERS + 10 {
+            ledger.serve(peer(), 1_000);
+        }
+        assert_eq!(ledger.accounts().len(), MAX_PEERS);
+        assert_eq!(ledger.account(&gave).received, 1);
+    }
+
+    #[test]
+    fn signing_for_what_it_took_gives_a_peer_no_credit_here() {
+        let (ledger, a) = (Ledger::default(), peer());
+        ledger.serve(a, 1_000_000);
+        ledger.confirm(a, 1_000_000).unwrap();
+        assert_eq!(ledger.account(&a).receipted, 0);
     }
 
     #[test]

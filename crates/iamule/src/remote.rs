@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use iamule_model::{CHUNK, GreedyLm, HiddenDraft, LOOKUP_MAX, MtpDraft, Stage, computing_on};
 use iamule_net::{
-    Activations, NodeHandle, PeerId, StageFailed, StageRequest, is_cache_lost, is_no_room_memory,
-    is_no_room_quota, node_said,
+    Activations, Ledger, NodeHandle, PeerId, StageFailed, StageRequest, is_cache_lost,
+    is_no_room_memory, is_no_room_quota, node_said,
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
@@ -331,6 +331,11 @@ impl Stages {
             own: Some(jobs.downgrade()),
             whole: None,
         }
+    }
+
+    /// What the node these calls go out from and each peer have done for each other.
+    pub(crate) fn ledger(&self) -> &Ledger {
+        self.node.ledger()
     }
 
     /// The same, its node's own whole turns going to `whole`.
