@@ -17,8 +17,8 @@ use iamule_model::{
     TensorSource, kv,
 };
 use iamule_net::{
-    Activations, CACHE_LOST, ExpertRequest, ExpertResponse, Holdings, NetEvent, NodeHandle, PeerId,
-    StageRequest, StageResponse, is_cache_lost,
+    Activations, CACHE_LOST, ExpertRequest, ExpertResponse, Holdings, Ledger, NetEvent, NodeHandle,
+    PeerId, StageRequest, StageResponse, is_cache_lost,
 };
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -244,6 +244,8 @@ pub struct Sessions {
     /// RAM and on the GPU, whose memory no question uses goes before any cache of
     /// a session.
     coordinating: Arc<Loads>,
+    /// The node's ledger: what each PC weighs here (`weight_of`).
+    ledger: Ledger,
     /// Tests run their GPU layers on the CPU, so no turn is ever short there: each
     /// of the next announced calls is refused as if it needed one of these
     /// (`Job::PretendShort`).
@@ -277,6 +279,19 @@ impl Sessions {
         }
     }
 
+    /// The same, weighing each PC by what `ledger` says it has done for this node.
+    pub(crate) fn with_ledger(mut self, ledger: Ledger) -> Self {
+        self.ledger = ledger;
+        self
+    }
+
+    /// How much `pc` weighs here: by the work it did for this node, as this node
+    /// signed receipts for it (`admission::weight`). What `pc` signed for proves
+    /// nothing: signing costs nothing.
+    fn weight_of(&self, pc: &PeerId) -> u32 {
+        admission::weight(self.ledger.account(pc).receipted)
+    }
+
     /// Hands every session over (to a blocking thread), leaving none here but
     /// the same settings and the same coordinator's memory: if they never come
     /// back (a panic), the node still counts what its coordinator holds.
@@ -287,6 +302,7 @@ impl Sessions {
             gpu_memory: self.gpu_memory,
             gpu_read: self.gpu_read,
             coordinating: self.coordinating.clone(),
+            ledger: self.ledger.clone(),
             ..Self::default()
         };
         std::mem::replace(self, left)
@@ -493,12 +509,14 @@ impl Sessions {
             gpu: kept_gpu + call.gpu_per_position * grown,
         };
         let then = |memory| self.split(commitment.bytes, commitment.gpu, memory);
+        let weight = self.weight_of(&call.key.0);
         let mut go = Vec::new();
         for (memory, limit) in [(Memory::Ram, cache_memory), (Memory::Gpu, self.gpu_memory)] {
             let ask = Ask {
                 key: call.key,
                 extra: then(memory).saturating_sub(session.map_or(0, |s| self.bytes_in(s, memory))),
                 announced,
+                weight,
             };
             // Most calls need nothing more (a decoding step inside the room its
             // cache reserved): no need to describe every session to the policy.
@@ -644,6 +662,7 @@ impl Sessions {
                 bytes: self.bytes_in(s, memory),
                 last_use: s.use_,
                 committed: s.commitment.map(|c| self.split(c.bytes, c.gpu, memory)),
+                weight: self.weight_of(&key.0),
             })
             .collect()
     }
@@ -1747,7 +1766,8 @@ pub(crate) async fn run_node_with_jobs(
     let stage_backlog = Backlog::default();
     let counters = Arc::new(Counters::default());
     lock(&peers).set_counters(counters.clone());
-    lock(&peers).set_ledger(node.ledger().clone());
+    let ledger = node.ledger().clone();
+    lock(&peers).set_ledger(ledger.clone());
     let pieces = PieceLane::new(
         match &measure {
             Measure::Fixed(_) => Vec::new(),
@@ -1788,7 +1808,16 @@ pub(crate) async fn run_node_with_jobs(
         true => coordinator.loads(),
         false => Arc::default(),
     };
-    tokio::spawn(work(held, shared, remote, queue, rtt, peers.clone(), loads));
+    tokio::spawn(work(
+        held,
+        shared,
+        remote,
+        queue,
+        rtt,
+        peers.clone(),
+        loads,
+        ledger,
+    ));
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     let mut expire = tokio::time::interval(EXPIRE_EVERY);
     loop {
@@ -1901,6 +1930,7 @@ fn stage_job(
 
 /// The node's work loop: runs the stage calls one at a time, and keeps the caches
 /// within the cache memory, beside what its coordinator loaded (`loads`).
+#[allow(clippy::too_many_arguments)]
 async fn work(
     mut held: Arc<Held>,
     shared: Shared,
@@ -1909,10 +1939,11 @@ async fn work(
     rtt: InjectedRtt,
     peers: Arc<Mutex<PeerTable>>,
     loads: Arc<Loads>,
+    ledger: Ledger,
 ) {
     // Owned by this loop and lent to one request at a time: requests run
     // one after another, and nothing is left poisoned if one panics.
-    let mut sessions = Sessions::beside(loads);
+    let mut sessions = Sessions::beside(loads).with_ledger(ledger);
     // Not measured yet: everything fits.
     let mut cache_memory: Option<u64> = None;
     let mut status_due = Instant::now();
@@ -1932,7 +1963,7 @@ async fn work(
             };
             waiting.push(peer, job);
         }
-        let job = match waiting.pop() {
+        let job = match waiting.pop(|pc| sessions.weight_of(pc)) {
             Some(job) => job,
             None => match queue.recv().await {
                 Some(job) => job,
@@ -3030,6 +3061,7 @@ pub(crate) mod tests {
                 Arc::new(AtomicU64::new(0)),
                 peers.clone(),
                 Arc::default(),
+                Ledger::default(),
             ));
             Self {
                 jobs,
@@ -3451,6 +3483,76 @@ pub(crate) mod tests {
             (sessions.on_gpu, sessions.gpu_memory),
             (vec![true, false], Some(5))
         );
+    }
+
+    /// A ledger where `pc` ran `units` layer-tokens for this node, receipted.
+    fn ledger_crediting(pc: PeerId, units: u64) -> Ledger {
+        let ledger = Ledger::default();
+        ledger.receive(pc, units);
+        ledger.receipted(pc, units);
+        ledger
+    }
+
+    /// Only the work a PC did for this node counts: not what this node did for
+    /// it, however much it signs for.
+    #[test]
+    fn a_peer_this_node_signed_receipts_for_weighs_more() {
+        let (gave, took) = (PeerId::random(), PeerId::random());
+        let ledger = ledger_crediting(gave, admission::FIRST_STEP);
+        ledger.serve(took, 10 * admission::FIRST_STEP);
+        ledger.confirm(took, 10 * admission::FIRST_STEP).unwrap();
+        let sessions = Sessions::default().with_ledger(ledger);
+        assert_eq!(sessions.weight_of(&gave), 2);
+        assert_eq!(sessions.weight_of(&took), 1);
+    }
+
+    #[test]
+    fn lent_sessions_keep_the_ledger() {
+        let pc = PeerId::random();
+        let mut sessions =
+            Sessions::default().with_ledger(ledger_crediting(pc, admission::FIRST_STEP));
+        let lent = sessions.lend();
+        assert_eq!((lent.weight_of(&pc), sessions.weight_of(&pc)), (2, 2));
+    }
+
+    #[test]
+    fn a_pc_with_credits_keeps_its_idle_cache_when_a_new_one_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = stage(
+            &tiny_file(&dir),
+            0..TINY_LAYERS as usize,
+            0..TINY_EXPERTS,
+            false,
+        );
+        let (known, other, new) = (
+            (PeerId::random(), 1, 0),
+            (PeerId::random(), 2, 0),
+            (PeerId::random(), 3, 0),
+        );
+        let mut sessions =
+            Sessions::default().with_ledger(ledger_crediting(known.0, admission::FIRST_STEP));
+        // The PC with credits is the idlest.
+        for key in [known, other] {
+            let hidden = rows(5, TINY_HIDDEN, 1).unsqueeze(0).unwrap();
+            let mut cache = stage.new_cache();
+            stage.forward(&hidden, 0, &mut cache, &NoExperts).unwrap();
+            sessions.session(key, || vec![cache]);
+        }
+        let held = sessions.map[&known].bytes();
+        let call = Call {
+            key: new,
+            offset: 0,
+            rows: 5,
+            until: 0,
+            per_position: 1,
+            gpu_per_position: 0,
+            max_positions: 4096,
+        };
+        sessions
+            .admit(&call, Some(2 * held), Instant::now())
+            .unwrap();
+        assert!(sessions.map.contains_key(&known));
+        assert!(!sessions.map.contains_key(&other));
     }
 
     #[test]

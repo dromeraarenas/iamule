@@ -524,7 +524,7 @@ fn node_file(status_file: &Path) -> Option<serde_json::Value> {
 }
 
 const CREDITS_FORMULA: &str = "1 crédito = 1 capa × 1 token que este nodo ejecutó para otro par";
-const CREDITS_NOTE: &str = "contabilidad por par; los recibos firmados confirman parte de lo dado; sin economía ni crédito canjeable";
+const CREDITS_NOTE: &str = "contabilidad por par; los recibos firmados confirman parte de lo dado; quien más ha aportado a este nodo pasa antes en él; sin economía ni crédito canjeable";
 
 /// What this node has given to and received from the network, in layer-tokens
 /// (one layer over one position of a call), per its ledger. Without a running
@@ -546,6 +546,11 @@ pub struct Credits {
     pub note: &'static str,
 }
 
+/// The weight of a peer nobody says anything about: one with no history.
+fn no_priority() -> u32 {
+    1
+}
+
 /// One peer's account: its id only, as the peers list shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreditPeer {
@@ -553,6 +558,12 @@ pub struct CreditPeer {
     pub given: u64,
     pub confirmed: u64,
     pub received: u64,
+    /// What it weighs in this node's queue and cache (`admission::weight`).
+    #[serde(default = "no_priority")]
+    pub priority_here: u32,
+    /// What this node likely weighs there, by what that peer signed for.
+    #[serde(default = "no_priority")]
+    pub priority_there: u32,
 }
 
 impl Credits {
@@ -560,6 +571,12 @@ impl Credits {
     fn of_node(json: Option<&serde_json::Value>) -> Self {
         let ledger = json.and_then(|json| json.get("ledger"));
         let figure = |key: &str| ledger?.get(key)?.as_u64();
+        let priority = |peer: &serde_json::Value, key: &str| {
+            let weight = peer.get(key).and_then(serde_json::Value::as_u64);
+            weight
+                .and_then(|w| u32::try_from(w).ok())
+                .unwrap_or_else(no_priority)
+        };
         let peers = ledger
             .and_then(|ledger| ledger.get("peers")?.as_array())
             .into_iter()
@@ -570,6 +587,8 @@ impl Credits {
                     given: p.get("served")?.as_u64()?,
                     confirmed: p.get("confirmed")?.as_u64()?,
                     received: p.get("received")?.as_u64()?,
+                    priority_here: priority(p, "priority_here"),
+                    priority_there: priority(p, "priority_there"),
                 })
             })
             .collect();
@@ -2499,7 +2518,9 @@ mod tests {
             "ledger": {
                 "served": 120, "confirmed": 80, "received": 30,
                 "peers": [
-                    { "peer": "12D3KooWa", "served": 120, "confirmed": 80, "received": 0 },
+                    { "peer": "12D3KooWa", "served": 120, "confirmed": 80, "received": 0,
+                      "priority_here": 3, "priority_there": 2 },
+                    { "peer": "12D3KooWb", "served": 1, "confirmed": 0, "received": 0 },
                     { "peer": "broken" },
                 ],
             },
@@ -2511,12 +2532,25 @@ mod tests {
         );
         assert_eq!(
             credits.peers,
-            [CreditPeer {
-                peer: "12D3KooWa".into(),
-                given: 120,
-                confirmed: 80,
-                received: 0
-            }]
+            [
+                CreditPeer {
+                    peer: "12D3KooWa".into(),
+                    given: 120,
+                    confirmed: 80,
+                    received: 0,
+                    priority_here: 3,
+                    priority_there: 2,
+                },
+                // A node that says nothing about priority has nobody ahead.
+                CreditPeer {
+                    peer: "12D3KooWb".into(),
+                    given: 1,
+                    confirmed: 0,
+                    received: 0,
+                    priority_here: 1,
+                    priority_there: 1,
+                }
+            ]
         );
         assert!(credits.note.contains("sin economía"));
         // A status file from a node without a ledger says nothing.

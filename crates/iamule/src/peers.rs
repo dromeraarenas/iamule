@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tracing::info;
 
+use crate::admission;
 use crate::choose;
 use crate::ladder::{LADDER_MARGIN, LADDER_UP_MARGIN, Ladder, Offer, offer_bytes};
 use crate::memory::{RESERVED_CONVERSATIONS, RESERVED_TOKENS};
@@ -988,6 +989,10 @@ fn ledger_json(ledger: &Ledger) -> Value {
             "served": a.served,
             "confirmed": a.confirmed,
             "received": a.received,
+            // Its weight here, and likely ours there: what it signed for is
+            // what it was given.
+            "priority_here": admission::weight(a.receipted),
+            "priority_there": admission::weight(a.confirmed),
         })).collect::<Vec<_>>(),
     })
 }
@@ -1173,10 +1178,33 @@ mod tests {
 
     use super::*;
     use crate::node::tests::hear;
+
     use iamule_net::{AminoState, OFFER_UNIT};
     use serde_json::json;
 
     use crate::models::ModelId;
+
+    #[test]
+    fn the_status_lists_the_priority_of_each_peer() {
+        let ledger = Ledger::default();
+        let (gave, took) = (PeerId::random(), PeerId::random());
+        ledger.receive(gave, admission::FIRST_STEP);
+        ledger.receipted(gave, admission::FIRST_STEP);
+        ledger.serve(took, 10 * admission::FIRST_STEP);
+        ledger.confirm(took, 10 * admission::FIRST_STEP).unwrap();
+        let json = ledger_json(&ledger);
+        let priority = |peer: PeerId| {
+            let peers = json["peers"].as_array().unwrap();
+            let entry = peers.iter().find(|p| p["peer"] == peer.to_string());
+            let entry = entry.unwrap();
+            (
+                entry["priority_here"].as_u64(),
+                entry["priority_there"].as_u64(),
+            )
+        };
+        assert_eq!(priority(gave), (Some(2), Some(1)));
+        assert_eq!(priority(took), (Some(1), Some(3)));
+    }
 
     /// `n` GB of RAM, in the units an offer counts.
     fn gb(n: u64) -> u32 {

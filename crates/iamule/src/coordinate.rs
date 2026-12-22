@@ -63,9 +63,11 @@ const QUESTIONS: usize = 16;
 /// The same for one PC.
 const QUESTIONS_PER_PC: usize = 4;
 
-/// Of the [`TURNS`], the most `pc` has at once: its share, as of a node's cache memory.
-fn turns_of(pc: PeerId) -> usize {
-    admission::share(pc, TURNS as u64) as usize
+/// Of the [`TURNS`], the most `pc` has at once: the share of a PC with no history,
+/// as of a node's cache memory. Credits do not count here: a chat question comes
+/// under the client's ephemeral identity, which has none.
+fn turns_of(_pc: PeerId) -> usize {
+    admission::share(1, TURNS as u64) as usize
 }
 
 /// Where a coordinator gets the parts of a model, and puts them.

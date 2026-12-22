@@ -950,6 +950,12 @@ pub fn credits_view(status: &Status) -> Vec<(String, String)> {
         ),
         (tr("Credits received"), count_text(credits.received)),
         (tr("Formula"), credits.formula.clone()),
+        (
+            tr("Priority"),
+            tr(
+                "Who has done more work for this node goes first here: ×2 from 100,000 layer-tokens, ×3 from 1,000,000, ×4 from 10,000,000. One call in four still goes in turn, and the extra weight never takes from another PC what it holds within half of the cache memory.",
+            ),
+        ),
     ];
     rows.extend(contribution_rows(&status.contribution));
     rows.extend(credits.peers.iter().take(PEERS_SHOWN).map(|p| {
@@ -957,8 +963,14 @@ pub fn credits_view(status: &Status) -> Vec<(String, String)> {
         (
             short_peer(&p.peer),
             fill(
-                &tr("given {} · received {} · confirmed {}"),
-                &[&figures[0], &figures[1], &figures[2]],
+                &tr("given {} · received {} · confirmed {} · priority here ×{} · there ×{}"),
+                &[
+                    &figures[0],
+                    &figures[1],
+                    &figures[2],
+                    &p.priority_here,
+                    &p.priority_there,
+                ],
             ),
         )
     }));
@@ -1486,6 +1498,26 @@ mod tests {
     fn downloads_fixture() -> Downloads {
         serde_json::from_str(include_str!("../tests/fixtures/downloads.json"))
             .expect("the fixture is what the API serializes")
+    }
+
+    #[test]
+    fn the_credits_screen_explains_the_priority() {
+        let mut status = fixture();
+        status.credits.peers = vec![crate::status::CreditPeer {
+            peer: "12D3KooWa".into(),
+            given: 1,
+            confirmed: 0,
+            received: 2,
+            priority_here: 3,
+            priority_there: 1,
+        }];
+        let rows = credits_view(&status);
+        let rule = &rows.iter().find(|(name, _)| *name == tr("Priority"));
+        let rule = &rule.expect("a row explains the priority").1;
+        assert!(rule.contains("×4"), "{rule}");
+        let peer = &rows.last().unwrap().1;
+        let line = tr("given {} · received {} · confirmed {} · priority here ×{} · there ×{}");
+        assert_eq!(*peer, fill(&line, &[&"1", &"2", &"0", &3, &1]));
     }
 
     #[test]
