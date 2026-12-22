@@ -1292,6 +1292,21 @@ fn run(
             let _ = orders.send(Order::Revoke(id.to_string()));
         }
     });
+    window.on_agent_rename({
+        let orders = orders_tx.clone();
+        move |id, name| {
+            let _ = orders.send(Order::Rename {
+                id: id.to_string(),
+                name: name.to_string(),
+            });
+        }
+    });
+    window.on_agent_delete({
+        let orders = orders_tx.clone();
+        move |id| {
+            let _ = orders.send(Order::DeleteAgent(id.to_string()));
+        }
+    });
     let model_order = |make: fn(String) -> Order| {
         let orders = orders_tx.clone();
         move |id: slint::SharedString| {

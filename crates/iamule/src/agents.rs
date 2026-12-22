@@ -109,6 +109,21 @@ struct Book {
     require_key: bool,
     #[serde(default)]
     agents: Vec<Agent>,
+    /// Ids of deleted agents: never given again, so a new agent with the same
+    /// name does not inherit the activity recorded under the old one.
+    #[serde(default)]
+    retired: Vec<String>,
+}
+
+impl Book {
+    /// Whether an agent with access other than `except` has a name with this slug.
+    fn taken(&self, base: &str, except: Option<&str>) -> bool {
+        self.agents.iter().any(|agent| {
+            !agent.revoked
+                && Some(agent.id.as_str()) != except
+                && slug(&agent.name).as_deref() == Some(base)
+        })
+    }
 }
 
 pub struct Agents {
@@ -138,7 +153,7 @@ impl Agents {
                 );
                 let closed = Book {
                     require_key: true,
-                    agents: Vec::new(),
+                    ..Book::default()
                 };
                 (closed, true)
             }
@@ -213,11 +228,7 @@ impl Agents {
         }
         let base = slug(name).ok_or(CreateError::BadName)?;
         let mut book = self.book();
-        if book
-            .agents
-            .iter()
-            .any(|agent| agent.id == base && !agent.revoked)
-        {
+        if book.taken(&base, None) {
             return Err(CreateError::Duplicate);
         }
         let id = (1..)
@@ -228,7 +239,9 @@ impl Agents {
                     format!("{base}-{n}")
                 }
             })
-            .find(|id| book.agents.iter().all(|agent| agent.id != *id))
+            .find(|id| {
+                book.agents.iter().all(|agent| agent.id != *id) && !book.retired.contains(id)
+            })
             .expect("an unused id exists");
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).map_err(|e| CreateError::Io(e.to_string()))?;
@@ -254,19 +267,58 @@ impl Agents {
         self.change(id, |agent| agent.revoked = true)
     }
 
+    /// Removes the agent and its key from the book, so its name can be used again
+    /// (its id is not: see [`Book::retired`]). `false`: there is no such agent.
+    pub fn delete(&self, id: &str) -> Result<bool> {
+        let mut book = self.book();
+        let Some(at) = book.agents.iter().position(|agent| agent.id == id) else {
+            return Ok(false);
+        };
+        let removed = book.agents.remove(at);
+        book.retired.push(removed.id.clone());
+        if let Err(e) = self.save(&book) {
+            // Not saved: it must not hold until the next restart.
+            book.retired.pop();
+            book.agents.insert(at, removed);
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// Renames an agent; its id and key stay. `Ok(false)`: there is no such agent.
+    /// The name is checked like a new one, and must differ from that of every other
+    /// agent that still has access.
+    pub fn rename(&self, id: &str, name: &str) -> Result<bool, CreateError> {
+        let name = name.trim();
+        if name.chars().count() > MAX_NAME {
+            return Err(CreateError::BadName);
+        }
+        let base = slug(name).ok_or(CreateError::BadName)?;
+        let mut book = self.book();
+        if book.taken(&base, Some(id)) {
+            return Err(CreateError::Duplicate);
+        }
+        self.change_in(&mut book, id, |agent| agent.name = name.to_string())
+            .map_err(|e| CreateError::Io(format!("{e:#}")))
+    }
+
     /// Fixes the model of an agent (`None` = Auto). `false`: there is no such agent.
     pub fn set_model(&self, id: &str, model: Option<String>) -> Result<bool> {
         self.change(id, |agent| agent.model = model)
     }
 
     fn change(&self, id: &str, edit: impl FnOnce(&mut Agent)) -> Result<bool> {
-        let mut book = self.book();
+        self.change_in(&mut self.book(), id, edit)
+    }
+
+    /// [`Self::change`] on a book already locked, for a change that reads it first.
+    fn change_in(&self, book: &mut Book, id: &str, edit: impl FnOnce(&mut Agent)) -> Result<bool> {
         let Some(agent) = book.agents.iter_mut().find(|agent| agent.id == id) else {
             return Ok(false);
         };
         let before = agent.clone();
         edit(agent);
-        if let Err(e) = self.save(&book) {
+        if let Err(e) = self.save(book) {
             // Not saved: it must not hold until the next restart.
             if let Some(agent) = book.agents.iter_mut().find(|agent| agent.id == id) {
                 *agent = before;
@@ -458,6 +510,78 @@ mod tests {
         assert_eq!(second.id, "opencode-2");
         assert!(second.key.starts_with("iam-opencode-2-"));
         assert_eq!(book.identify(Some(&bearer(&first))), Err(Denied::Revoked));
+    }
+
+    #[test]
+    fn a_deleted_agent_is_gone_and_its_name_can_be_reused_but_not_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(&dir);
+        let first = book.create("OpenCode").unwrap();
+        assert!(book.delete(&first.id).unwrap());
+        assert!(book.list().is_empty());
+        assert_eq!(
+            book.identify(Some(&bearer(&first))),
+            Err(Denied::UnknownKey)
+        );
+        assert!(!book.delete(&first.id).unwrap(), "already gone");
+        // A new id: the activity recorded under the old one is not the new agent's.
+        let second = book.create("OpenCode").unwrap();
+        assert_eq!(second.id, "opencode-2");
+        assert_ne!(second.key, first.key);
+        // It stays deleted, and its id retired, after a restart.
+        assert!(book.delete(&second.id).unwrap());
+        let again = Agents::load(dir.path().join("identity.agents"));
+        assert!(again.list().is_empty());
+        assert_eq!(again.create("OpenCode").unwrap().id, "opencode-3");
+    }
+
+    #[test]
+    fn two_agents_with_access_never_share_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(&dir);
+        // A renamed agent keeps its id: its new name is taken, its old one is free.
+        let first = book.create("OpenCode").unwrap();
+        assert_eq!(book.rename(&first.id, "Work PC"), Ok(true));
+        assert_eq!(book.create("work pc").err(), Some(CreateError::Duplicate));
+        let second = book.create("OpenCode").unwrap();
+        assert_eq!(second.id, "opencode-2");
+        // The one that took the name of a revoked agent holds it too.
+        assert!(book.revoke(&second.id).unwrap());
+        let third = book.create("OpenCode").unwrap();
+        assert_eq!(third.id, "opencode-3");
+        assert_eq!(book.create("OpenCode").err(), Some(CreateError::Duplicate));
+        // The name of an agent without access can be taken by renaming, not that
+        // of one with access, whatever the id it was created with.
+        assert_eq!(book.rename(&third.id, "Third"), Ok(true));
+        assert_eq!(book.rename(&first.id, "opencode"), Ok(true));
+        assert_eq!(
+            book.rename(&third.id, "Open-Code"),
+            Ok(true),
+            "another slug"
+        );
+        assert_eq!(
+            book.rename(&third.id, "OPENCODE"),
+            Err(CreateError::Duplicate)
+        );
+    }
+
+    #[test]
+    fn renaming_keeps_the_id_and_key_and_refuses_bad_or_taken_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = book(&dir);
+        let first = book.create("OpenCode").unwrap();
+        book.create("Other").unwrap();
+        assert_eq!(book.rename(&first.id, "  Work PC "), Ok(true));
+        let renamed = &book.list()[0];
+        assert_eq!(
+            (renamed.id.as_str(), renamed.name.as_str()),
+            ("opencode", "Work PC")
+        );
+        assert_eq!(renamed.key, first.key);
+        assert_eq!(book.rename(&first.id, "  "), Err(CreateError::BadName));
+        assert_eq!(book.rename(&first.id, "other"), Err(CreateError::Duplicate));
+        assert_eq!(book.rename(&first.id, "WORK pc"), Ok(true), "its own name");
+        assert_eq!(book.rename("nobody", "x"), Ok(false));
     }
 
     #[test]

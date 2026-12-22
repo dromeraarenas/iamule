@@ -362,7 +362,8 @@ mod tests {
     fn startup_refusals_are_loading_and_real_failures_are_not() {
         for why in [
             "the API is still starting; try again shortly",
-            "no-room-memory: the turn needs 943718400 bytes of cache and this node can free 0",
+            "no-room-memory: the turn needs 943718400 bytes of cache and this node can free 0; \
+             ask for fewer response tokens (max_tokens) or a shorter prompt",
             "this PC has 1.2 GiB free, and coordinating qwen3-4b takes 2.5 GiB or more",
             "no node is connected yet: start `iamule` on a machine that runs qwen3-4b",
             "the API did not answer",

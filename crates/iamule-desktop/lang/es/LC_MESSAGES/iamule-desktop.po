@@ -87,6 +87,21 @@ msgstr "Su clave dejará de funcionar. El agente sigue en la lista como «Sin ac
 msgid "Confirm remove access"
 msgstr "Confirmar quitar acceso"
 
+msgid "Rename"
+msgstr "Renombrar"
+
+msgid "Delete {}?"
+msgstr "¿Borrar a {}?"
+
+msgid "Its key will be removed and the agent will leave the list. Its past activity stays in the totals."
+msgstr "Se quitará su clave y el agente saldrá de la lista. Su actividad pasada sigue en los totales."
+
+msgid "Confirm delete agent"
+msgstr "Confirmar borrar agente"
+
+msgid "Rename agent"
+msgstr "Renombrar agente"
+
 msgid "Set up OpenCode"
 msgstr "Configurar OpenCode"
 

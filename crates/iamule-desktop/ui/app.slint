@@ -131,6 +131,8 @@ export component AppWindow inherits Window {
     callback agent-create(string);
     callback agent-model-chosen(string, string);
     callback agent-revoke(string);
+    callback agent-rename(string, string);
+    callback agent-delete(string);
     callback config-kind-chosen(int);
     callback opencode-configure();
 
@@ -315,6 +317,12 @@ export component AppWindow inherits Window {
                     }
                     agent-revoke(id) => {
                         root.agent-revoke(id);
+                    }
+                    agent-rename(id, name) => {
+                        root.agent-rename(id, name);
+                    }
+                    agent-delete(id) => {
+                        root.agent-delete(id);
                     }
                     config-kind-chosen(kind) => {
                         root.config-kind-chosen(kind);

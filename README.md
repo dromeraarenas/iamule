@@ -93,7 +93,7 @@ Every client needs the same three values:
 
 `auto` lets the network choose the best model it can run; a fixed id asks for that one. An agent created in the app can also be given a fixed model (*Modelo* in its page), which wins over what the client asks for.
 
-**What *+ Agente* does.** It creates an agent with a key of its own: its requests are listed in its page, and *Quitar acceso* (remove access) revokes the key. The agent's page shows the address, the key and the model, and *Copiar configuración* (copy configuration) copies them in three formats: *OpenCode* (the JSON below), *Continue* (the YAML below) and *Genérico* (generic: the three values as text). *Configurar OpenCode por mí* (set up OpenCode for me) writes the OpenCode JSON into OpenCode's global configuration (`$XDG_CONFIG_HOME/opencode/opencode.json`, else `~/.config/opencode/opencode.json`): it adds the `iamule` provider and keeps everything else, makes IAMule the default model only if there was none, keeps a copy of the original file as `opencode.json.iamule.bak` and writes nothing if the file is not plain JSON (comments, or an `opencode.jsonc` beside it).
+**What *+ Agente* does.** It creates an agent with a key of its own: its requests are listed in its page, *Quitar acceso* (remove access) revokes the key (the agent stays in the list as «Sin acceso»), *Renombrar* (rename) changes its name (the key stays) and *Borrar* (delete) removes the agent and its key from the list, with confirmation, so its name can be used again (its past requests stay in the totals). The agent's page shows the address, the key and the model, and *Copiar configuración* (copy configuration) copies them in three formats: *OpenCode* (the JSON below), *Continue* (the YAML below) and *Genérico* (generic: the three values as text). *Configurar OpenCode por mí* (set up OpenCode for me) writes the OpenCode JSON into OpenCode's global configuration (`$XDG_CONFIG_HOME/opencode/opencode.json`, else `~/.config/opencode/opencode.json`): it adds the `iamule` provider and keeps everything else, makes IAMule the default model only if there was none, keeps a copy of the original file as `opencode.json.iamule.bak` and writes nothing if the file is not plain JSON (comments, or an `opencode.jsonc` beside it).
 
 #### Clients
 
@@ -144,9 +144,12 @@ models:
     apiKey: iam-continue-…
     roles: [chat, edit, apply]
     capabilities: [tool_use]
+    defaultCompletionOptions:
+      contextLength: 32768
+      maxTokens: 1024
 ```
 
-`capabilities: [tool_use]` lets Continue's *Agent* mode offer its tools to a model it does not know.
+`capabilities: [tool_use]` lets Continue's *Agent* mode offer its tools to a model it does not know; `maxTokens` stops Continue from asking for 4096 answer tokens by default, whose cache, added to *Agent* mode's long prompt, does not fit in an 8 GB GPU (the node answers `no-room-memory`).
 
 <p align="center"><img src="docs/img/clients/continue.png" width="640" alt="Continue in VS Code answering with IAMule Auto"></p>
 

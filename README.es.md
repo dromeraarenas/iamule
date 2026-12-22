@@ -93,7 +93,7 @@ Todos los clientes necesitan los mismos tres valores:
 
 `auto` deja que la red elija el mejor modelo que puede ejecutar; un id fijo pide ese. A un agente creado en la app también se le puede dar un modelo fijo (*Modelo* en su página), que manda sobre lo que pida el cliente.
 
-**Qué hace *+ Agente*.** Crea un agente con su propia clave: sus peticiones aparecen en su página y *Quitar acceso* revoca la clave. La página del agente muestra la dirección, la clave y el modelo, y *Copiar configuración* los copia en tres formatos: *OpenCode* (el JSON de abajo), *Continue* (el YAML de abajo) y *Genérico* (los tres valores como texto). *Configurar OpenCode por mí* escribe el JSON de OpenCode en la configuración global de OpenCode (`$XDG_CONFIG_HOME/opencode/opencode.json`, si no `~/.config/opencode/opencode.json`): añade el proveedor `iamule` y conserva todo lo demás, hace de IAMule el modelo por defecto solo si no había ninguno, guarda una copia del fichero original como `opencode.json.iamule.bak` y no escribe nada si el fichero no es JSON simple (comentarios, o un `opencode.jsonc` al lado).
+**Qué hace *+ Agente*.** Crea un agente con su propia clave: sus peticiones aparecen en su página, *Quitar acceso* revoca la clave (el agente sigue en la lista como «Sin acceso»), *Renombrar* cambia su nombre (la clave no cambia) y *Borrar* quita el agente y su clave de la lista, con confirmación, de modo que su nombre se puede volver a usar (sus peticiones pasadas siguen en los totales). La página del agente muestra la dirección, la clave y el modelo, y *Copiar configuración* los copia en tres formatos: *OpenCode* (el JSON de abajo), *Continue* (el YAML de abajo) y *Genérico* (los tres valores como texto). *Configurar OpenCode por mí* escribe el JSON de OpenCode en la configuración global de OpenCode (`$XDG_CONFIG_HOME/opencode/opencode.json`, si no `~/.config/opencode/opencode.json`): añade el proveedor `iamule` y conserva todo lo demás, hace de IAMule el modelo por defecto solo si no había ninguno, guarda una copia del fichero original como `opencode.json.iamule.bak` y no escribe nada si el fichero no es JSON simple (comentarios, o un `opencode.jsonc` al lado).
 
 #### Clientes
 
@@ -144,9 +144,12 @@ models:
     apiKey: iam-continue-…
     roles: [chat, edit, apply]
     capabilities: [tool_use]
+    defaultCompletionOptions:
+      contextLength: 32768
+      maxTokens: 1024
 ```
 
-`capabilities: [tool_use]` permite que el modo *Agent* de Continue ofrezca sus herramientas a un modelo que no conoce.
+`capabilities: [tool_use]` permite que el modo *Agent* de Continue ofrezca sus herramientas a un modelo que no conoce; `maxTokens` evita que Continue pida 4096 tokens de respuesta por defecto, cuya caché, sumada al prompt largo del modo *Agent*, no cabe en una GPU de 8 GB (el nodo responde `no-room-memory`).
 
 <p align="center"><img src="docs/img/clients/continue.png" width="640" alt="Continue en VS Code respondiendo con IAMule Auto"></p>
 
