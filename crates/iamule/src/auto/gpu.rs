@@ -11,6 +11,7 @@ use iamule_net::{Holdings, Tramo};
 use super::{Change, Situation, apart, with_disk};
 use crate::choose;
 use crate::memory::{self, Adjust, Footprint, Hysteresis, Meter, Unreadable};
+use crate::node::CacheNeed;
 
 /// The GPU an automatic node may put its first layers on (design 5.3): where they run,
 /// and its memory (`memory::Gpu`; a test's numbers in tests, where `device` is the CPU).
@@ -103,6 +104,29 @@ impl Placement {
         on_gpu(self) != on_gpu(before)
     }
 
+    /// How many layers run on the GPU.
+    pub fn gpu_layers(&self) -> u32 {
+        (self.gpu.len() + self.gpu_trunk.len()) as u32
+    }
+
+    /// The same with its last `layers` GPU layers on the CPU: first those whose
+    /// experts are in RAM, then those with experts. An indivisible trunk of `layout`
+    /// is all or nothing: lent from, it runs whole on the CPU.
+    pub fn lending(&self, layout: &Layout, layers: u32) -> Self {
+        let layers = if layers > 0 && layout.is_loop() {
+            self.gpu_layers()
+        } else {
+            layers.min(self.gpu_layers())
+        };
+        let on_gpu_end = self.cpu.start - layers;
+        let experts_end = self.gpu.end.min(on_gpu_end);
+        Self {
+            gpu: self.gpu.start..experts_end,
+            gpu_trunk: experts_end..on_gpu_end,
+            cpu: on_gpu_end..self.cpu.end,
+        }
+    }
+
     /// The piece bytes the layers on the GPU take of `h`: their trunk pieces and
     /// the experts of those that have them there.
     pub fn gpu_bytes(&self, layout: &Layout, h: &Holdings) -> u64 {
@@ -185,6 +209,24 @@ pub(super) fn combine(ram: Adjust, on_gpu: Adjust, target: u64, due: bool) -> Co
     }
 }
 
+/// The fewest of the last GPU layers that must go to the RAM for `need` to fit:
+/// `per_layer[i]` the cache bytes one position takes in GPU layer `i` (in order),
+/// `freed(k)` the real bytes the last `k` layers give back there. `per_layer.len()`
+/// when only a trunk wholly in RAM fits; 0 when it fits as it is.
+pub(super) fn layers_to_ram(
+    need: &CacheNeed,
+    per_layer: &[u64],
+    freed: impl Fn(u32) -> u64,
+) -> u32 {
+    let layers = per_layer.len() as u32;
+    (0..layers)
+        .find(|&k| {
+            let kept: u64 = per_layer[..(layers - k) as usize].iter().sum();
+            need.positions.saturating_mul(kept) <= need.room_after(freed(k))
+        })
+        .unwrap_or(layers)
+}
+
 /// What to do when the GPU's room shrank (to `s.gpu`) while the RAM holds still, its
 /// target now `target` (design 5.3): the layers that leave the GPU go to the RAM if
 /// they fit there next to what it holds and its caches, and nothing changes but where
@@ -222,6 +264,10 @@ pub(super) struct GpuMemory {
     pub room: u64,
     /// The bytes the caches on the GPU took, as the work loop last said.
     pub caches: u64,
+    /// The most layers that may run on the GPU while the last ones are lent to the
+    /// caches of a long turn (issue #196): the room changing meanwhile moves no layer
+    /// those caches took. `None` while no conversation needs them.
+    pub layer_cap: Option<u32>,
 }
 
 impl GpuMemory {
@@ -235,6 +281,7 @@ impl GpuMemory {
             unreadable: Unreadable::default(),
             room: 0,
             caches: 0,
+            layer_cap: None,
         }
     }
 
@@ -244,6 +291,25 @@ impl GpuMemory {
         let runs_there = !self.dense_only
             || ModelConfig::from_metadata(&layout.metadata).is_ok_and(|c| c.fits_ggml_trunk());
         if runs_there { self.room } else { 0 }
+    }
+
+    /// Where the trunk of `h` runs: its first layers that fit in the room, up to
+    /// `layer_cap`. An indivisible trunk capped below itself runs whole on the CPU.
+    pub fn placement(&self, layout: &Layout, h: &Holdings) -> Placement {
+        let fits = Placement::of(layout, h, self.room_for(layout));
+        match self.layer_cap {
+            Some(cap) => fits.lending(layout, fits.gpu_layers().saturating_sub(cap)),
+            None => fits,
+        }
+    }
+
+    /// The piece bytes of `h` or more the GPU may take. While layers are lent to the
+    /// caches, only what the layers on it take: there is no room to grow into.
+    pub fn room_to_fill(&self, layout: &Layout, h: &Holdings) -> u64 {
+        match self.layer_cap {
+            Some(_) => self.placement(layout, h).gpu_bytes(layout, h),
+            None => self.room_for(layout),
+        }
     }
 
     /// Free memory of the GPU and what the node takes there, `held` piece bytes on it;
@@ -269,5 +335,109 @@ impl GpuMemory {
         let weights = (self.target(read) as f64 * (1.0 - memory::CACHE_RESERVE)) as u64;
         let own = read.1.saturating_sub(self.caches);
         self.footprint.room(weights, own, held)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use candle_core::quantized::gguf_file;
+    use iamule_net::PeerId;
+
+    use super::*;
+    use crate::node::{Call, GpuCacheMemory, Sessions};
+    use std::time::Instant;
+
+    fn placed(gpu: Range<u32>, gpu_trunk: Range<u32>, cpu: Range<u32>) -> Placement {
+        Placement {
+            gpu,
+            gpu_trunk,
+            cpu,
+        }
+    }
+
+    #[test]
+    fn lending_moves_the_last_gpu_layers_to_the_cpu() {
+        let bytes = iamule_model::testing::tiny_dense_gguf_of(4);
+        let content = gguf_file::Content::read(&mut std::io::Cursor::new(&bytes)).unwrap();
+        let layout = Layout::from_headers(&[content]).unwrap();
+        let all = placed(0..0, 0..36, 36..36);
+        assert_eq!(all.lending(&layout, 0), all);
+        assert_eq!(all.lending(&layout, 5), placed(0..0, 0..31, 31..36));
+        assert_eq!(all.lending(&layout, 99), placed(0..0, 0..0, 0..36));
+        // Layers with their experts on the GPU go after those without.
+        let mixed = placed(2..6, 6..10, 10..12);
+        assert_eq!(mixed.lending(&layout, 3), placed(2..6, 6..7, 7..12));
+        assert_eq!(mixed.lending(&layout, 6), placed(2..4, 4..4, 4..12));
+        assert_eq!(mixed.gpu_layers(), 8);
+    }
+
+    #[test]
+    fn a_turn_that_does_not_fit_moves_just_enough_layers() {
+        // 4 layers, 10 bytes of cache per position each, 100 bytes of weights each.
+        let per_layer = [10, 10, 10, 10];
+        let freed = |k: u32| 100 * u64::from(k);
+        // `room` bytes free for the turn, far from the floor: every byte freed adds one.
+        let need = |positions, room| CacheNeed {
+            ask: 0,
+            asker: PeerId::random(),
+            layers: 0..4,
+            positions,
+            memory: GpuCacheMemory {
+                target: room,
+                own: 1 << 40,
+                trim: false,
+            },
+            caches: 1 << 40,
+            coordinating: 0,
+            ram_per_position: 0,
+            in_turn: 0,
+        };
+        assert_eq!(layers_to_ram(&need(10, 400), &per_layer, freed), 0); // fits as it is
+        assert_eq!(layers_to_ram(&need(10, 399), &per_layer, freed), 1); // 300 <= 499
+        // 3000 > 100, 2000 > 200, 1000 > 300.
+        assert_eq!(layers_to_ram(&need(100, 0), &per_layer, freed), 4);
+        // 800 > 100, 600 > 200, 400 > 300, 200 <= 400.
+        assert_eq!(layers_to_ram(&need(20, 100), &per_layer, freed), 3);
+        // Layers of unequal caches: 500 > 250, 400 > 300, 300 <= 350.
+        assert_eq!(
+            layers_to_ram(&need(10, 250), &[30, 10, 10], |k| 50 * u64::from(k)),
+            2
+        );
+    }
+
+    /// Issue #196: with the GPU's cache memory on its floor (the node takes there more
+    /// than its target), the first bytes freed raise nothing: the layers chosen must
+    /// still be enough once that memory is worked out again.
+    #[test]
+    fn the_layers_moved_suffice_when_the_gpu_cache_memory_is_on_its_floor() {
+        let (target, own, weights) = (400_000, 600_000, 200_000);
+        let freed = |k: u32| weights * u64::from(k);
+        let call = |gpu_layers: u64| Call {
+            key: (PeerId::random(), 1, 0),
+            offset: 0,
+            rows: 5,
+            until: 2_000,
+            per_position: 400,
+            gpu_per_position: 100 * gpu_layers,
+            max_positions: 4096,
+        };
+        let now = Instant::now();
+        let set = |own| GpuCacheMemory {
+            target,
+            own,
+            trim: false,
+        };
+        let mut sessions = Sessions::default();
+        sessions.set_on_gpu(vec![true]);
+        sessions.trim_gpu(set(own), now);
+        let need = sessions.gpu_need(&call(4), 0..4).unwrap();
+        let layers = layers_to_ram(&need, &[100; 4], freed);
+        assert_eq!(layers, 3);
+        for (moved, fits) in [(layers - 1, false), (layers, true)] {
+            sessions.trim_gpu(set(own - freed(moved)), now);
+            let turn = call(u64::from(4 - moved));
+            let admitted = sessions.admit(&turn, Some(u64::MAX), now);
+            assert_eq!(admitted.is_ok(), fits, "{moved} layers moved");
+        }
     }
 }

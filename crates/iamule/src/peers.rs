@@ -13,12 +13,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use iamule_net::{
-    Holdings, Ledger, Link, Multiaddr, NetEvent, PeerId, Protocol, Reachability, Tramo,
+    Account, Holdings, Ledger, Link, Multiaddr, NetEvent, PeerId, Protocol, Reachability, Tramo,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tracing::info;
 
+use crate::admission;
 use crate::choose;
 use crate::ladder::{LADDER_MARGIN, LADDER_UP_MARGIN, Ladder, Offer, offer_bytes};
 use crate::memory::{RESERVED_CONVERSATIONS, RESERVED_TOKENS};
@@ -107,6 +108,8 @@ pub struct PeerTable {
     /// What this node and each peer have done for each other, published in the
     /// status JSON and saved next to the status file.
     ledger: Ledger,
+    /// The same for model pieces, in bytes.
+    piece_ledger: Ledger,
 }
 
 struct Published {
@@ -133,6 +136,7 @@ impl PeerTable {
             own_gpu_trunk: Vec::new(),
             counters: Arc::new(Counters::default()),
             ledger: Ledger::default(),
+            piece_ledger: Ledger::default(),
         }
     }
 
@@ -148,8 +152,9 @@ impl PeerTable {
         self.counters = counters;
     }
 
-    /// Shares the node's ledger with this table: it is published, and saved at the heartbeat.
-    pub fn set_ledger(&mut self, ledger: Ledger) {
+    /// Shares the node's ledgers with this table: published, and saved at the heartbeat.
+    pub fn set_ledgers(&mut self, ledger: Ledger, pieces: Ledger) {
+        self.piece_ledger = pieces;
         self.ledger = ledger;
     }
 
@@ -524,12 +529,15 @@ impl PeerTable {
                 Err(e) => tracing::debug!("could not save the nodes seen: {e:#}"),
             }
         }
-        if let Some(p) = &self.publish
-            && let Err(e) = self
-                .ledger
-                .save_if_changed(&p.file.with_extension("ledger"))
-        {
-            tracing::debug!("could not save the ledger: {e}");
+        if let Some(p) = &self.publish {
+            for (ledger, extension) in [
+                (&self.ledger, "ledger"),
+                (&self.piece_ledger, "pieces.ledger"),
+            ] {
+                if let Err(e) = ledger.save_if_changed(&p.file.with_extension(extension)) {
+                    tracing::debug!("could not save the {extension}: {e}");
+                }
+            }
         }
         self.write();
     }
@@ -621,7 +629,7 @@ impl PeerTable {
                 "bytes_shared": self.counters.bytes_shared(),
             },
             "turns_whole": self.counters.turns_whole(),
-            "ledger": ledger_json(&self.ledger),
+            "ledger": ledger_json(&self.ledger, &self.piece_ledger),
             "newer_network": self.newer_network,
             "newer_app": self.newer_app,
             // Where this node's engine computes, for the API (another process).
@@ -973,22 +981,40 @@ pub fn render_network(
 /// The most peers the status lists in its ledger: the busiest ones.
 const LEDGER_PEERS_SHOWN: usize = 50;
 
-/// The ledger for the status JSON: the totals, and each peer's account.
-fn ledger_json(ledger: &Ledger) -> Value {
+/// The ledgers for the status JSON: that of layer-tokens, with the priority of
+/// each peer, and under `pieces` that of the bytes of model pieces.
+fn ledger_json(ledger: &Ledger, pieces: &Ledger) -> Value {
+    let mut json = accounts_json(ledger, |entry, a| {
+        // Its weight here, and likely ours there: what it signed for is what it
+        // was given.
+        entry["priority_here"] = admission::weight(a.receipted).into();
+        entry["priority_there"] = admission::weight(a.confirmed).into();
+    });
+    json["pieces"] = accounts_json(pieces, |_, _| {});
+    json
+}
+
+/// The totals of `ledger`, and each peer's account with whatever `more` adds.
+fn accounts_json(ledger: &Ledger, more: impl Fn(&mut Value, &Account)) -> Value {
     let total = ledger.total();
     let mut accounts = ledger.accounts();
     accounts.sort_by_key(|(_, a)| std::cmp::Reverse(a.served.saturating_add(a.received)));
     accounts.truncate(LEDGER_PEERS_SHOWN);
-    json!({
-        "served": total.served,
-        "confirmed": total.confirmed,
-        "received": total.received,
-        "peers": accounts.iter().map(|(peer, a)| json!({
+    let peers = accounts.iter().map(|(peer, a)| {
+        let mut entry = json!({
             "peer": peer.to_string(),
             "served": a.served,
             "confirmed": a.confirmed,
             "received": a.received,
-        })).collect::<Vec<_>>(),
+        });
+        more(&mut entry, a);
+        entry
+    });
+    json!({
+        "served": total.served,
+        "confirmed": total.confirmed,
+        "received": total.received,
+        "peers": peers.collect::<Vec<_>>(),
     })
 }
 
@@ -1173,10 +1199,48 @@ mod tests {
 
     use super::*;
     use crate::node::tests::hear;
+
     use iamule_net::{AminoState, OFFER_UNIT};
     use serde_json::json;
 
     use crate::models::ModelId;
+
+    #[test]
+    fn the_status_lists_the_priority_of_each_peer() {
+        let ledger = Ledger::default();
+        let (gave, took) = (PeerId::random(), PeerId::random());
+        ledger.receive(gave, admission::FIRST_STEP);
+        ledger.receipted(gave, admission::FIRST_STEP);
+        ledger.serve(took, 10 * admission::FIRST_STEP);
+        ledger.confirm(took, 10 * admission::FIRST_STEP).unwrap();
+        let json = ledger_json(&ledger, &Ledger::default());
+        let priority = |peer: PeerId| {
+            let peers = json["peers"].as_array().unwrap();
+            let entry = peers.iter().find(|p| p["peer"] == peer.to_string());
+            let entry = entry.unwrap();
+            (
+                entry["priority_here"].as_u64(),
+                entry["priority_there"].as_u64(),
+            )
+        };
+        assert_eq!(priority(gave), (Some(2), Some(1)));
+        assert_eq!(priority(took), (Some(1), Some(3)));
+    }
+
+    #[test]
+    fn the_status_lists_the_piece_ledger() {
+        let pieces = Ledger::default();
+        let peer = PeerId::random();
+        pieces.serve(peer, 10);
+        pieces.confirm(peer, 4).unwrap();
+        pieces.receive(peer, 7);
+        let json = ledger_json(&Ledger::default(), &pieces);
+        let listed = &json["pieces"];
+        let figures = |v: &Value| ["served", "confirmed", "received"].map(|k| v[k].as_u64());
+        assert_eq!(figures(listed), [Some(10), Some(4), Some(7)]);
+        assert_eq!(listed["peers"][0]["peer"], peer.to_string());
+        assert_eq!(figures(&listed["peers"][0]), [Some(10), Some(4), Some(7)]);
+    }
 
     /// `n` GB of RAM, in the units an offer counts.
     fn gb(n: u64) -> u32 {

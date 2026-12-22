@@ -38,8 +38,8 @@ use iamule_desktop::session::ChatSession;
 use iamule_desktop::settings::{
     FolderError, clean_searxng, folder_locked, folder_notice, language_options, left_behind_notice,
     memory_notice, models_folders, read_language, read_memory_shares, restart_notice,
-    save_memory_shares, save_models_folders, shares_fixed, switch_share, with_folder_added,
-    with_folder_raised, with_folder_removed, write_language, write_theme,
+    save_memory_shares, save_models_folders, shares_fixed, switch_download, switch_share,
+    with_folder_added, with_folder_raised, with_folder_removed, write_language, write_theme,
 };
 use iamule_desktop::status::Status;
 use iamule_desktop::update::{
@@ -586,6 +586,22 @@ impl State {
             read_only,
             model.as_deref(),
         );
+        self.restarted_notice(result)
+    }
+
+    fn download(&self, on: bool, read_only: bool) -> String {
+        let model = self.model();
+        let result = switch_download(
+            &mut self.supervisor.borrow_mut(),
+            on,
+            read_only,
+            model.as_deref(),
+        );
+        self.restarted_notice(result)
+    }
+
+    /// What to say after a setting that may have restarted the children.
+    fn restarted_notice(&self, result: std::result::Result<Switch, ControlError>) -> String {
         if let Ok(Switch::Changed { restarted: true }) = result {
             self.mark_api_down();
         }
@@ -830,6 +846,7 @@ impl State {
         window.set_notice(view.notice.into());
         window.set_internet(self.supervisor.borrow().mode() == Mode::Internet);
         window.set_share(self.supervisor.borrow().share());
+        window.set_download(self.supervisor.borrow().download());
         let step = self.connection_step(governance);
         window.set_connection(step.text().into());
         window.set_connecting(step.in_progress());
@@ -1275,6 +1292,21 @@ fn run(
             let _ = orders.send(Order::Revoke(id.to_string()));
         }
     });
+    window.on_agent_rename({
+        let orders = orders_tx.clone();
+        move |id, name| {
+            let _ = orders.send(Order::Rename {
+                id: id.to_string(),
+                name: name.to_string(),
+            });
+        }
+    });
+    window.on_agent_delete({
+        let orders = orders_tx.clone();
+        move |id| {
+            let _ = orders.send(Order::DeleteAgent(id.to_string()));
+        }
+    });
     let model_order = |make: fn(String) -> Order| {
         let orders = orders_tx.clone();
         move |id: slint::SharedString| {
@@ -1318,6 +1350,16 @@ fn run(
         move |on| {
             let Some(window) = weak.upgrade() else { return };
             let notice = state.share(on, window.get_read_only());
+            window.set_settings_notice(notice.into());
+            state.refresh(&window);
+        }
+    });
+
+    window.on_download_toggled({
+        let (state, weak) = (state.clone(), weak.clone());
+        move |on| {
+            let Some(window) = weak.upgrade() else { return };
+            let notice = state.download(on, window.get_read_only());
             window.set_settings_notice(notice.into());
             state.refresh(&window);
         }

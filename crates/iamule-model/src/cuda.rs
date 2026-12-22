@@ -56,12 +56,21 @@ pub fn detect() -> Gpu {
     Gpu::None
 }
 
+/// Gives the GPU's default memory pool back to the driver: the memory candle freed
+/// during a turn stays reserved by the pool (so nvidia-smi and other programs see it as
+/// taken) until it is trimmed. A no-op without the `cuda` feature; failures are only
+/// logged, never a panic.
+pub fn trim_memory_pool() {
+    #[cfg(feature = "cuda")]
+    imp::trim_memory_pool();
+}
+
 #[cfg(feature = "cuda")]
 mod imp {
     use super::{Gpu, runs_kernels};
     use candle_core::cuda_backend::cudarc::{
         self,
-        driver::{result, sys::CUdevice_attribute},
+        driver::{DriverError, result, sys::CUdevice_attribute},
     };
 
     /// [`super::detect`] with the driver's and the libraries' names given.
@@ -89,6 +98,28 @@ mod imp {
                 libs: missing,
             },
         }
+    }
+
+    /// [`super::trim_memory_pool`] for the first GPU.
+    pub(super) fn trim_memory_pool() {
+        // cudarc panics when the driver is missing: look for it first, as `detect` does.
+        if !loads(super::DRIVER) {
+            return;
+        }
+        if let Err(error) = trim_default_pool() {
+            tracing::debug!("could not trim the GPU memory pool: {error:?}");
+        }
+    }
+
+    fn trim_default_pool() -> Result<(), DriverError> {
+        use cudarc::driver::sys;
+        result::init()?;
+        let device = result::device::get(0)?;
+        let mut pool = std::mem::MaybeUninit::uninit();
+        // SAFETY: `device` is valid for the initialised driver; `pool` is written on success.
+        unsafe { sys::cuDeviceGetDefaultMemPool(pool.as_mut_ptr(), device) }.result()?;
+        // SAFETY: the call succeeded, so `pool` is the device's default pool.
+        unsafe { sys::cuMemPoolTrimTo(pool.assume_init(), 0) }.result()
     }
 
     /// Whether library `name` loads under one of the file names cudarc tries.
@@ -186,6 +217,12 @@ mod tests {
         assert!(runs_kernels((12, 0)));
         let why = too_old("GTX 1080", (6, 1));
         assert!(why.contains("GTX 1080") && why.contains("6.1") && why.contains("8.6"));
+    }
+
+    #[test]
+    fn trim_memory_pool_is_a_noop_without_cuda() {
+        // Never panics, with or without a GPU.
+        trim_memory_pool();
     }
 
     #[test]

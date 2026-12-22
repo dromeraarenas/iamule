@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 use super::Gpu;
 use super::graph::{self, Compiled, Key, KvWrite};
 use super::sys::{self, Buffer, Context as GgmlContext, Graph, Scheduler, Tensor as GgmlTensor};
-use crate::kv::capacity_after;
+use crate::kv::capacity_to;
 use crate::source::TensorSource;
 use crate::stage::ModelConfig;
 
@@ -300,7 +300,7 @@ impl Cache {
     /// Grows with the same rule as the candle cache, copying the positions
     /// already computed. It must be called without the device lock.
     fn grow(&mut self, needed: usize) -> Result<()> {
-        let capacity = capacity_after(self.capacity, needed, self.geom.max_positions);
+        let capacity = capacity_to(self.capacity, needed, self.geom.max_positions);
         ensure!(
             capacity >= needed,
             "the conversation needs {needed} positions, the model allows {}",

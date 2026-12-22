@@ -702,6 +702,7 @@ fn purpose_text(row: &downloads::Row) -> String {
         "serving" => fill(&tr("Layers this node serves ({})"), &[&row.detail]),
         "draft" => tr("Draft model"),
         "libraries" => tr("GPU libraries"),
+        "adopted" => tr("Already on this PC"),
         other => other.to_string(),
     }
 }
@@ -711,7 +712,7 @@ fn origin_text(row: &downloads::Row) -> String {
         "hugging_face" => tr("Hugging Face"),
         "mirror" => fill(&tr("Mirror ({})"), &[&row.host]),
         "peers" => tr("Other nodes of the network"),
-        "local_copy" => tr("Local copy on this PC"),
+        "local_copy" => tr("Local copy on this PC: it does not use the internet"),
         other => other.to_string(),
     }
 }
@@ -719,6 +720,7 @@ fn origin_text(row: &downloads::Row) -> String {
 fn state_text(row: &downloads::Row) -> String {
     match row.state.as_str() {
         "queued" => tr("Queued"),
+        "downloading" if row.kind == "import" => tr("Importing"),
         "downloading" if row.attempt > 1 => fill(&tr("Downloading (attempt {})"), &[&row.attempt]),
         "downloading" => tr("Downloading"),
         "verifying" => tr("Verifying"),
@@ -729,7 +731,8 @@ fn state_text(row: &downloads::Row) -> String {
 }
 
 /// Why something stopped, in a sentence; a reason this app does not know is the generic one.
-fn reason_text(reason: &str, http_status: Option<u16>, attempts: u32) -> String {
+/// `by` is the process that ran it: its log is the one with the details.
+fn reason_text(reason: &str, http_status: Option<u16>, attempts: u32, by: &str) -> String {
     match (reason, http_status) {
         ("no_network", _) => tr("No connection: the server could not be reached."),
         ("server", Some(code)) => fill(&tr("The server answered {}."), &[&code]),
@@ -740,13 +743,20 @@ fn reason_text(reason: &str, http_status: Option<u16>, attempts: u32) -> String 
         ("not_allowed", _) => tr("This node is set not to download."),
         ("restarted", _) => tr("Interrupted: IAMule was closed while it ran."),
         ("node_stopped", _) => tr("The node is not running."),
+        _ if by == "api" => tr("It failed; the API's log has the details."),
         _ => tr("It failed; the node's log has the details."),
     }
 }
 
 fn stop_text(row: &downloads::Row) -> String {
     let reason = row.reason.as_deref().unwrap_or("other");
-    let mut text = reason_text(reason, row.http_status, row.attempt);
+    if row.kind == "import" && reason == "restarted" {
+        return tr("Interrupted: IAMule was closed while it imported.");
+    }
+    let mut text = reason_text(reason, row.http_status, row.attempt, &row.by);
+    if !row.error.is_empty() {
+        text = format!("{text} ({})", row.error);
+    }
     // Only a network or server stop was retried until it gave up.
     if row.attempt > 1 && matches!(reason, "no_network" | "server") {
         text = format!(
@@ -886,6 +896,7 @@ fn banner_text(last: &downloads::Last) -> String {
                 last.reason.as_deref().unwrap_or("other"),
                 None,
                 0,
+                "api",
             )],
         ),
         _ => String::new(),
@@ -939,15 +950,44 @@ pub fn credits_view(status: &Status) -> Vec<(String, String)> {
         ),
         (tr("Credits received"), count_text(credits.received)),
         (tr("Formula"), credits.formula.clone()),
+        (
+            tr("Priority"),
+            tr(
+                "Who has done more work for this node goes first here: ×2 from 100,000 layer-tokens, ×3 from 1,000,000, ×4 from 10,000,000. One call in four still goes in turn, and the extra weight never takes from another PC what it holds within half of the cache memory. Credits count only at the node that signed them.",
+            ),
+        ),
     ];
+    let pieces = credits.pieces.as_ref();
+    let size = |bytes: Option<u64>| bytes.map_or_else(unmeasured, size_text);
+    rows.extend([
+        (tr("Model pieces given"), size(pieces.map(|p| p.given))),
+        (
+            tr("Model pieces given, confirmed by receipts"),
+            size(pieces.map(|p| p.confirmed)),
+        ),
+        (
+            tr("Model pieces received"),
+            size(pieces.map(|p| p.received)),
+        ),
+        (
+            tr("Clients of this PC"),
+            tr("Credits received include what the clients on this PC asked for through this node."),
+        ),
+    ]);
     rows.extend(contribution_rows(&status.contribution));
     rows.extend(credits.peers.iter().take(PEERS_SHOWN).map(|p| {
         let figures = [p.given, p.received, p.confirmed].map(|n| decimal(n as f64, 0));
         (
             short_peer(&p.peer),
             fill(
-                &tr("given {} · received {} · confirmed {}"),
-                &[&figures[0], &figures[1], &figures[2]],
+                &tr("given {} · received {} · confirmed {} · priority here ×{} · there ×{}"),
+                &[
+                    &figures[0],
+                    &figures[1],
+                    &figures[2],
+                    &p.priority_here,
+                    &p.priority_there,
+                ],
             ),
         )
     }));
@@ -1478,6 +1518,52 @@ mod tests {
     }
 
     #[test]
+    fn the_credits_screen_shows_piece_receipts() {
+        let mut status = fixture();
+        status.credits.pieces = Some(crate::status::PieceCredits {
+            given: 2048,
+            confirmed: 1024,
+            received: 512,
+        });
+        let rows = credits_view(&status);
+        let value = |name: &str| {
+            let row = rows.iter().find(|(n, _)| *n == tr(name));
+            row.unwrap_or_else(|| panic!("no row {name}")).1.clone()
+        };
+        assert_eq!(value("Model pieces given"), "2 KiB");
+        assert_eq!(value("Model pieces given, confirmed by receipts"), "1 KiB");
+        assert_eq!(value("Model pieces received"), "512 B");
+        assert_eq!(
+            value("Clients of this PC"),
+            tr("Credits received include what the clients on this PC asked for through this node.")
+        );
+    }
+
+    #[test]
+    fn the_credits_screen_explains_the_priority() {
+        let mut status = fixture();
+        status.credits.peers = vec![crate::status::CreditPeer {
+            peer: "12D3KooWa".into(),
+            given: 1,
+            confirmed: 0,
+            received: 2,
+            priority_here: 3,
+            priority_there: 1,
+        }];
+        let rows = credits_view(&status);
+        let rule = &rows.iter().find(|(name, _)| *name == tr("Priority"));
+        let rule = &rule.expect("a row explains the priority").1;
+        // The whole rule, which ends saying where the credits count.
+        let text = tr(
+            "Who has done more work for this node goes first here: ×2 from 100,000 layer-tokens, ×3 from 1,000,000, ×4 from 10,000,000. One call in four still goes in turn, and the extra weight never takes from another PC what it holds within half of the cache memory. Credits count only at the node that signed them.",
+        );
+        assert_eq!(*rule, text);
+        let peer = &rows.last().unwrap().1;
+        let line = tr("given {} · received {} · confirmed {} · priority here ×{} · there ×{}");
+        assert_eq!(*peer, fill(&line, &[&"1", &"2", &"0", &3, &1]));
+    }
+
+    #[test]
     fn a_running_download_says_what_why_from_where_and_how_long() {
         let library = library_fixture();
         let view = transfers_view(&downloads_fixture(), Some(&library));
@@ -1531,6 +1617,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_failure_of_the_api_points_to_the_api_log_and_shows_its_cause() {
+        let mut row = downloads_fixture().rows[4].clone();
+        row.reason = Some("other".to_string());
+        row.by = "node".to_string();
+        let by_node = transfer_row(&row, None).reason;
+        assert_eq!(by_node, tr("It failed; the node's log has the details."));
+        row.by = "api".to_string();
+        row.error = "failed to fill whole buffer".to_string();
+        let by_api = transfer_row(&row, None).reason;
+        assert!(by_api.starts_with(&tr("It failed; the API's log has the details.")));
+        assert!(by_api.contains("failed to fill whole buffer"), "{by_api}");
+    }
+
+    #[test]
+    fn an_import_from_a_local_copy_is_not_shown_as_a_download() {
+        let mut row = downloads_fixture().rows[3].clone();
+        assert_eq!(
+            (row.kind.as_str(), row.origin.as_str()),
+            ("import", "local_copy")
+        );
+        row.state = "downloading".into();
+        row.purpose = "adopted".into();
+        let shown = transfer_row(&row, None);
+        assert_eq!(shown.state, tr("Importing"));
+        assert_ne!(shown.state, tr("Downloading"));
+        assert_eq!(shown.purpose, tr("Already on this PC"));
+        assert_ne!(shown.purpose, tr("Use as a client"));
+        assert_eq!(
+            shown.origin,
+            tr("Local copy on this PC: it does not use the internet")
+        );
+
+        row.state = "stopped".into();
+        row.reason = Some("restarted".into());
+        let stopped = transfer_row(&row, None);
+        assert_eq!(
+            stopped.reason,
+            tr("Interrupted: IAMule was closed while it imported.")
+        );
+        assert_ne!(
+            stopped.reason,
+            tr("Interrupted: IAMule was closed while it ran.")
+        );
     }
 
     #[test]

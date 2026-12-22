@@ -110,6 +110,12 @@ pub fn downloads(agent: &ureq::Agent, api: &str) -> Option<Downloads> {
 pub enum Order {
     Create(String),
     Revoke(String),
+    /// Removes the agent and its key from the book.
+    DeleteAgent(String),
+    Rename {
+        id: String,
+        name: String,
+    },
     SetModel {
         id: String,
         model: String,
@@ -139,6 +145,11 @@ impl Order {
                 Some(serde_json::json!({ "name": name }).to_string()),
             ),
             Self::Revoke(id) => (format!("/api/agents/{id}/revoke"), None),
+            Self::DeleteAgent(id) => (format!("/api/agents/{id}"), None),
+            Self::Rename { id, name } => (
+                format!("/api/agents/{id}/name"),
+                Some(serde_json::json!({ "name": name }).to_string()),
+            ),
             Self::SetModel { id, model } => (
                 format!("/api/agents/{id}/model"),
                 Some(serde_json::json!({ "model": model }).to_string()),
@@ -175,16 +186,18 @@ pub fn send(
     local_token: &str,
 ) -> Result<Agent, String> {
     let (path, body) = order.request();
-    let mut request = agent
-        .post(format!("http://{api}{path}"))
-        .header("content-type", "application/json");
-    if order.is_for_the_models() {
-        request = (request.header("origin", iamule_control::PANEL_ORIGIN))
-            .header(iamule_control::LOCAL_TOKEN_HEADER, local_token);
+    let url = format!("http://{api}{path}");
+    let mut response = if matches!(order, Order::DeleteAgent(_)) {
+        agent.delete(url).call()
+    } else {
+        let mut request = agent.post(url).header("content-type", "application/json");
+        if order.is_for_the_models() {
+            request = (request.header("origin", iamule_control::PANEL_ORIGIN))
+                .header(iamule_control::LOCAL_TOKEN_HEADER, local_token);
+        }
+        request.send(body.unwrap_or_default())
     }
-    let mut response = request
-        .send(body.unwrap_or_default())
-        .map_err(|_| NO_ANSWER.to_string())?;
+    .map_err(|_| NO_ANSWER.to_string())?;
     let status = response.status();
     let text = read_text(&mut response).ok_or(NO_ANSWER)?;
     if status.is_success() {
@@ -401,6 +414,24 @@ mod tests {
             assert!(request.to_ascii_lowercase().contains(&token), "{request}");
             assert!(request.ends_with(body), "{request}");
         }
+    }
+
+    #[test]
+    fn deleting_an_agent_is_a_delete_and_renaming_posts_the_name() {
+        let (addr, seen) = serve_seen(http("200 OK", r#"{"id":"a","deleted":true}"#));
+        send(&agent(), &addr, &Order::DeleteAgent("a".into()), TOKEN).unwrap();
+        let request = seen.recv().unwrap();
+        assert!(request.starts_with("DELETE /api/agents/a "), "{request}");
+        let (addr, seen) = serve_seen(http("200 OK", r#"{"id":"a","name":"Work PC"}"#));
+        let order = Order::Rename {
+            id: "a".into(),
+            name: "Work PC".into(),
+        };
+        let renamed = send(&agent(), &addr, &order, TOKEN).unwrap();
+        assert_eq!(renamed.name, "Work PC");
+        let request = seen.recv().unwrap();
+        assert!(request.starts_with("POST /api/agents/a/name "), "{request}");
+        assert!(request.ends_with(r#"{"name":"Work PC"}"#), "{request}");
     }
 
     #[test]

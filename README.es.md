@@ -39,7 +39,7 @@
 
 - 🌍 **Modelos más grandes que tu PC.** Las capas y los expertos de un modelo se reparten entre muchos ordenadores; cada uno descarga y guarda solo su parte.
 - ⚡ **Pensado para la latencia de internet.** La decodificación especulativa y las cadenas elegidas por latencia ocultan los viajes de ida y vuelta entre nodos.
-- 🪜 **El mejor modelo que la red se puede permitir.** Los nodos eligen juntos el modelo más capaz que pueden ejecutar (GLM-4.7-Flash, Qwen3-14B o Qwen3-4B) y suben de nivel a medida que se unen más.
+- 🪜 **El mejor modelo que la red se puede permitir.** Los nodos eligen juntos el modelo más capaz que pueden ejecutar (de Qwen3.6-35B-A3B a Qwen3-4B, todos con formato de herramientas para agentes) y suben de nivel a medida que se unen más.
 - 🖥️ **Cualquier hardware.** GPU NVIDIA con CUDA, otras GPU con Vulkan o la CPU, elegido automáticamente.
 - 🔌 **API compatible con OpenAI.** Conecta OpenCode, VS Code/Continue, Open WebUI o tus propios agentes.
 - 🔒 **Tus chats se quedan en tu ordenador**, y no se descarga nada sin preguntar. La búsqueda web opcional del chat (apagada por defecto) envía solo sus consultas al buscador que elijas.
@@ -93,7 +93,7 @@ Todos los clientes necesitan los mismos tres valores:
 
 `auto` deja que la red elija el mejor modelo que puede ejecutar; un id fijo pide ese. A un agente creado en la app también se le puede dar un modelo fijo (*Modelo* en su página), que manda sobre lo que pida el cliente.
 
-**Qué hace *+ Agente*.** Crea un agente con su propia clave: sus peticiones aparecen en su página y *Quitar acceso* revoca la clave. La página del agente muestra la dirección, la clave y el modelo, y *Copiar configuración* los copia en tres formatos: *OpenCode* (el JSON de abajo), *Continue* (el YAML de abajo) y *Genérico* (los tres valores como texto). *Configurar OpenCode por mí* escribe el JSON de OpenCode en la configuración global de OpenCode (`$XDG_CONFIG_HOME/opencode/opencode.json`, si no `~/.config/opencode/opencode.json`): añade el proveedor `iamule` y conserva todo lo demás, hace de IAMule el modelo por defecto solo si no había ninguno, guarda una copia del fichero original como `opencode.json.iamule.bak` y no escribe nada si el fichero no es JSON simple (comentarios, o un `opencode.jsonc` al lado).
+**Qué hace *+ Agente*.** Crea un agente con su propia clave: sus peticiones aparecen en su página, *Quitar acceso* revoca la clave (el agente sigue en la lista como «Sin acceso»), *Renombrar* cambia su nombre (la clave no cambia) y *Borrar* quita el agente y su clave de la lista, con confirmación, de modo que su nombre se puede volver a usar (sus peticiones pasadas siguen en los totales). La página del agente muestra la dirección, la clave y el modelo, y *Copiar configuración* los copia en tres formatos: *OpenCode* (el JSON de abajo), *Continue* (el YAML de abajo) y *Genérico* (los tres valores como texto). *Configurar OpenCode por mí* escribe el JSON de OpenCode en la configuración global de OpenCode (`$XDG_CONFIG_HOME/opencode/opencode.json`, si no `~/.config/opencode/opencode.json`): añade el proveedor `iamule` y conserva todo lo demás, hace de IAMule el modelo por defecto solo si no había ninguno, guarda una copia del fichero original como `opencode.json.iamule.bak` y no escribe nada si el fichero no es JSON simple (comentarios, o un `opencode.jsonc` al lado).
 
 #### Clientes
 
@@ -144,9 +144,12 @@ models:
     apiKey: iam-continue-…
     roles: [chat, edit, apply]
     capabilities: [tool_use]
+    defaultCompletionOptions:
+      contextLength: 32768
+      maxTokens: 1024
 ```
 
-`capabilities: [tool_use]` permite que el modo *Agent* de Continue ofrezca sus herramientas a un modelo que no conoce.
+`capabilities: [tool_use]` permite que el modo *Agent* de Continue ofrezca sus herramientas a un modelo que no conoce; `maxTokens` evita que Continue pida 4096 tokens de respuesta por defecto, cuya caché, sumada al prompt largo del modo *Agent*, no cabe en una GPU de 8 GB (el nodo responde `no-room-memory`).
 
 <p align="center"><img src="docs/img/clients/continue.png" width="640" alt="Continue en VS Code respondiendo con IAMule Auto"></p>
 
@@ -166,7 +169,7 @@ models:
 
 #### Herramientas y límites
 
-También funcionan los agentes que llaman a herramientas (OpenCode y otros agentes de programación): la API acepta `tools` y `tool_choice` de OpenAI, escribe las herramientas en el formato de chat propio de cada modelo y devuelve las llamadas del modelo como `tool_calls` (en streaming o no). `tool_choice: "none"` deja fuera las herramientas; `"required"` fuerza una llamada: la respuesta empieza dentro del formato de llamada propio del modelo, así que vuelve como `tool_calls`; una función concreta (`{"type": "function", "function": {"name": "…"}}`) fija además cuál. Cualquiera de las dos sin `tools`, o con una función que no se ofrece, es un error 400. Una respuesta forzada cortada por `max_tokens` antes de acabar la llamada vuelve como texto. Agentes como OpenCode envían `auto` por defecto. Las llamadas a herramientas funcionan con los modelos Qwen3, Qwen3.5/3.6/3.8, Qwen4, GLM (4.5, 4.7, 5.3), Nemotron 3.5 Lightning, SenseNova, Maxwell y Raon; `auto` envía una petición con herramientas solo a uno de ellos. Gemma 4, Nemotron Bolt, gpt-oss, Hy3, Flint, Inkling, MiniCPM5 y Nanbeige aún no admiten herramientas: una petición que nombre uno de ellos con `tools` recibe un error 400.
+También funcionan los agentes que llaman a herramientas (OpenCode y otros agentes de programación): la API acepta `tools` y `tool_choice` de OpenAI, escribe las herramientas en el formato de chat propio de cada modelo y devuelve las llamadas del modelo como `tool_calls` (en streaming o no). `tool_choice: "none"` deja fuera las herramientas; `"required"` fuerza una llamada: la respuesta empieza dentro del formato de llamada propio del modelo, así que vuelve como `tool_calls`; una función concreta (`{"type": "function", "function": {"name": "…"}}`) fija además cuál. Cualquiera de las dos sin `tools`, o con una función que no se ofrece, es un error 400. Una respuesta forzada cortada por `max_tokens` antes de acabar la llamada vuelve como texto. Agentes como OpenCode envían `auto` por defecto. Las llamadas a herramientas funcionan con los modelos Qwen3, Qwen3.5/3.6/3.8, Qwen4, GLM (4.5, 4.7, 5.3), Nemotron (3.5 Lightning, Cascade 3), SenseNova, Maxwell, Raon y Muse Glimmer (con Muse Glimmer, `tool_choice: "required"` no puede forzar una llamada: su formato nombra la herramienta antes de llamar, así que solo se fuerza una función concreta); `auto` envía una petición con herramientas solo a uno de ellos. Gemma 4, Nemotron Bolt, gpt-oss, Hy3, Flint, Inkling, MiniCPM5 y Nanbeige aún no admiten herramientas: una petición que nombre uno de ellos con `tools` recibe un error 400.
 
 - **Modelos pequeños y herramientas.** El prompt de sistema de un agente de programación es largo (el de OpenCode, unos 6000 tokens). Con él, Qwen3-4B sigue peticiones cortas y concretas («crea todo.html con una lista de tareas en menos de 30 líneas») y llama a `write`, pero con peticiones abiertas («crea una app») a veces escribe el código como texto en el chat en vez de crear el fichero; `tool_choice: "required"` lo evita (10 de 10 peticiones cortas «crea una app» volvieron como llamada a `write`, frente a 0 de 10 con `auto`). Los modelos más grandes (Qwen3.5/3.6, GLM) deberían seguir mejor las herramientas; aún no se han medido con OpenCode.
 - **Contexto y longitud de la respuesta.** La API no anuncia una longitud de contexto: indica al cliente 32768 tokens. Deja el límite de respuesta en unos 1024 tokens en una GPU de 8 GB, porque el nodo reserva caché para toda la respuesta; una conversación que ya no cabe recibe el error `context_length_exceeded` de OpenAI, que los agentes usan para acortarla.

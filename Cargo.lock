@@ -3402,7 +3402,7 @@ dependencies = [
 
 [[package]]
 name = "iamule"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -3435,7 +3435,7 @@ dependencies = [
 
 [[package]]
 name = "iamule-control"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "getrandom 0.3.4",
@@ -3447,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "iamule-desktop"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "i-slint-backend-testing",
@@ -3467,7 +3467,7 @@ dependencies = [
 
 [[package]]
 name = "iamule-model"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -3484,11 +3484,12 @@ dependencies = [
 
 [[package]]
 name = "iamule-net"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "either",
  "futures",
+ "igd-next",
  "libp2p",
  "libp2p-stream",
  "sha2 0.11.1",
@@ -3498,11 +3499,11 @@ dependencies = [
 
 [[package]]
 name = "iamule-plan"
-version = "0.12.1"
+version = "0.12.2"
 
 [[package]]
 name = "iamule-update"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "flate2",
  "libc",
@@ -3773,9 +3774,9 @@ dependencies = [
 
 [[package]]
 name = "igd-next"
-version = "0.17.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de7238d487a9aff61f81b5ab41c0a841532a115a398b5fa92a2fadd0885e2581"
+checksum = "c71312255fdc5364bff7eec0adf68146bc4e72aba85075261af40d234c11be99"
 dependencies = [
  "attohttpc",
  "bytes",
@@ -3786,8 +3787,10 @@ dependencies = [
  "hyper-util",
  "log",
  "rand 0.10.3",
+ "thiserror 2.0.21",
  "tokio",
  "url",
+ "xml-rs",
  "xmltree",
 ]
 
@@ -4580,8 +4583,6 @@ dependencies = [
 [[package]]
 name = "libp2p-upnp"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "298e2b41af943bc4e429f03a72b9991c1353a4c5bbb0a45ae06b393002965b70"
 dependencies = [
  "futures",
  "futures-timer",

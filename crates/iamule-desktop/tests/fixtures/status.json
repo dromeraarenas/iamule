@@ -18,6 +18,7 @@
     "formula": "",
     "note": "",
     "peers": [],
+    "pieces": null,
     "received": null,
     "value": null
   },
@@ -90,6 +91,21 @@
     "fits": [],
     "ladder": [
       {
+        "id": "qwen3.6-35b-a3b",
+        "need": {
+          "bytes": 21166008832,
+          "gb": 21.166,
+          "gib": 19.712
+        },
+        "need_gib": 19.712,
+        "reserve": {
+          "bytes": 5005939502,
+          "gb": 5.006,
+          "gib": 4.662
+        },
+        "reserve_gib": 4.662
+      },
+      {
         "id": "glm-4.7-flash",
         "need": {
           "bytes": 17864235520,
@@ -118,6 +134,21 @@
           "gib": 5.858
         },
         "reserve_gib": 5.858
+      },
+      {
+        "id": "qwen3.5-9b",
+        "need": {
+          "bytes": 4263053312,
+          "gb": 4.263,
+          "gib": 3.97
+        },
+        "need_gib": 3.97,
+        "reserve": {
+          "bytes": 2061561646,
+          "gb": 2.062,
+          "gib": 1.92
+        },
+        "reserve_gib": 1.92
       },
       {
         "id": "qwen3-4b",

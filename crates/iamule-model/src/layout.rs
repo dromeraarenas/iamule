@@ -464,6 +464,31 @@ mod tests {
         assert_eq!(x[0].dims, vec![ROWS, COLS]);
     }
 
+    /// A dense model: the ends and a piece per block, its four norms in it.
+    #[test]
+    fn muse_glimmer_layout_has_the_ends_and_a_piece_per_block() {
+        let bytes = crate::testing::tiny_muse_glimmer_gguf();
+        let layout = Layout::from_headers(&[read_header(&bytes)]).unwrap();
+        assert_eq!((layout.layers, layout.experts), (4, 0));
+        assert_eq!(layout.pieces.len(), 1 + 4);
+        assert!(layout.pieces.contains_key(&PieceId::Ends));
+        for block in 0..4 {
+            let names: Vec<&str> = layout.pieces[&PieceId::Trunk(block)]
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect();
+            for norm in [
+                "attn_norm",
+                "post_attention_norm",
+                "ffn_norm",
+                "post_ffw_norm",
+            ] {
+                let name = format!("blk.{block}.{norm}.weight");
+                assert!(names.contains(&name.as_str()), "{name} in {names:?}");
+            }
+        }
+    }
+
     #[test]
     fn an_expert_slice_holds_exactly_its_bytes() {
         let tensors = moe_tensors(&[0, 1], true);

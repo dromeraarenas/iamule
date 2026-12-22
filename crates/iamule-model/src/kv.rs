@@ -39,7 +39,7 @@ impl LayerKv {
     /// A layer with `k` and `v` (batch, kv_heads, positions, head_dim), for a
     /// model of `limit` positions.
     pub(crate) fn new(k: &Tensor, v: &Tensor, limit: usize) -> Result<Self> {
-        let room = capacity_after(0, k.dim(2)?, limit);
+        let room = capacity_to(0, k.dim(2)?, limit);
         let values = Values::Separate(buffer(v, room)?);
         let mut layer = Self::empty(k, room, values, limit)?;
         layer.append(k, v)?;
@@ -54,7 +54,7 @@ impl LayerKv {
             "values of {value_width} do not fit in rows of {}",
             rows.dim(3)?
         );
-        let room = capacity_after(0, rows.dim(2)?, limit);
+        let room = capacity_to(0, rows.dim(2)?, limit);
         let mut layer = Self::empty(rows, room, Values::KeyPrefix(value_width), limit)?;
         layer.append_latent(rows)?;
         Ok(layer)
@@ -88,8 +88,7 @@ impl LayerKv {
     }
 
     /// Writes `k` and `v` after the cached positions, making room if needed:
-    /// half as much again, so a long conversation reserves at most half more
-    /// than it holds.
+    /// rounded up to [`GRANULE`].
     pub(crate) fn append(&mut self, k: &Tensor, v: &Tensor) -> Result<()> {
         ensure!(
             matches!(self.v, Values::Separate(_)),
@@ -115,7 +114,7 @@ impl LayerKv {
         }
         let needed = self.len + k.dim(2)?;
         if needed > self.capacity() {
-            let room = capacity_after(self.capacity(), needed, self.limit);
+            let room = capacity_to(self.capacity(), needed, self.limit);
             grow(&mut self.k, room)?;
             if let Values::Separate(old) = &mut self.v {
                 grow(old, room)?;
@@ -651,36 +650,15 @@ fn grow(old: &mut Tensor, room: usize) -> Result<()> {
     Ok(())
 }
 
-/// Positions to reserve when `wanted` would do and `needed` must fit:
-/// `wanted` rounded up to [`GRANULE`], but not past what the model admits.
-fn reserved(wanted: usize, needed: usize, limit: usize) -> usize {
-    (wanted.div_ceil(GRANULE).max(1) * GRANULE)
-        .min(limit)
-        .max(needed)
-}
-
-/// Positions a layer's buffers may have reserved when it holds `needed`, with
-/// `current` reserved now: `current` if `needed` fits (the buffers do not grow
-/// then), otherwise at most `needed` × 1.5 rounded up to GRANULE, not past
-/// `limit` nor below `needed`. An upper bound of what `LayerKv` reserves
-/// however the positions arrive across calls.
-pub fn capacity_bound(current: usize, needed: usize, limit: usize) -> usize {
+/// Positions a layer's buffers reserve when it holds `needed`, with `current`
+/// reserved now: `current` if `needed` fits, otherwise `needed` rounded up to
+/// [`GRANULE`], not past `limit` nor below `needed`. The exact size for a call
+/// whose final position is known.
+pub fn capacity_to(current: usize, needed: usize, limit: usize) -> usize {
     if needed <= current {
-        return current;
-    }
-    reserved(needed * 3 / 2, needed, limit)
-}
-
-/// Positions a layer's buffers have reserved when it holds `needed`, with
-/// `current` reserved now and the positions arriving in a single call: what is
-/// reserved if they fit, otherwise `needed` rounded up to [`GRANULE`] for a new
-/// layer and half as much again as `current` for one that grows, not past
-/// `limit` nor below `needed`. Exactly what `LayerKv` does.
-pub fn capacity_after(current: usize, needed: usize, limit: usize) -> usize {
-    match current {
-        _ if needed <= current => current,
-        0 => reserved(needed, needed, limit),
-        _ => reserved(current * 3 / 2, needed, limit),
+        current
+    } else {
+        (needed.div_ceil(GRANULE) * GRANULE).min(limit).max(needed)
     }
 }
 
@@ -1087,9 +1065,20 @@ mod tests {
     }
 
     #[test]
-    fn the_bound_holds_however_the_positions_arrive() {
+    fn capacity_to_grows_to_exact_granule_not_one_and_a_half() {
+        assert_eq!(capacity_to(0, 100, 40960), 256);
+        assert_eq!(capacity_to(0, 300, 40960), 512);
+        assert_eq!(capacity_to(512, 600, 700), 700);
+        assert_eq!(capacity_to(6144, 4000, 40960), 6144);
+        assert_eq!(capacity_to(0, 50000, 40960), 50000);
+        assert_eq!(capacity_to(0, 700, 700), 700);
+        assert_eq!(capacity_to(2304, 2304, 40960), 2304);
+        assert_eq!(capacity_to(2304, 2305, 40960), 2560);
+    }
+
+    #[test]
+    fn a_layer_reserves_the_exact_granule_however_the_positions_arrive() {
         let limit = 40960;
-        let bound = capacity_bound(0, 4329, limit);
         for step in [512, 1, 4329] {
             let mut layer = LayerKv::new(&rows(0, step), &rows(0, step), limit).unwrap();
             let mut held = step;
@@ -1099,42 +1088,7 @@ mod tests {
                 held += n;
             }
             assert_eq!(layer.len, 4329);
-            assert!(bound >= layer.capacity(), "step {step}");
-        }
-    }
-
-    #[test]
-    fn the_bound_keeps_what_is_reserved_and_the_limit() {
-        assert_eq!(capacity_bound(6144, 4000, 40960), 6144);
-        assert_eq!(capacity_bound(0, 100, 40960), 256);
-        assert_eq!(capacity_bound(0, 50000, 40960), 50000);
-        assert_eq!(capacity_bound(0, 700, 700), 700);
-        assert_eq!(capacity_bound(512, 600, 700), 700);
-    }
-
-    #[test]
-    fn the_bound_below_what_is_reserved_is_what_is_reserved() {
-        // 2100 held in 2304 reserved, regenerated up to 2200: no new memory.
-        assert_eq!(capacity_bound(2304, 2200, 40960), 2304);
-        assert_eq!(capacity_bound(2304, 2304, 40960), 2304);
-        // Beyond that, growth is bounded to half as much again as needed.
-        assert_eq!(capacity_bound(2304, 2305, 40960), 3584);
-    }
-
-    #[test]
-    fn capacity_after_is_what_a_layer_reserves() {
-        let limit = 40960;
-        let mut layer = LayerKv::new(&rows(0, 300), &rows(0, 300), limit).unwrap();
-        assert_eq!(layer.capacity(), capacity_after(0, 300, limit));
-        for n in [100, 112, 1, 400, 2000] {
-            let (current, needed) = (layer.capacity(), layer.len + n);
-            layer.append(&rows(0, n), &rows(0, n)).unwrap();
-            assert_eq!(
-                layer.capacity(),
-                capacity_after(current, needed, limit),
-                "{n}"
-            );
-            assert!(layer.capacity() <= capacity_bound(current, needed, limit));
+            assert_eq!(layer.capacity(), 4352, "step {step}");
         }
     }
 

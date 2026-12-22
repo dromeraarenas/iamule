@@ -41,6 +41,8 @@ pub struct Row {
     pub attempt: u32,
     pub reason: Option<String>,
     pub http_status: Option<u16>,
+    /// What went wrong, when the reason alone does not say.
+    pub error: String,
     pub peers: Vec<PeerRow>,
     pub peer_fallbacks: u32,
     /// The id to order again to resume it; only the API gives it.

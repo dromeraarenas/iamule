@@ -33,6 +33,8 @@ pub enum Purpose {
     Serving,
     Draft,
     Libraries,
+    /// A local GGUF copied into the piece store at start, which nobody asked for.
+    Adopted,
 }
 
 /// Where the bytes come from.
@@ -200,6 +202,10 @@ pub struct Row {
     pub attempt: u32,
     pub reason: Option<StopReason>,
     pub http_status: Option<u16>,
+    /// What went wrong, for a failure with no reason of its own: the root cause of the
+    /// error, which names no path. Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
     pub peers: Vec<PeerRow>,
     pub peer_fallbacks: u32,
     /// Filled by the API only.
@@ -412,6 +418,7 @@ impl Inner {
             attempt: 1,
             reason: None,
             http_status: None,
+            error: String::new(),
             peers: Vec::new(),
             peer_fallbacks: 0,
             resume: None,
@@ -675,6 +682,17 @@ impl Transfer {
     pub fn stopped(mut self, reason: StopReason, http_status: Option<u16>) {
         self.ended = true;
         self.stop(reason, http_status);
+    }
+
+    /// Stops the transfer for the reason `error` stands for; a failure with no reason
+    /// of its own keeps the root cause on the row, so the screen can say what happened.
+    pub fn failed(self, error: &anyhow::Error) {
+        let (reason, status) = StopReason::of(error, false);
+        if reason == StopReason::Other {
+            let cause = error.root_cause().to_string();
+            self.with(|e| e.row.error = cause, false);
+        }
+        self.stopped(reason, status);
     }
 
     fn stop(&self, reason: StopReason, http_status: Option<u16>) {

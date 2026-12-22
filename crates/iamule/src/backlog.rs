@@ -4,8 +4,9 @@
 //! could fill the node's memory with calls waiting their turn, each with its
 //! hidden states, or keep every other peer waiting behind its own. `Backlog`
 //! caps what each peer, and all of them, may have waiting; `Fair` serves the
-//! waiting stage calls one peer at a time.
+//! waiting stage calls one peer at a time, the heavier peers first.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -23,6 +24,10 @@ pub(crate) const TOTAL_BYTES: u64 = 512 << 20;
 /// Prefix of the error a call gets when its peer, or the node, has too much
 /// waiting: the caller may try another node or later.
 pub(crate) const BUSY: &str = "busy";
+
+/// One of every this many calls is served in turn order, whatever the peers
+/// weigh: the floor everyone shares, so that no peer waits forever.
+const FLOOR_EVERY: u64 = 4;
 
 struct Waiting {
     calls: usize,
@@ -134,6 +139,8 @@ pub(crate) struct Fair<T> {
     /// Items of no peer, with their arrival numbers, in order.
     barriers: VecDeque<(u64, T)>,
     arrived: u64,
+    /// Items of peers served so far.
+    served: u64,
 }
 
 impl<T> Default for Fair<T> {
@@ -143,6 +150,7 @@ impl<T> Default for Fair<T> {
             turns: VecDeque::new(),
             barriers: VecDeque::new(),
             arrived: 0,
+            served: 0,
         }
     }
 }
@@ -163,26 +171,34 @@ impl<T> Fair<T> {
         }
     }
 
-    /// The next item: the next peer's oldest among those that came before the
-    /// first barrier, or else that barrier.
-    pub(crate) fn pop(&mut self) -> Option<T> {
+    /// The next item: among the peers whose oldest came before the first
+    /// barrier, that of the heaviest (by `weight`; the next in turn among
+    /// equals), except one time in `FLOOR_EVERY`, when it is that of the next in
+    /// turn. With no such peer, that barrier.
+    pub(crate) fn pop(&mut self, weight: impl Fn(&PeerId) -> u32) -> Option<T> {
         let barrier = self.barriers.front().map_or(u64::MAX, |(n, _)| *n);
-        for _ in 0..self.turns.len() {
-            let peer = self.turns.pop_front()?;
-            let items = self.peers.get_mut(&peer)?;
-            if items.front().is_some_and(|(n, _)| *n < barrier) {
-                let (_, item) = items.pop_front()?;
-                if items.is_empty() {
-                    self.peers.remove(&peer);
-                } else {
-                    self.turns.push_back(peer);
-                }
-                return Some(item);
-            }
-            // Its next item came after the barrier: it keeps its turn for then.
+        let mut eligible = self.turns.iter().enumerate().filter(|(_, peer)| {
+            let oldest = self.peers.get(peer).and_then(VecDeque::front);
+            oldest.is_some_and(|(n, _)| *n < barrier)
+        });
+        let chosen = if self.served % FLOOR_EVERY == FLOOR_EVERY - 1 {
+            eligible.next()
+        } else {
+            eligible.min_by_key(|(_, peer)| Reverse(weight(peer)))
+        };
+        let Some((at, _)) = chosen else {
+            return self.barriers.pop_front().map(|(_, item)| item);
+        };
+        let peer = self.turns.remove(at)?;
+        let items = self.peers.get_mut(&peer)?;
+        let (_, item) = items.pop_front()?;
+        if items.is_empty() {
+            self.peers.remove(&peer);
+        } else {
             self.turns.push_back(peer);
         }
-        self.barriers.pop_front().map(|(_, item)| item)
+        self.served += 1;
+        Some(item)
     }
 
     #[cfg(test)]
@@ -236,6 +252,64 @@ mod tests {
         );
     }
 
+    /// A `Fair` weight under which `heavy` has credits and nobody else does.
+    fn favouring(heavy: PeerId) -> impl Fn(&PeerId) -> u32 {
+        move |peer| if *peer == heavy { 2 } else { 1 }
+    }
+
+    #[test]
+    fn a_peer_with_credits_is_served_before_those_without() {
+        let (new, known) = (PeerId::random(), PeerId::random());
+        let mut fair = Fair::default();
+        fair.push(Some(new), "new");
+        fair.push(Some(known), "known");
+        assert_eq!(fair.pop(favouring(known)), Some("known"));
+        assert_eq!(fair.pop(favouring(known)), Some("new"));
+        assert!(fair.is_empty());
+    }
+
+    #[test]
+    fn a_peer_without_credits_is_served_one_time_in_four() {
+        let (new, known) = (PeerId::random(), PeerId::random());
+        let mut fair = Fair::default();
+        for _ in 0..2 {
+            fair.push(Some(new), "new");
+        }
+        for _ in 0..8 {
+            fair.push(Some(known), "known");
+        }
+        let order: Vec<_> = std::iter::from_fn(|| fair.pop(favouring(known))).collect();
+        let (k, n) = ("known", "new");
+        assert_eq!(order, [k, k, k, n, k, k, k, n, k, k]);
+    }
+
+    #[test]
+    fn credits_never_jump_a_barrier() {
+        let (new, known) = (PeerId::random(), PeerId::random());
+        let mut fair = Fair::default();
+        fair.push(Some(new), "new");
+        fair.push(None, "swap");
+        fair.push(Some(known), "known");
+        let order: Vec<_> = std::iter::from_fn(|| fair.pop(favouring(known))).collect();
+        assert_eq!(order, ["new", "swap", "known"]);
+    }
+
+    #[test]
+    fn many_peers_without_credits_share_the_floor() {
+        let known = PeerId::random();
+        let mut fair = Fair::default();
+        for i in 0..20 {
+            fair.push(Some(PeerId::random()), i);
+        }
+        for _ in 0..30 {
+            fair.push(Some(known), -1);
+        }
+        let order: Vec<i32> = (0..40).filter_map(|_| fair.pop(favouring(known))).collect();
+        for (at, four) in order.chunks(4).enumerate() {
+            assert_eq!(four, [-1, -1, -1, at as i32]);
+        }
+    }
+
     #[test]
     fn peers_take_turns_and_barriers_keep_their_place() {
         let (a, b) = (PeerId::random(), PeerId::random());
@@ -247,7 +321,7 @@ mod tests {
         fair.push(None, "swap");
         fair.push(Some(b), "b2");
         fair.push(Some(a), "a4");
-        let order: Vec<_> = std::iter::from_fn(|| fair.pop()).collect();
+        let order: Vec<_> = std::iter::from_fn(|| fair.pop(|_| 1)).collect();
         assert_eq!(order, ["a1", "b1", "a2", "a3", "swap", "b2", "a4"]);
         assert!(fair.is_empty());
     }

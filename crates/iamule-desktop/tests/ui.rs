@@ -757,6 +757,69 @@ fn removing_access_asks_first() {
 }
 
 #[test]
+fn deleting_an_agent_asks_first_and_also_works_on_one_without_access() {
+    let window = window();
+    let models = agents_shown(&window);
+    let deleted = calls();
+    window.on_agent_delete({
+        let deleted = deleted.clone();
+        move |id| deleted.borrow_mut().push(id.to_string())
+    });
+    // "vscode" has no access: it is what piles up in the list.
+    for id in ["opencode", "vscode"] {
+        window.set_selected_agent(id.into());
+        show(&models, &window, &agents_fixture());
+        click(&window, "Borrar");
+        click(&window, "Cancelar");
+        assert!(
+            deleted.borrow().iter().all(|done| done != id),
+            "nothing before the answer"
+        );
+        click(&window, "Borrar");
+        click(&window, "Confirmar borrar agente");
+        assert_eq!(deleted.borrow().last().map(String::as_str), Some(id));
+    }
+    assert_eq!(deleted.borrow().len(), 2);
+}
+
+#[test]
+fn renaming_an_agent_offers_its_name_and_sends_the_new_one() {
+    let window = window();
+    let models = agents_shown(&window);
+    let renamed = calls();
+    window.on_agent_rename({
+        let renamed = renamed.clone();
+        move |id, name| renamed.borrow_mut().push(format!("{id}={name}"))
+    });
+    let current = agents_fixture().agents[0].name.clone();
+    let id = agents_fixture().agents[0].id.clone();
+    window.set_selected_agent(id.as_str().into());
+    show(&models, &window, &agents_fixture());
+    click(&window, "Renombrar");
+    let field = find(&window, "Nombre del agente");
+    assert_eq!(field.accessible_value().as_deref(), Some(current.as_str()));
+    field.set_accessible_value("Mi PC");
+    click(&window, "Guardar");
+    assert_eq!(*renamed.borrow(), [format!("{id}=Mi PC")]);
+    // An empty name sends nothing.
+    click(&window, "Renombrar");
+    find(&window, "Nombre del agente").set_accessible_value("");
+    click(&window, "Guardar");
+    assert_eq!(renamed.borrow().len(), 1);
+}
+
+#[test]
+fn the_requests_without_a_key_have_no_rename_or_delete() {
+    let window = window();
+    let models = agents_shown(&window);
+    let key = window.get_agents().iter().find(|r| !r.known).unwrap().key;
+    window.set_selected_agent(key);
+    show(&models, &window, &agents_fixture());
+    assert!(missing(&window, "Renombrar"));
+    assert!(missing(&window, "Borrar"));
+}
+
+#[test]
 fn configuring_opencode_asks_first_and_names_the_file() {
     let window = window();
     let models = agents_shown(&window);

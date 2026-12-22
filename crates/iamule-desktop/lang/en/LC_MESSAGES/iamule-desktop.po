@@ -87,6 +87,21 @@ msgstr "Its key will stop working. The agent stays in the list as “No access�
 msgid "Confirm remove access"
 msgstr "Confirm remove access"
 
+msgid "Rename"
+msgstr "Rename"
+
+msgid "Delete {}?"
+msgstr "Delete {}?"
+
+msgid "Its key will be removed and the agent will leave the list. Its past activity stays in the totals."
+msgstr "Its key will be removed and the agent will leave the list. Its past activity stays in the totals."
+
+msgid "Confirm delete agent"
+msgstr "Confirm delete agent"
+
+msgid "Rename agent"
+msgstr "Rename agent"
+
 msgid "Set up OpenCode"
 msgstr "Set up OpenCode"
 
@@ -389,6 +404,12 @@ msgstr "Share my GPU and memory"
 
 msgid "Off: this computer uses the network without serving models."
 msgstr "Off: this computer uses the network without serving models."
+
+msgid "Download model pieces"
+msgstr "Download model pieces"
+
+msgid "On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it never downloads."
+msgstr "On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it never downloads."
 
 msgid "Memory"
 msgstr "Memory"
@@ -718,8 +739,16 @@ msgid "Credits received"
 msgstr "Credits received"
 
 msgctxt "rust"
-msgid "given {} · received {} · confirmed {}"
-msgstr "given {} · received {} · confirmed {}"
+msgid "Priority"
+msgstr "Priority"
+
+msgctxt "rust"
+msgid "Who has done more work for this node goes first here: ×2 from 100,000 layer-tokens, ×3 from 1,000,000, ×4 from 10,000,000. One call in four still goes in turn, and the extra weight never takes from another PC what it holds within half of the cache memory. Credits count only at the node that signed them."
+msgstr "Who has done more work for this node goes first here: ×2 from 100,000 layer-tokens, ×3 from 1,000,000, ×4 from 10,000,000. One call in four still goes in turn, and the extra weight never takes from another PC what it holds within half of the cache memory. Credits count only at the node that signed them."
+
+msgctxt "rust"
+msgid "given {} · received {} · confirmed {} · priority here ×{} · there ×{}"
+msgstr "given {} · received {} · confirmed {} · priority here ×{} · there ×{}"
 
 msgctxt "rust"
 msgid "Other client"
@@ -740,6 +769,10 @@ msgstr "Working {} min"
 msgctxt "rust"
 msgid "Queued"
 msgstr "Queued"
+
+msgctxt "rust"
+msgid "Importing"
+msgstr "Importing"
 
 msgctxt "rust"
 msgid "Not used"
@@ -1212,6 +1245,10 @@ msgid "GPU libraries"
 msgstr "GPU libraries"
 
 msgctxt "rust"
+msgid "Already on this PC"
+msgstr "Already on this PC"
+
+msgctxt "rust"
 msgid "Hugging Face"
 msgstr "Hugging Face"
 
@@ -1224,8 +1261,8 @@ msgid "Other nodes of the network"
 msgstr "Other nodes of the network"
 
 msgctxt "rust"
-msgid "Local copy on this PC"
-msgstr "Local copy on this PC"
+msgid "Local copy on this PC: it does not use the internet"
+msgstr "Local copy on this PC: it does not use the internet"
 
 msgctxt "rust"
 msgid "Downloading"
@@ -1280,12 +1317,20 @@ msgid "Interrupted: IAMule was closed while it ran."
 msgstr "Interrupted: IAMule was closed while it ran."
 
 msgctxt "rust"
+msgid "Interrupted: IAMule was closed while it imported."
+msgstr "Interrupted: IAMule was closed while it imported."
+
+msgctxt "rust"
 msgid "The node is not running."
 msgstr "The node is not running."
 
 msgctxt "rust"
 msgid "It failed; the node's log has the details."
 msgstr "It failed; the node's log has the details."
+
+msgctxt "rust"
+msgid "It failed; the API's log has the details."
+msgstr "It failed; the API's log has the details."
 
 msgctxt "rust"
 msgid "Press Resume: it goes on from where it stopped."
@@ -1401,3 +1446,23 @@ msgstr "{} connected, {} serve layers"
 msgctxt "rust"
 msgid "no layers"
 msgstr "no layers"
+
+msgctxt "rust"
+msgid "Model pieces given"
+msgstr "Model pieces given"
+
+msgctxt "rust"
+msgid "Model pieces given, confirmed by receipts"
+msgstr "Model pieces given, confirmed by receipts"
+
+msgctxt "rust"
+msgid "Model pieces received"
+msgstr "Model pieces received"
+
+msgctxt "rust"
+msgid "Clients of this PC"
+msgstr "Clients of this PC"
+
+msgctxt "rust"
+msgid "Credits received include what the clients on this PC asked for through this node."
+msgstr "Credits received include what the clients on this PC asked for through this node."

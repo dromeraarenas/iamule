@@ -14,6 +14,7 @@ IAMule is a Rust workspace (`Cargo.toml`: `members = ["crates/*"]`, `exclude = [
 | `crates/iamule-desktop` (lib `iamule_desktop`, binary `iamule-app`) | Native Slint desktop window and tray icon talking to the node's local API. | `iamule-control`, `iamule-update` |
 | `crates/iamule-update` | Updates: asks GitHub for the latest release, downloads it, verifies the minisign (SLH-DSA) signature of `SHA256SUMS` with the compiled-in release key and the archive's SHA-256, extracts it into a per-user private folder and starts the installer in update mode (waiting for it to say it runs). | — |
 | `vendor/candle-core` | `candle-core 0.11.1` patched via `[patch.crates-io]` to ask `cudarc` for `dynamic-loading` so CUDA builds load CUDA DLLs on first use and still start without them. | — |
+| `vendor/libp2p-upnp` | `libp2p-upnp 0.7.0` patched via `[patch.crates-io]`: `igd-next 0.18` (PPPoE routers) and port mappings that point at the address the router is reached from, not at a virtual adapter. | — |
 
 ## Module map
 
@@ -140,8 +141,8 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
 - `crates/iamule-net/src/holdings.rs`: announces what each node holds.
 - `crates/iamule-net/src/pieces.rs`: `/iamule/pieces/0.1.0` piece slice transfer.
 - `crates/iamule-net/src/chat.rs`: `/iamule/chat/0.1.0` streamed chat protocol.
-- `crates/iamule-net/src/receipt.rs`: `/iamule/receipt/0.1.0` signed receipts for the work a peer ran.
-- `crates/iamule-net/src/ledger.rs`: per-peer accounting (given, received, confirmed by receipts) kept next to the identity file.
+- `crates/iamule-net/src/receipt.rs`: `/iamule/receipt/0.1.0` signed receipts for the work a peer ran and for the model pieces it gave; the node on a PC signs for what it carries for that PC's clients.
+- `crates/iamule-net/src/ledger.rs`: per-peer accounting (given, received, confirmed by receipts) kept next to the identity file, one ledger of layer-tokens and one of piece bytes.
 - `crates/iamule-net/src/gateway.rs`: `/iamule/gateway/0.1.0` client traffic relay through a local node.
 - `crates/iamule-net/src/nat.rs`: reachability and advertised address tracking.
 - `crates/iamule-net/src/amino.rs`: IPFS Amino DHT bootstrap discovery.

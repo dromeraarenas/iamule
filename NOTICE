@@ -13,4 +13,11 @@ as, or imply endorsement by, the official IAMule project.
 Third-party code: vendor/candle-core and vendor/i-slint-backend-winit (Slint's
 winit back end with a dead-key fix backported from Slint 1.19.1, used under
 GPL-3.0-only) are distributed under their own licenses; see the license files
-inside those directories.
+inside those directories. vendor/libp2p-upnp (libp2p-upnp 0.7.0 from
+rust-libp2p, MIT, modified: it uses igd-next 0.18 and asks the router to forward
+to the address that reaches it) keeps its license in that directory.
+
+Models: IAMule downloads model weights from their publishers; each keeps its own
+license. Muse Glimmer 1.5 (Meta) is licensed under Apache-2.0 and Meta also
+publishes a usage policy that its use must follow:
+https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md

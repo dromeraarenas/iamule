@@ -178,7 +178,18 @@ pub struct Credits {
     #[serde(deserialize_with = "count")]
     pub received: Option<u64>,
     pub peers: Vec<CreditPeer>,
+    /// Model pieces, in bytes; `None` if the node does not count them.
+    pub pieces: Option<PieceCredits>,
     pub formula: String,
+}
+
+/// Model pieces given and received, in bytes.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PieceCredits {
+    pub given: u64,
+    pub confirmed: u64,
+    pub received: u64,
 }
 
 /// A count that a node of an earlier version sent as a decimal number (its credits
@@ -190,6 +201,11 @@ fn count<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64
         .map(|n| n.round() as u64))
 }
 
+/// The weight of a peer the node says nothing about: one with no history.
+fn no_priority() -> u32 {
+    1
+}
+
 /// One peer's account.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -198,6 +214,12 @@ pub struct CreditPeer {
     pub given: u64,
     pub confirmed: u64,
     pub received: u64,
+    /// What it weighs on this node.
+    #[serde(default = "no_priority")]
+    pub priority_here: u32,
+    /// What this node likely weighs on it.
+    #[serde(default = "no_priority")]
+    pub priority_there: u32,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -269,6 +291,25 @@ mod tests {
         }]);
         assert!(serde_json::from_value::<Status>(json).unwrap().loading());
     }
+
+    #[test]
+    fn a_status_without_piece_credits_still_reads() {
+        let mut json = fixture();
+        json["credits"] = serde_json::json!({ "value": 1 });
+        let old: Status = serde_json::from_value(json).unwrap();
+        assert!(old.credits.pieces.is_none());
+        let mut json = fixture();
+        json["credits"] = serde_json::json!({
+            "pieces": { "given": 10, "confirmed": 4, "received": 7 },
+        });
+        let new: Status = serde_json::from_value(json).unwrap();
+        let pieces = new.credits.pieces.expect("the node counts pieces");
+        assert_eq!(
+            (pieces.given, pieces.confirmed, pieces.received),
+            (10, 4, 7)
+        );
+    }
+
     #[test]
     fn the_credits_of_a_node_of_an_earlier_version_still_read() {
         let mut json = fixture();
@@ -279,6 +320,14 @@ mod tests {
         assert_eq!(old.credits.value, Some(15));
         assert_eq!(old.credits.confirmed, None);
         assert!(old.credits.peers.is_empty());
+        // Peers of a node without priorities read too.
+        let mut json = fixture();
+        json["credits"] = serde_json::json!({
+            "peers": [{ "peer": "p", "given": 1, "confirmed": 0, "received": 2 }],
+        });
+        let unranked: Status = serde_json::from_value(json).unwrap();
+        let peer = &unranked.credits.peers[0];
+        assert_eq!((peer.priority_here, peer.priority_there), (1, 1));
         let mut json = fixture();
         json["credits"] = serde_json::json!({ "value": 7, "confirmed": 3, "received": null });
         let new: Status = serde_json::from_value(json).unwrap();

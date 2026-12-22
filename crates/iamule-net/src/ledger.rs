@@ -7,6 +7,9 @@
 //! received; the node keeps in `confirmed` how much of its `served` a peer has
 //! signed for, which can never exceed what the node measured itself.
 //!
+//! A second ledger of the same shape counts the bytes of model pieces
+//! (`NodeConfig::piece_ledger`), sent (`served`) and verified (`received`).
+//!
 //! Nothing here is redeemable or an economy: it is accounting, and the limits of
 //! what it proves are in `docs/2026-12-21-issue-197-creditos.md`.
 
@@ -49,7 +52,7 @@ pub enum Refused {
     NotNew,
 }
 
-/// Peers the ledger keeps: beyond it the ones with the least work give way, so
+/// Peers the ledger keeps: beyond it the ones that gave the least give way, so
 /// identities made up in bulk cannot make it grow without limit.
 const MAX_PEERS: usize = 4096;
 
@@ -61,10 +64,12 @@ struct Inner {
 }
 
 impl Inner {
-    /// Drops the peer with the least work, served and received together.
+    /// Drops the peer that gave this node the least and, among those that gave
+    /// the same, took the least: one that only takes never pushes out one that
+    /// gave.
     fn evict_quietest(&mut self) {
         let quietest = (self.accounts.iter())
-            .min_by_key(|(_, a)| a.served.saturating_add(a.received))
+            .min_by_key(|(_, a)| (a.received, a.served))
             .map(|(peer, _)| *peer);
         if let Some(peer) = quietest {
             self.accounts.remove(&peer);
@@ -104,6 +109,28 @@ impl Ledger {
         }
         apply(inner.accounts.entry(peer).or_default(), units);
         inner.dirty = true;
+    }
+
+    /// For two answers that do not agree: there is no telling which of the two
+    /// peers lied, so each loses the same, half of the smaller of their credits
+    /// here (`receipted`, what priority comes from). A lie thus costs its teller
+    /// as much as it can take from the other, and one without credit takes
+    /// nothing. What each ran for this node goes down by as much, or the next
+    /// receipt would give the credit back.
+    pub fn forfeit(&self, one: PeerId, other: PeerId) {
+        let mut inner = lock(&self.0);
+        let credit = |peer| inner.accounts.get(peer).map_or(0, |a| a.receipted);
+        let cut = credit(&one).min(credit(&other)) / 2;
+        if cut == 0 {
+            return;
+        }
+        for peer in [one, other] {
+            if let Some(account) = inner.accounts.get_mut(&peer) {
+                account.receipted -= cut;
+                account.received -= cut;
+                inner.dirty = true;
+            }
+        }
     }
 
     /// Takes the receipt of `peer`, which says it received `total` layer-tokens
@@ -327,6 +354,79 @@ mod tests {
         }
         assert_eq!(ledger.accounts().len(), MAX_PEERS);
         assert_eq!(ledger.account(&busy).served, 1_000_000);
+    }
+
+    /// A ledger where each peer ran `received` layer-tokens for this node, of
+    /// which `receipted` are signed for.
+    fn gave(accounts: &[(PeerId, u64, u64)]) -> Ledger {
+        let ledger = Ledger::default();
+        for &(peer, received, receipted) in accounts {
+            ledger.receive(peer, received);
+            ledger.receipted(peer, receipted);
+        }
+        ledger
+    }
+
+    fn credit(ledger: &Ledger, peer: PeerId) -> (u64, u64) {
+        let account = ledger.account(&peer);
+        (account.received, account.receipted)
+    }
+
+    #[test]
+    fn a_forfeit_costs_both_half_of_the_smaller_credit() {
+        let (a, b) = (peer(), peer());
+        let ledger = gave(&[(a, 1000, 1000), (b, 300, 200)]);
+        ledger.serve(a, 40);
+        ledger.forfeit(a, b);
+        assert_eq!(credit(&ledger, a), (900, 900));
+        assert_eq!(credit(&ledger, b), (200, 100));
+        assert_eq!(ledger.account(&a).served, 40, "what this node did stays");
+    }
+
+    #[test]
+    fn a_peer_without_credit_costs_and_loses_nothing() {
+        let (a, unsigned, stranger) = (peer(), peer(), peer());
+        let ledger = gave(&[(a, 100, 100), (unsigned, 100, 0)]);
+        ledger.forfeit(a, unsigned);
+        ledger.forfeit(unsigned, a);
+        ledger.forfeit(a, stranger);
+        ledger.forfeit(stranger, a);
+        assert_eq!(credit(&ledger, a), (100, 100));
+        assert_eq!(credit(&ledger, unsigned), (100, 0));
+        assert_eq!(ledger.accounts().len(), 2, "no account is opened");
+    }
+
+    #[test]
+    fn a_forfeit_never_leaves_more_receipted_than_received() {
+        let (a, b) = (peer(), peer());
+        let ledger = gave(&[(a, 7, 3), (b, 101, 101)]);
+        for _ in 0..5 {
+            ledger.forfeit(a, b);
+            for peer in [a, b] {
+                let (received, receipted) = credit(&ledger, peer);
+                assert!(receipted <= received, "{receipted} of {received}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_peer_that_gave_work_outlives_those_that_only_took() {
+        let ledger = Ledger::default();
+        let gave = peer();
+        ledger.receive(gave, 1);
+        for _ in 0..MAX_PEERS + 10 {
+            ledger.serve(peer(), 1_000);
+        }
+        assert_eq!(ledger.accounts().len(), MAX_PEERS);
+        assert_eq!(ledger.account(&gave).received, 1);
+    }
+
+    #[test]
+    fn signing_for_what_it_took_gives_a_peer_no_credit_here() {
+        let (ledger, a) = (Ledger::default(), peer());
+        ledger.serve(a, 1_000_000);
+        ledger.confirm(a, 1_000_000).unwrap();
+        assert_eq!(ledger.account(&a).receipted, 0);
     }
 
     #[test]

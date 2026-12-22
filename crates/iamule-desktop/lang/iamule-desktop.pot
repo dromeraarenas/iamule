@@ -87,6 +87,21 @@ msgstr ""
 msgid "Confirm remove access"
 msgstr ""
 
+msgid "Rename"
+msgstr ""
+
+msgid "Delete {}?"
+msgstr ""
+
+msgid "Its key will be removed and the agent will leave the list. Its past activity stays in the totals."
+msgstr ""
+
+msgid "Confirm delete agent"
+msgstr ""
+
+msgid "Rename agent"
+msgstr ""
+
 msgid "Set up OpenCode"
 msgstr ""
 
@@ -388,6 +403,12 @@ msgid "Share my GPU and memory"
 msgstr ""
 
 msgid "Off: this computer uses the network without serving models."
+msgstr ""
+
+msgid "Download model pieces"
+msgstr ""
+
+msgid "On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it never downloads."
 msgstr ""
 
 msgid "Memory"
@@ -718,7 +739,15 @@ msgid "Credits received"
 msgstr ""
 
 msgctxt "rust"
-msgid "given {} · received {} · confirmed {}"
+msgid "Priority"
+msgstr ""
+
+msgctxt "rust"
+msgid "Who has done more work for this node goes first here: ×2 from 100,000 layer-tokens, ×3 from 1,000,000, ×4 from 10,000,000. One call in four still goes in turn, and the extra weight never takes from another PC what it holds within half of the cache memory. Credits count only at the node that signed them."
+msgstr ""
+
+msgctxt "rust"
+msgid "given {} · received {} · confirmed {} · priority here ×{} · there ×{}"
 msgstr ""
 
 msgctxt "rust"
@@ -739,6 +768,10 @@ msgstr ""
 
 msgctxt "rust"
 msgid "Queued"
+msgstr ""
+
+msgctxt "rust"
+msgid "Importing"
 msgstr ""
 
 msgctxt "rust"
@@ -1212,6 +1245,10 @@ msgid "GPU libraries"
 msgstr ""
 
 msgctxt "rust"
+msgid "Already on this PC"
+msgstr ""
+
+msgctxt "rust"
 msgid "Hugging Face"
 msgstr ""
 
@@ -1224,7 +1261,7 @@ msgid "Other nodes of the network"
 msgstr ""
 
 msgctxt "rust"
-msgid "Local copy on this PC"
+msgid "Local copy on this PC: it does not use the internet"
 msgstr ""
 
 msgctxt "rust"
@@ -1280,11 +1317,19 @@ msgid "Interrupted: IAMule was closed while it ran."
 msgstr ""
 
 msgctxt "rust"
+msgid "Interrupted: IAMule was closed while it imported."
+msgstr ""
+
+msgctxt "rust"
 msgid "The node is not running."
 msgstr ""
 
 msgctxt "rust"
 msgid "It failed; the node's log has the details."
+msgstr ""
+
+msgctxt "rust"
+msgid "It failed; the API's log has the details."
 msgstr ""
 
 msgctxt "rust"
@@ -1400,4 +1445,24 @@ msgstr ""
 
 msgctxt "rust"
 msgid "no layers"
+msgstr ""
+
+msgctxt "rust"
+msgid "Model pieces given"
+msgstr ""
+
+msgctxt "rust"
+msgid "Model pieces given, confirmed by receipts"
+msgstr ""
+
+msgctxt "rust"
+msgid "Model pieces received"
+msgstr ""
+
+msgctxt "rust"
+msgid "Clients of this PC"
+msgstr ""
+
+msgctxt "rust"
+msgid "Credits received include what the clients on this PC asked for through this node."
 msgstr ""

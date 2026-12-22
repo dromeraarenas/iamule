@@ -1,6 +1,13 @@
 //! The cache admission policy: which sessions' caches go when a node runs out
 //! of cache memory, and when a call is refused instead.
 //!
+//! A PC that has done work for this node weighs more here (`weight`): a larger
+//! share of the cache memory, its idle caches go after those of lighter PCs, and
+//! its calls are served first (`backlog::Fair`, which keeps a floor for
+//! everyone). A PC with no history weighs 1 and has half of the memory. The extra
+//! weight counts over free memory and over what others hold above a half: what a
+//! PC holds within a half goes last, and never so that another passes its own.
+//!
 //! Pure on purpose: the node describes its sessions as `Cached` and applies
 //! the answer; nothing here reads a clock, the network or a model.
 
@@ -23,6 +30,19 @@ fn conversation(key: &Key) -> (PeerId, u64) {
     (key.0, key.1)
 }
 
+/// The most a PC can weigh.
+pub const MAX_WEIGHT: u32 = 4;
+/// Credits from which a PC weighs 2; each further step is ten times the last.
+pub const FIRST_STEP: u64 = 100_000;
+
+/// How much a PC weighs for the credits it has on this node.
+pub fn weight(credits: u64) -> u32 {
+    let steps = std::iter::successors(Some(FIRST_STEP), |step| Some(step * 10))
+        .take(MAX_WEIGHT as usize - 1)
+        .take_while(|&step| credits >= step);
+    1 + steps.count() as u32
+}
+
 /// One session as the policy sees it.
 #[derive(Clone, Debug)]
 pub struct Cached {
@@ -33,6 +53,8 @@ pub struct Cached {
     pub last_use: u64,
     /// Bytes reserved for the turn in progress, if there is one.
     pub committed: Option<u64>,
+    /// How much its PC weighs (`weight`).
+    pub weight: u32,
 }
 
 impl Cached {
@@ -77,6 +99,8 @@ pub struct Ask {
     /// Whether the caller announced the turn beforehand (only those can be
     /// refused for quota).
     pub announced: bool,
+    /// How much the asking PC weighs (`weight`).
+    pub weight: u32,
 }
 
 /// Why a call does not fit. `Display` starts with the wire code the caller
@@ -86,7 +110,8 @@ pub enum Refused {
     /// Not even dropping every cache that may be dropped makes room.
     Memory { needed: u64, room: u64 },
     /// Fitting would take a cache from a PC within its share, and the asking
-    /// PC would end above its own.
+    /// PC would end above its own; or from one within a half, and the asking PC
+    /// would end above the other half. `share` is the limit it would pass.
     Quota { needed: u64, share: u64 },
 }
 
@@ -95,7 +120,8 @@ impl fmt::Display for Refused {
         match self {
             Refused::Memory { needed, room } => write!(
                 f,
-                "{NO_ROOM_MEMORY}: the turn needs {needed} bytes of cache and this node can free {room}"
+                "{NO_ROOM_MEMORY}: the turn needs {needed} bytes of cache and this node can free {room}; \
+                 ask for fewer response tokens (max_tokens) or a shorter prompt"
             ),
             Refused::Quota { needed, share } => write!(
                 f,
@@ -106,10 +132,11 @@ impl fmt::Display for Refused {
     }
 }
 
-/// The quota: bytes of this node's cache one PC may hold before its caches go
-/// first. Half of it today; the credits will decide per PC.
-pub fn share(_pc: PeerId, cache_memory: u64) -> u64 {
-    cache_memory / 2
+/// The quota: bytes of this node's cache a PC of `weight` may hold before its
+/// caches go first: half of it, and an eighth more for each step above 1.
+pub fn share(weight: u32, cache_memory: u64) -> u64 {
+    let steps = u64::from(weight.clamp(1, MAX_WEIGHT) - 1);
+    cache_memory / 2 + cache_memory / 8 * steps
 }
 
 /// What a plan of drops came to.
@@ -118,6 +145,9 @@ struct Drops {
     /// Whether some dropped cache belonged to a PC other than the asker's that
     /// was within its share at that moment.
     hit_other_within_share: bool,
+    /// Whether one of those was holding no more than a half: a PC with no
+    /// history's share, which every PC keeps whatever the others weigh.
+    hit_other_within_half: bool,
     /// What the node holds once they are dropped.
     busy: u64,
     /// What each PC takes once they are dropped.
@@ -129,9 +159,11 @@ struct Drops {
 /// `asker`, the other visits of its conversation to this node (dropping one would
 /// only break the conversation) and those of a conversation with a turn in progress
 /// (in any of its visits). The order: caches of PCs above their share (recomputed
-/// after each drop), then the asker's PC's own other caches, then the rest; the
-/// idlest first within each group. A conversation's visits go together: the other
-/// visits of a dropped one go with it.
+/// after each drop), then the asker's PC's own other caches, then those of PCs
+/// holding more than a half (only a weight allows it), then the rest; within
+/// each group those of the lightest PC first, the idlest among equals. A
+/// conversation's visits go together: the other visits of a dropped one go with
+/// it.
 fn plan_drops(held: &[Cached], asker: Option<&Key>, extra: u64, cache_memory: u64) -> Drops {
     let asker_pc = asker.map(|key| key.0);
     let mut usage = usage(held, asker);
@@ -150,24 +182,32 @@ fn plan_drops(held: &[Cached], asker: Option<&Key>, extra: u64, cache_memory: u6
         .collect();
     let mut keys = Vec::new();
     let mut hit_other_within_share = false;
+    let mut hit_other_within_half = false;
+    let half = share(1, cache_memory);
     while busy.saturating_add(extra) > cache_memory {
-        let over = |c: &Cached| usage[&c.key.0] > share(c.key.0, cache_memory);
+        let over = |c: &Cached| usage[&c.key.0] > share(c.weight, cache_memory);
         let group = |c: &Cached| {
             if over(c) {
                 0
             } else if Some(c.key.0) == asker_pc {
                 1
-            } else {
+            } else if usage[&c.key.0] > half {
                 2
+            } else {
+                3
             }
         };
-        let Some(next) =
-            (0..candidates.len()).min_by_key(|&i| (group(candidates[i]), candidates[i].last_use))
-        else {
+        let order = |&i: &usize| {
+            let c = candidates[i];
+            (group(c), c.weight, c.last_use)
+        };
+        let Some(next) = (0..candidates.len()).min_by_key(order) else {
             break;
         };
         let dropped = candidates.swap_remove(next);
-        hit_other_within_share |= !over(dropped) && Some(dropped.key.0) != asker_pc;
+        let spared = !over(dropped) && Some(dropped.key.0) != asker_pc;
+        hit_other_within_share |= spared;
+        hit_other_within_half |= spared && usage[&dropped.key.0] <= half;
         // Its conversation's other visits go with it: alone, their caches serve nothing.
         let of = conversation(&dropped.key);
         let siblings = candidates.extract_if(.., |c| conversation(&c.key) == of);
@@ -180,6 +220,7 @@ fn plan_drops(held: &[Cached], asker: Option<&Key>, extra: u64, cache_memory: u6
     Drops {
         keys,
         hit_other_within_share,
+        hit_other_within_half,
         busy,
         usage,
     }
@@ -187,9 +228,11 @@ fn plan_drops(held: &[Cached], asker: Option<&Key>, extra: u64, cache_memory: u6
 
 /// Sessions to drop (in order) so `ask` fits in `cache_memory`, or why it cannot.
 /// Order: caches of PCs above their share, then the asker's own other caches,
-/// then the idlest of the rest. Turns in progress are never dropped. A PC is
+/// then those of PCs above a half, then the rest; lighter PCs' before heavier
+/// ones', the idlest among equals. Turns in progress are never dropped. A PC is
 /// refused for quota only when fitting takes a cache from another PC within its
-/// share and the asker would end above its own.
+/// share and the asker would end above its own, or from one within a half and
+/// the asker would end above the other half.
 pub fn make_room(held: &[Cached], ask: &Ask, cache_memory: u64) -> Result<Vec<Key>, Refused> {
     let asker = Some(&ask.key);
     let busy: u64 = held.iter().map(|c| c.taken_while(asker)).sum();
@@ -207,11 +250,16 @@ pub fn make_room(held: &[Cached], ask: &Ask, cache_memory: u64) -> Result<Vec<Ke
     }
     let pc = ask.key.0;
     let mine = drops.usage.get(&pc).copied().unwrap_or(0) + ask.extra;
-    let pc_share = share(pc, cache_memory);
-    if ask.announced && drops.hit_other_within_share && mine > pc_share {
+    // Taking from another's half, the asker's weight does not count.
+    let limit = if drops.hit_other_within_half {
+        cache_memory - share(1, cache_memory)
+    } else {
+        share(ask.weight, cache_memory)
+    };
+    if ask.announced && drops.hit_other_within_share && mine > limit {
         return Err(Refused::Quota {
             needed: ask.extra,
-            share: pc_share,
+            share: limit,
         });
     }
     Ok(drops.keys)
@@ -227,9 +275,10 @@ pub fn trim(held: &[Cached], cache_memory: u64) -> Vec<Key> {
 /// How many PCs take more than their share of `cache_memory`: those whose
 /// caches go first.
 pub fn over_share(held: &[Cached], cache_memory: u64) -> usize {
+    let weights: HashMap<PeerId, u32> = held.iter().map(|c| (c.key.0, c.weight)).collect();
     usage(held, None)
         .into_iter()
-        .filter(|&(pc, taken)| taken > share(pc, cache_memory))
+        .filter(|&(pc, taken)| taken > share(weights[&pc], cache_memory))
         .count()
 }
 
@@ -246,6 +295,7 @@ mod tests {
             bytes: (gb * GB as f64) as u64,
             last_use,
             committed: None,
+            weight: 1,
         }
     }
 
@@ -259,7 +309,142 @@ mod tests {
             key: (pc, id, 0),
             extra: (gb * GB as f64) as u64,
             announced,
+            weight: 1,
         }
+    }
+
+    fn weighing(mut c: Cached, weight: u32) -> Cached {
+        c.weight = weight;
+        c
+    }
+
+    #[test]
+    fn weight_grows_by_decades_and_is_capped() {
+        let cases = [
+            (0, 1),
+            (FIRST_STEP - 1, 1),
+            (FIRST_STEP, 2),
+            (10 * FIRST_STEP - 1, 2),
+            (10 * FIRST_STEP, 3),
+            (100 * FIRST_STEP, 4),
+            (u64::MAX, MAX_WEIGHT),
+        ];
+        for (credits, expected) in cases {
+            assert_eq!(weight(credits), expected, "{credits} credits");
+        }
+    }
+
+    #[test]
+    fn a_pc_with_credits_has_a_larger_share_and_a_new_one_keeps_half() {
+        assert_eq!(share(1, MEMORY), MEMORY / 2);
+        assert_eq!(share(2, MEMORY), MEMORY / 8 * 5);
+        assert_eq!(share(3, MEMORY), MEMORY / 4 * 3);
+        assert_eq!(share(4, MEMORY), MEMORY / 8 * 7);
+        assert_eq!(share(0, MEMORY), MEMORY / 2);
+        assert_eq!(share(9, MEMORY), share(MAX_WEIGHT, MEMORY));
+    }
+
+    #[test]
+    fn the_cache_of_a_pc_without_credits_goes_before_an_idler_one_with_credits() {
+        let (a, b, c) = (PeerId::random(), PeerId::random(), PeerId::random());
+        let held = [weighing(cached(a, 1, 4.5, 1), 2), cached(b, 1, 4.5, 2)];
+        assert_eq!(
+            make_room(&held, &ask(c, 1, 2.0, true), MEMORY),
+            Ok(vec![(b, 1, 0)])
+        );
+    }
+
+    #[test]
+    fn a_new_pc_still_gets_room_on_a_node_full_of_pcs_with_credits() {
+        let (a, b, c) = (PeerId::random(), PeerId::random(), PeerId::random());
+        let held = [
+            weighing(cached(a, 1, 5.0, 1), 4),
+            weighing(cached(b, 1, 5.0, 2), 4),
+        ];
+        assert_eq!(
+            make_room(&held, &ask(c, 1, 4.0, true), MEMORY),
+            Ok(vec![(a, 1, 0)])
+        );
+    }
+
+    fn heavy(asked: Ask) -> Ask {
+        Ask { weight: 4, ..asked }
+    }
+
+    #[test]
+    fn a_pc_with_credits_takes_what_others_hold_above_their_half_where_a_new_one_cannot() {
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let held = [weighing(cached(b, 1, 6.0, 1), 4)];
+        let refused = make_room(&held, &ask(a, 1, 7.0, true), MEMORY).unwrap_err();
+        assert!(matches!(refused, Refused::Quota { .. }), "{refused}");
+        assert_eq!(
+            make_room(&held, &heavy(ask(a, 1, 7.0, true)), MEMORY),
+            Ok(vec![(b, 1, 0)])
+        );
+    }
+
+    #[test]
+    fn a_pc_with_credits_never_takes_the_half_of_another() {
+        let (a, b) = (PeerId::random(), PeerId::random());
+        for held in [4.0, 5.0] {
+            let held = [cached(b, 1, held, 1)];
+            assert_eq!(
+                make_room(&held, &heavy(ask(a, 1, 7.0, true)), MEMORY),
+                Err(Refused::Quota {
+                    needed: 7 * GB,
+                    share: MEMORY / 2
+                })
+            );
+        }
+    }
+
+    /// The turn in progress of the PC with credits counts as its own: what it
+    /// asks beyond its half does not come out of another PC's.
+    #[test]
+    fn a_turn_in_progress_of_a_pc_with_credits_does_not_cost_another_its_half() {
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let held = [
+            weighing(committed(cached(a, 1, 1.0, 1), 4.0), 4),
+            cached(b, 1, 4.0, 2),
+        ];
+        // Another conversation of A.
+        let other = make_room(&held, &heavy(ask(a, 2, 4.0, true)), MEMORY);
+        assert!(matches!(other, Err(Refused::Quota { .. })), "{other:?}");
+        // The same one, announcing a longer turn: 1 held plus 7 more.
+        let longer = make_room(&held, &heavy(ask(a, 1, 7.0, true)), MEMORY);
+        assert!(matches!(longer, Err(Refused::Quota { .. })), "{longer:?}");
+    }
+
+    /// Whatever its weight, what a PC holds above a half goes before the cache
+    /// of one within it, however idle that one is.
+    #[test]
+    fn what_is_above_a_half_goes_before_a_pc_within_its_own() {
+        let (a, b, c) = (PeerId::random(), PeerId::random(), PeerId::random());
+        let held = [cached(b, 1, 3.0, 1), weighing(cached(a, 1, 6.0, 2), 4)];
+        assert_eq!(
+            make_room(&held, &ask(c, 1, 2.0, true), MEMORY),
+            Ok(vec![(a, 1, 0)])
+        );
+        // A heavier asker takes it too, and needing more than that, not B's.
+        assert_eq!(
+            make_room(&held, &heavy(ask(c, 1, 7.0, true)), MEMORY),
+            Ok(vec![(a, 1, 0)])
+        );
+        assert_eq!(
+            make_room(&held, &heavy(ask(c, 1, 8.0, true)), MEMORY),
+            Err(Refused::Quota {
+                needed: 8 * GB,
+                share: MEMORY / 2
+            })
+        );
+        assert_eq!(trim(&held, 8 * GB), vec![(a, 1, 0)]);
+    }
+
+    #[test]
+    fn a_pc_with_credits_counts_as_over_share_only_past_its_own() {
+        let a = PeerId::random();
+        let held = [weighing(cached(a, 1, 6.0, 1), 4)];
+        assert_eq!(over_share(&held, MEMORY), 0);
     }
 
     #[test]
@@ -323,6 +508,12 @@ mod tests {
         let refused = make_room(&held, &ask(a, 1, 5.0, true), MEMORY).unwrap_err();
         assert!(matches!(refused, Refused::Memory { .. }), "{refused}");
         assert!(refused.to_string().starts_with(NO_ROOM_MEMORY));
+    }
+
+    #[test]
+    fn the_memory_refusal_hints_at_asking_for_fewer_tokens() {
+        let text = Refused::Memory { needed: 9, room: 4 }.to_string();
+        assert!(text.contains("fewer response tokens"), "{text}");
     }
 
     #[test]

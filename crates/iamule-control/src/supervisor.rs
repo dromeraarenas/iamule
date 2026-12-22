@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use crate::CONTROL_ENV;
 use crate::files::{beside, read_status_json, status_json_file, write_atomic};
-use crate::mode::{MODE_FILE, Mode, SHARE_FILE, read_mode, read_share, write_switch};
+use crate::mode::{
+    DOWNLOAD_FILE, MODE_FILE, Mode, SHARE_FILE, read_download, read_mode, read_share, write_switch,
+};
 use crate::registry::{self, CHILDREN_FILE, Owner, Pair, Registry};
 
 /// What the supervisor says about the children of this identity.
@@ -64,6 +66,8 @@ pub struct Spec<'a> {
     pub mode: Mode,
     /// `serve` (offer this PC's resources) or `join` (only use the network).
     pub share: bool,
+    /// The node may download the pieces it chooses to serve (`-y`), within its disk budget.
+    pub download: bool,
     pub identity: &'a Path,
     /// The library id passed to the API as `--model-id`.
     pub model: Option<&'a str>,
@@ -82,6 +86,11 @@ pub fn child_args(spec: &Spec) -> (Vec<String>, Vec<String>) {
         "--identity".into(),
         identity.clone(),
     ];
+    // `--no-internet` does not block downloads from Hugging Face or the CDN, so Local
+    // never gets the permission.
+    if spec.download && spec.mode == Mode::Internet {
+        node.push("-y".into());
+    }
     let mut api = vec![
         "api".into(),
         "--http".into(),
@@ -118,6 +127,22 @@ fn kill_all(children: &mut [&mut Child]) {
 }
 
 const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// A child's log past this size starts over at the next start.
+const MAX_LOG_BYTES: u64 = 4 << 20;
+
+/// Opens a child's log to append: a restart must not wipe the warning of the run before
+/// (the API only writes on a failure, and a restart is what people try after one).
+fn open_log(path: &Path) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true);
+    if path.metadata().is_ok_and(|m| m.len() > MAX_LOG_BYTES) {
+        options.write(true).truncate(true);
+    } else {
+        options.append(true);
+    }
+    options.open(path)
+}
 
 pub struct Supervisor {
     identity: PathBuf,
@@ -251,6 +276,7 @@ impl Supervisor {
         let (node_args, api_args) = child_args(&Spec {
             mode,
             share,
+            download: self.download(),
             identity: &self.identity,
             model,
             origin: &self.origin,
@@ -334,7 +360,7 @@ impl Supervisor {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 command.creation_flags(CREATE_NO_WINDOW);
             }
-            let log = File::create(beside(&self.identity, log))?;
+            let log = open_log(&beside(&self.identity, log))?;
             command
                 .stdin(Stdio::null())
                 .stdout(log.try_clone()?)
@@ -363,6 +389,26 @@ impl Supervisor {
     /// Whether the node shares its resources (`serve`) or only uses the network (`join`).
     pub fn share(&self) -> bool {
         read_share(&beside(&self.identity, SHARE_FILE))
+    }
+
+    /// Whether the node may download the pieces it chooses to serve.
+    pub fn download(&self) -> bool {
+        read_download(&beside(&self.identity, DOWNLOAD_FILE))
+    }
+
+    /// Saves whether the node downloads and restarts running children. `Ok(true)` if
+    /// it restarted.
+    pub fn set_download(
+        &mut self,
+        download: bool,
+        model: Option<&str>,
+    ) -> Result<bool, ControlError> {
+        if download == self.download() {
+            return Ok(false);
+        }
+        write_switch(&beside(&self.identity, DOWNLOAD_FILE), download)
+            .map_err(|e| ControlError::Save(format!("{e:#}")))?;
+        self.restart(model)
     }
 
     /// Restarts the children if they are running, with what is saved now. `Ok(true)`
@@ -462,6 +508,7 @@ mod tests {
         let spec = |mode, share, model| Spec {
             mode,
             share,
+            download: true,
             identity: &identity,
             model,
             origin: ORIGIN,
@@ -474,6 +521,10 @@ mod tests {
         assert!(api.contains(&"--no-internet".to_string()));
         let has =
             |args: &[String], a: &str, b: &str| args.windows(2).any(|w| w[0] == a && w[1] == b);
+        assert!(!node.contains(&"-y".to_string()), "Local never downloads");
+        let (node, _) = child_args(&spec(Mode::Internet, true, None));
+        assert!(node.contains(&"-y".to_string()), "Internet may download");
+        assert!(!api.contains(&"-y".to_string()));
         assert!(has(&api, "--http", API_HTTP));
         assert!(has(&api, "--panel-origin", ORIGIN));
         assert!(has(&api, "--model-id", "qwen3-4b"));
@@ -483,6 +534,12 @@ mod tests {
             ..spec(Mode::Local, true, None)
         });
         assert!(has(&api, "--http", "127.0.0.1:5123"));
+
+        let (node, _) = child_args(&Spec {
+            download: false,
+            ..spec(Mode::Internet, true, None)
+        });
+        assert!(!node.contains(&"-y".to_string()), "no download, no -y");
 
         let (node, api) = child_args(&spec(Mode::Internet, false, None));
         assert_eq!(node[0], "join");
@@ -688,6 +745,21 @@ mod tests {
     }
 
     #[test]
+    fn downloading_is_on_by_default_and_the_choice_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sup = supervisor(dir.path());
+        assert!(sup.download());
+        assert_eq!(sup.set_download(true, None), Ok(false));
+        assert!(!dir.path().join(DOWNLOAD_FILE).exists());
+        assert_eq!(sup.set_download(false, None), Ok(false));
+        assert!(!sup.download());
+        assert_eq!(
+            fs::read_to_string(dir.path().join(DOWNLOAD_FILE)).unwrap(),
+            "off"
+        );
+    }
+
+    #[test]
     fn a_restart_while_stopped_does_nothing() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(supervisor(dir.path()).restart(None), Ok(false));
@@ -717,5 +789,27 @@ mod tests {
         assert_eq!(read_mode(&file), Mode::Internet);
         sup.set_mode(Mode::Local, false, None).unwrap();
         assert_eq!(read_mode(&file), Mode::Local);
+    }
+
+    #[test]
+    fn a_restart_keeps_what_the_log_already_says() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iamule-api.log");
+        writeln!(open_log(&path).unwrap(), "could not adopt").unwrap();
+        writeln!(open_log(&path).unwrap(), "second run").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "could not adopt\nsecond run\n"
+        );
+    }
+
+    #[test]
+    fn an_oversized_log_starts_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("iamule-api.log");
+        fs::write(&path, vec![b'x'; MAX_LOG_BYTES as usize + 1]).unwrap();
+        open_log(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
     }
 }

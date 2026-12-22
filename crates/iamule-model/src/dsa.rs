@@ -15,7 +15,7 @@ use candle_core::{Module, Tensor};
 use candle_nn::LayerNorm;
 use candle_transformers::quantized_nn::RmsNorm;
 
-use crate::kv::{DsaState, LayerState, Rows, capacity_after, truncate_layer};
+use crate::kv::{DsaState, LayerState, Rows, capacity_to, truncate_layer};
 use crate::mla::per_head;
 use crate::source::TensorSource;
 use crate::stage::{
@@ -133,7 +133,7 @@ impl DsaAttention {
         let latent = self.kv_a_norm.forward(&self.kv_a.forward(x)?)?.squeeze(0)?;
         let (keys, gates) = self.indexer.keys_and_gates(x)?;
         if cache.is_none() {
-            let room = capacity_after(0, total, self.limit);
+            let room = capacity_to(0, total, self.limit);
             *cache = Some(LayerState::Sparse(DsaState::new(
                 &latent, &keys, &gates, ix.kpool, room,
             )?));
@@ -141,7 +141,7 @@ impl DsaAttention {
         let Some(LayerState::Sparse(state)) = cache else {
             bail!("a sparse-attention layer holds another kind of state");
         };
-        state.reserve(capacity_after(state.capacity(), total, self.limit))?;
+        state.reserve(capacity_to(state.capacity(), total, self.limit))?;
 
         let qr = self.q_a_norm.forward(&self.q_a.forward(x)?)?;
         let q = self
@@ -633,7 +633,7 @@ mod tests {
         let (attn, _) = tiny_admitting(1024);
         let x = input(300, 11);
         let (whole, _) = in_calls(&attn, &x, &[300]);
-        // 1 + 255 fill the first granule, the next 44 cross it: 256 * 1.5 rounds to 512.
+        // 1 + 255 fill the first granule, the next 44 cross it: 300 rounds up to 512.
         let (steps, cache) = in_calls(&attn, &x, &[1, 255, 44]);
         assert_eq!(bits(&whole), bits(&steps));
         let state = state(&cache);

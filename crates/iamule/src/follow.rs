@@ -162,9 +162,9 @@ mod tests {
         assert_eq!(network.now(&peers), None);
         // Two nodes are on the 14B, one on GLM, though between them they could
         // afford GLM.
+        announcing(&mut lock(&peers), &name(2), false, 2000);
+        announcing(&mut lock(&peers), &name(2), false, 2000);
         announcing(&mut lock(&peers), &name(1), false, 2000);
-        announcing(&mut lock(&peers), &name(1), false, 2000);
-        announcing(&mut lock(&peers), &name(0), false, 2000);
         assert_eq!(network.now(&peers), Some(ModelId::Qwen3_14b));
     }
 
@@ -191,13 +191,13 @@ mod tests {
     #[test]
     fn nodes_that_offer_nothing_still_say_the_model_they_serve() {
         let (network, peers) = listening();
-        let glm = network.ladder.rungs[0].name.clone();
+        let glm = network.ladder.rungs[1].name.clone();
         // Two nodes of a fixed GLM (`serve --model-id`, or on a GPU): no offer.
         announcing(&mut lock(&peers), &glm, true, 0);
         announcing(&mut lock(&peers), &glm, true, 0);
         assert_eq!(network.now(&peers), Some(ModelId::Glm47Flash));
         // One vote each, those that offer and those that serve alike.
-        let small = network.ladder.rungs[2].name.clone();
+        let small = network.ladder.rungs[4].name.clone();
         for _ in 0..2 {
             announcing(&mut lock(&peers), &small, false, 10);
         }

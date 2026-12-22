@@ -11,8 +11,8 @@ use common::{
 };
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
 use iamule_net::{
-    AminoState, GATEWAY_PROTOCOL, Gateway, HOLDINGS_PROTOCOL, Keypair, Multiaddr, NetEvent,
-    NodeConfig, NodeHandle, PeerId, Protocol, spawn,
+    Activations, AminoState, GATEWAY_PROTOCOL, Gateway, HOLDINGS_PROTOCOL, Keypair, Multiaddr,
+    NetEvent, NodeConfig, NodeHandle, PeerId, Protocol, spawn,
 };
 use libp2p::kad::store::RecordStore;
 use libp2p::request_response::{self, ProtocolSupport};
@@ -1297,6 +1297,84 @@ async fn with_a_gateway_every_stage_call_goes_through_it() {
         .unwrap();
     assert_eq!(out.data, vec![3.0, 4.0, 6.0, 8.0]);
     assert!(!serving.is_finished(), "R saw a caller other than L");
+    serving.abort();
+}
+
+/// The gateway node measured what each node ran for the clients on its PC, so
+/// it is the one that counts it and signs for it.
+#[tokio::test]
+async fn the_gateway_counts_and_signs_for_the_clients_on_its_pc() {
+    let GatewaySetup {
+        l,
+        l_loopback,
+        serving,
+        ..
+    } = gateway_and_hidden_node(vec![QUIC.parse().unwrap()]).await;
+    serving.abort();
+    let (r, mut r_events) = spawn(NodeConfig {
+        dht_server: false,
+        holdings: Some(dense(0..4)),
+        ..local_config(QUIC, vec![l_loopback.clone()])
+    })
+    .unwrap();
+    // Answers the calls, and the notice that a turn is over, which has no rows.
+    let serving = tokio::spawn(async move {
+        while let Some(event) = r_events.recv().await {
+            if let NetEvent::StageRequest { request, reply, .. } = event {
+                let _ = reply.send(Ok(request.hidden));
+            }
+        }
+    });
+    let (c, mut c_events) = spawn(NodeConfig {
+        gateway: Gateway::Use,
+        dht_server: false,
+        ..local_config(QUIC, vec![l_loopback])
+    })
+    .unwrap();
+    let (l_id, r_id) = (l.peer_id(), r.peer_id());
+    timeout(
+        Duration::from_secs(10),
+        wait_for(
+            &mut c_events,
+            |e| matches!(e, NetEvent::PeerInfo { peer, .. } if *peer == r_id),
+        ),
+    )
+    .await
+    .expect("C never saw R through the gateway");
+
+    // 2 layers over 2 rows: 4 layer-tokens.
+    timeout(Duration::from_secs(10), c.forward(r_id, request(3)))
+        .await
+        .expect("the stage did not answer")
+        .unwrap();
+    assert_eq!(r.ledger().account(&l_id).served, 4);
+    assert_eq!(l.ledger().account(&r_id).received, 4);
+    assert_eq!(r.ledger().account(&l_id).confirmed, 0, "the turn goes on");
+
+    // Values that are not finite are no work: R counts what it sent, L does not.
+    let mut broken = request(3);
+    broken.hidden.data[0] = f32::NAN;
+    timeout(Duration::from_secs(10), c.forward(r_id, broken))
+        .await
+        .expect("the stage did not answer")
+        .unwrap();
+    assert_eq!(r.ledger().account(&l_id).served, 8);
+    assert_eq!(l.ledger().account(&r_id).received, 4);
+
+    let mut over = request(3);
+    over.hidden = Activations::default();
+    timeout(Duration::from_secs(10), c.forward(r_id, over))
+        .await
+        .expect("the notice was not answered")
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while r.ledger().account(&l_id).confirmed != 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the gateway never signed for the work");
+    assert_eq!(r.ledger().account(&c.peer_id()), Default::default());
     serving.abort();
 }
 

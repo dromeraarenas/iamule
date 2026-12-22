@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use iamule_model::{CHUNK, GreedyLm, HiddenDraft, LOOKUP_MAX, MtpDraft, Stage, computing_on};
 use iamule_net::{
-    Activations, NodeHandle, PeerId, StageFailed, StageRequest, is_cache_lost, is_no_room_memory,
-    is_no_room_quota, node_said,
+    Activations, Ledger, NodeHandle, PeerId, StageFailed, StageRequest, is_cache_lost,
+    is_no_room_memory, is_no_room_quota, node_said,
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
@@ -333,6 +333,11 @@ impl Stages {
         }
     }
 
+    /// What the node these calls go out from and each peer have done for each other.
+    pub(crate) fn ledger(&self) -> &Ledger {
+        self.node.ledger()
+    }
+
     /// The same, its node's own whole turns going to `whole`.
     pub(crate) fn with_whole(self, whole: Option<Arc<WholeLocal>>) -> Self {
         Self { whole, ..self }
@@ -343,11 +348,18 @@ impl Stages {
         self.own.is_some() && chain.iter().all(|hop| hop.peer == self.node.peer_id())
     }
 
-    /// Runs `request` on the stage of `peer`, as [`NodeHandle::forward`] does.
-    pub async fn forward(&self, peer: PeerId, request: StageRequest) -> Result<Activations> {
+    /// Runs `request` on the stage of `peer`, as [`NodeHandle::forward_expecting`]
+    /// does with `cols`.
+    pub async fn forward(
+        &self,
+        peer: PeerId,
+        request: StageRequest,
+        cols: Option<usize>,
+    ) -> Result<Activations> {
         let own = self.own.as_ref().filter(|_| peer == self.node.peer_id());
         let Some(own) = own else {
-            return self.node.forward(peer, request).await;
+            let cols = cols.and_then(|cols| u32::try_from(cols).ok());
+            return self.node.forward_expecting(peer, request, cols).await;
         };
         let stopped = || {
             anyhow::Error::from(StageFailed {
@@ -499,7 +511,8 @@ impl RemoteTarget {
             let (stages, peer) = (self.stages.clone(), hop.peer);
             runtime.spawn(async move {
                 let _ =
-                    tokio::time::timeout(TURN_OVER_TIMEOUT, stages.forward(peer, request)).await;
+                    tokio::time::timeout(TURN_OVER_TIMEOUT, stages.forward(peer, request, None))
+                        .await;
             });
         }
         // The servers get a receipt for the work they did (best effort, like the
@@ -609,6 +622,14 @@ impl RemoteTarget {
         let mut hidden: Vec<_> = chunks.iter().map(|_| None).collect();
         let mut predicted = Vec::new();
         let last = self.chain.len().saturating_sub(1);
+        // The width of what hop `h` answers: what the next one takes in. The last
+        // hop's is the ends' to judge (`predict` refuses a wrong one).
+        let width_after: Vec<Option<usize>> = (self.chain.iter().enumerate())
+            .map(|(h, hop)| {
+                let end = hop.layers.end as usize;
+                (h < last).then(|| self.ends.config().width_entering(end))
+            })
+            .collect();
         for wave in waves(chunks.len(), self.chain.len()) {
             for &(h, c) in &wave {
                 if h == 0 {
@@ -643,14 +664,15 @@ impl RemoteTarget {
                 Some((at, prepared.remove(at), a))
             });
             let stages = &self.stages;
+            let widths = &width_after;
             let plain = prepared
                 .into_iter()
                 .map(move |(h, c, peer, request)| async move {
-                    ((h, c), stages.forward(peer, request).await)
+                    ((h, c), stages.forward(peer, request, widths[h]).await)
                 });
             let audited_call = async move {
                 let (at, (h, c, _, request), audit) = audited?;
-                let send = move |peer, request| stages.forward(peer, request);
+                let send = move |peer, request| stages.forward(peer, request, widths[h]);
                 Some((at, ((h, c), audit.check(request, send).await)))
             };
             let (mut answers, audited) =
@@ -663,10 +685,7 @@ impl RemoteTarget {
             for ((h, c), answer) in answers {
                 let hop = &self.chain[h];
                 let left_out = hop.left_out();
-                // What the next hop takes in; the last hop's width is the ends' to judge
-                // (`predict` refuses a wrong one), so only its rows are checked here.
-                let width =
-                    (h < last).then(|| self.ends.config().width_entering(hop.layers.end as usize));
+                let width = width_after[h];
                 let answer = answer
                     .and_then(|a| answered_states(hop.peer, a, chunks[c].len(), width))
                     .map_err(|e| self.turn.failed(left_out, e))?;

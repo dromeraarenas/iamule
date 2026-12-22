@@ -206,15 +206,23 @@ pub fn in_mask(mask: u8, i: usize) -> bool {
 }
 
 impl Ladder {
-    /// GLM-4.7-Flash, Qwen3-14B and Qwen3-4B, with the needs of their manifests;
-    /// built once.
+    /// The built-in rungs, with the needs of their manifests; built once. Every
+    /// rung has a tool format (agents get whatever rung is served) and an open
+    /// license, and the rungs step down in memory (about 20, 17, 7, 4 and 2 GiB of
+    /// pieces); `docs/2026-12-21-issue-223-escalera.md` says why these.
     pub fn builtin() -> &'static Self {
         static LADDER: OnceLock<Ladder> = OnceLock::new();
         LADDER.get_or_init(|| {
-            let rungs = [ModelId::Glm47Flash, ModelId::Qwen3_14b, ModelId::Qwen3_4b]
-                .into_iter()
-                .map(Rung::of)
-                .collect();
+            let rungs = [
+                ModelId::Qwen36_35bA3b,
+                ModelId::Glm47Flash,
+                ModelId::Qwen3_14b,
+                ModelId::Qwen35_9b,
+                ModelId::Qwen3_4b,
+            ]
+            .into_iter()
+            .map(Rung::of)
+            .collect();
             Self { rungs }
         })
     }
@@ -230,12 +238,13 @@ impl Ladder {
     }
 
     /// The models of the ladder as a person reads them, by their files:
-    /// `GLM-4.7-Flash, Qwen3-14B and Qwen3-4B`.
+    /// `Qwen3.6-35B-A3B, GLM-4.7-Flash, Qwen3-14B, Qwen3.5-9B and Qwen3-4B`.
     pub fn names(&self) -> String {
         let names: Vec<&str> = (self.rungs.iter())
             .map(|r| {
                 let file = r.id.file().name.trim_end_matches(".gguf");
-                file.rsplit_once('-').map_or(file, |(name, _quant)| name)
+                let (name, _quant) = file.rsplit_once('-').unwrap_or((file, ""));
+                name.trim_end_matches("-UD")
             })
             .collect();
         match names.split_last() {
@@ -1111,17 +1120,65 @@ mod tests {
     }
 
     #[test]
-    fn the_builtin_ladder_goes_from_glm_to_the_4b() {
+    fn the_builtin_ladder_goes_from_qwen36_to_the_4b() {
         let ladder = Ladder::builtin();
         assert_eq!(
             ladder.ids(),
-            [ModelId::Glm47Flash, ModelId::Qwen3_14b, ModelId::Qwen3_4b]
+            [
+                ModelId::Qwen36_35bA3b,
+                ModelId::Glm47Flash,
+                ModelId::Qwen3_14b,
+                ModelId::Qwen35_9b,
+                ModelId::Qwen3_4b
+            ]
         );
         assert!(ladder.rungs.windows(2).all(|w| w[0].need > w[1].need));
         for (i, r) in ladder.rungs.iter().enumerate() {
             assert_eq!(ladder.rung_of(&r.name), Some(i));
         }
-        assert_eq!(ladder.names(), "GLM-4.7-Flash, Qwen3-14B and Qwen3-4B");
+        assert!(ladder.rungs.len() <= 8, "a node's accepts mask has 8 bits");
+        assert_eq!(
+            ladder.names(),
+            "Qwen3.6-35B-A3B, GLM-4.7-Flash, Qwen3-14B, Qwen3.5-9B and Qwen3-4B"
+        );
+    }
+
+    /// Agents get whatever rung is served, so every rung writes and reads tool
+    /// calls, and the base of the ladder stays small enough for one modest PC.
+    #[test]
+    fn every_builtin_rung_has_a_tool_format_and_the_base_is_small() {
+        let ladder = Ladder::builtin();
+        for r in &ladder.rungs {
+            assert!(crate::tools::dialect(r.id).is_some(), "{}", r.name);
+            assert!(!r.id.pieces_only(), "{}", r.name);
+        }
+        let base = ladder.rungs.last().unwrap();
+        assert!(base.need < 3 << 30, "{}", base.name);
+    }
+
+    /// What the network serves with `gib` GiB of pieces offered by one node of 16 GiB
+    /// of RAM that accepts every rung.
+    fn served_with(gib: f64) -> Option<ModelId> {
+        let ladder = Ladder::builtin();
+        let bytes = (gib * (1u64 << 30) as f64) as u64;
+        let offers = [Offer {
+            ram: 8 * GB,
+            accepts: ALL_RUNGS,
+            ..offer(None, bytes)
+        }];
+        ladder.affordable(&offers).map(|i| ladder.rungs[i].id)
+    }
+
+    /// The step of each rung of the ladder, by what the nodes offer in total.
+    #[test]
+    fn the_offered_memory_picks_the_rung() {
+        assert_eq!(served_with(3.0), None);
+        assert_eq!(served_with(5.0), Some(ModelId::Qwen3_4b));
+        assert_eq!(served_with(7.0), Some(ModelId::Qwen35_9b));
+        assert_eq!(served_with(13.0), Some(ModelId::Qwen3_14b));
+        assert_eq!(served_with(24.0), Some(ModelId::Glm47Flash));
+        assert_eq!(served_with(30.0), Some(ModelId::Qwen36_35bA3b));
+        assert_eq!(served_with(200.0), Some(ModelId::Qwen36_35bA3b));
     }
 
     /// Qwen3.5-35B-A3B stays off the ladder (`docs/2026-12-04-issue-66-qwen35.md`: it
@@ -1251,7 +1308,7 @@ mod tests {
                 ..offer(None, (gib * GIB) as u64)
             })
             .collect();
-        assert_eq!(ladder.affordable(&offers), Some(1));
+        assert_eq!(ladder.affordable(&offers), Some(2));
     }
 
     #[test]
@@ -1284,7 +1341,7 @@ mod tests {
     #[test]
     fn the_reserve_is_in_the_piece_bytes_each_factor_stands_for() {
         let ladder = Ladder::builtin();
-        for (i, factor) in [(0, DEFAULT_FACTOR_MOE), (1, DEFAULT_FACTOR_DENSE)] {
+        for (i, factor) in [(1, DEFAULT_FACTOR_MOE), (2, DEFAULT_FACTOR_DENSE)] {
             let r = &ladder.rungs[i];
             let want = (r.cache_reserve + r.coordinator) as f64 / factor;
             assert_eq!(ladder.reserve_pieces(i), want);

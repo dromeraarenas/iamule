@@ -524,7 +524,7 @@ fn node_file(status_file: &Path) -> Option<serde_json::Value> {
 }
 
 const CREDITS_FORMULA: &str = "1 crédito = 1 capa × 1 token que este nodo ejecutó para otro par";
-const CREDITS_NOTE: &str = "contabilidad por par; los recibos firmados confirman parte de lo dado; sin economía ni crédito canjeable";
+const CREDITS_NOTE: &str = "contabilidad por par; los recibos firmados confirman parte de lo dado; quien más ha aportado a este nodo pasa antes en él; sin economía ni crédito canjeable";
 
 /// What this node has given to and received from the network, in layer-tokens
 /// (one layer over one position of a call), per its ledger. Without a running
@@ -540,10 +540,39 @@ pub struct Credits {
     /// The busiest peers, with what each gave and received.
     #[serde(default)]
     pub peers: Vec<CreditPeer>,
+    /// Model pieces, in bytes; `None` if the node does not count them.
+    #[serde(default)]
+    pub pieces: Option<PieceCredits>,
     #[serde(skip_deserializing, default)]
     pub formula: &'static str,
     #[serde(skip_deserializing, default)]
     pub note: &'static str,
+}
+
+/// What this node has given to and received from others of model pieces, in bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PieceCredits {
+    pub given: u64,
+    /// Of `given`, what the peers signed receipts for.
+    pub confirmed: u64,
+    pub received: u64,
+}
+
+impl PieceCredits {
+    /// The totals of the pieces ledger in the node's status file.
+    fn of(json: &serde_json::Value) -> Option<Self> {
+        let figure = |key: &str| json.get(key)?.as_u64();
+        Some(Self {
+            given: figure("served")?,
+            confirmed: figure("confirmed")?,
+            received: figure("received")?,
+        })
+    }
+}
+
+/// The weight of a peer nobody says anything about: one with no history.
+fn no_priority() -> u32 {
+    1
 }
 
 /// One peer's account: its id only, as the peers list shows.
@@ -553,6 +582,12 @@ pub struct CreditPeer {
     pub given: u64,
     pub confirmed: u64,
     pub received: u64,
+    /// What it weighs in this node's queue and cache (`admission::weight`).
+    #[serde(default = "no_priority")]
+    pub priority_here: u32,
+    /// What this node likely weighs there, by what that peer signed for.
+    #[serde(default = "no_priority")]
+    pub priority_there: u32,
 }
 
 impl Credits {
@@ -560,6 +595,12 @@ impl Credits {
     fn of_node(json: Option<&serde_json::Value>) -> Self {
         let ledger = json.and_then(|json| json.get("ledger"));
         let figure = |key: &str| ledger?.get(key)?.as_u64();
+        let priority = |peer: &serde_json::Value, key: &str| {
+            let weight = peer.get(key).and_then(serde_json::Value::as_u64);
+            weight
+                .and_then(|w| u32::try_from(w).ok())
+                .unwrap_or_else(no_priority)
+        };
         let peers = ledger
             .and_then(|ledger| ledger.get("peers")?.as_array())
             .into_iter()
@@ -570,6 +611,8 @@ impl Credits {
                     given: p.get("served")?.as_u64()?,
                     confirmed: p.get("confirmed")?.as_u64()?,
                     received: p.get("received")?.as_u64()?,
+                    priority_here: priority(p, "priority_here"),
+                    priority_there: priority(p, "priority_there"),
                 })
             })
             .collect();
@@ -578,6 +621,7 @@ impl Credits {
             confirmed: figure("confirmed"),
             received: figure("received"),
             peers,
+            pieces: ledger.and_then(|ledger| PieceCredits::of(ledger.get("pieces")?)),
             formula: CREDITS_FORMULA,
             note: CREDITS_NOTE,
         }
@@ -1590,6 +1634,7 @@ mod tests {
             "run with IAMULE_WRITE_FIXTURE=1 to rewrite it"
         );
     }
+
     #[test]
     fn memory_carries_bytes_gib_and_gb() {
         let m = Memory::of(1 << 30);
@@ -1607,7 +1652,13 @@ mod tests {
         let entries = ladder_entries(Ladder::builtin());
         assert_eq!(
             entries.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            vec!["glm-4.7-flash", "qwen3-14b", "qwen3-4b"]
+            vec![
+                "qwen3.6-35b-a3b",
+                "glm-4.7-flash",
+                "qwen3-14b",
+                "qwen3.5-9b",
+                "qwen3-4b"
+            ]
         );
         assert!(entries[0].reserve.bytes > 0);
         assert!(entries.iter().all(|r| r.need.bytes > 0 && r.need.gib > 0.0));
@@ -1806,20 +1857,32 @@ mod tests {
         let figures = [
             (
                 round(ladder.needed(0, LADDER_UP_MARGIN)),
-                22.7,
+                27.5,
                 round(ladder.needed(0, LADDER_MARGIN)),
-                20.2,
+                24.5,
             ),
             (
                 round(ladder.needed(1, LADDER_UP_MARGIN)),
-                12.0,
+                22.7,
                 round(ladder.needed(1, LADDER_MARGIN)),
-                10.9,
+                20.2,
             ),
             (
                 round(ladder.needed(2, LADDER_UP_MARGIN)),
-                4.7,
+                12.0,
                 round(ladder.needed(2, LADDER_MARGIN)),
+                10.9,
+            ),
+            (
+                round(ladder.needed(3, LADDER_UP_MARGIN)),
+                6.0,
+                round(ladder.needed(3, LADDER_MARGIN)),
+                5.4,
+            ),
+            (
+                round(ladder.needed(4, LADDER_UP_MARGIN)),
+                4.7,
+                round(ladder.needed(4, LADDER_MARGIN)),
                 4.4,
             ),
         ];
@@ -2174,7 +2237,7 @@ mod tests {
                 .map(|e| e.id.as_str())
                 .collect::<Vec<_>>()
         );
-        let four = &views[2];
+        let four = &views[4];
         assert!(four.selected);
         // Every piece and client file is in the snapshot: complete on this PC.
         assert_eq!(four.status, Availability::Ready);
@@ -2199,13 +2262,13 @@ mod tests {
             ),
             (4.7, 4.4)
         );
-        assert_eq!(four.need, Some(status.model.ladder[2].need));
-        assert_eq!(four.reserve, Some(status.model.ladder[2].reserve));
-        assert_eq!(views[3].role, ModelRole::Draft);
-        assert!(!views[3].selectable);
-        assert_eq!(views[4].role, ModelRole::Library);
-        assert!(views[4].selectable, "el MoE se puede fijar directamente");
-        assert!(views[4].reserve.is_none());
+        assert_eq!(four.need, Some(status.model.ladder[4].need));
+        assert_eq!(four.reserve, Some(status.model.ladder[4].reserve));
+        assert_eq!(views[5].role, ModelRole::Draft);
+        assert!(!views[5].selectable);
+        assert_eq!(views[6].role, ModelRole::Library);
+        assert!(views[6].selectable, "el MoE se puede fijar directamente");
+        assert!(views[6].reserve.is_none());
         assert!(
             views
                 .iter()
@@ -2481,7 +2544,9 @@ mod tests {
             "ledger": {
                 "served": 120, "confirmed": 80, "received": 30,
                 "peers": [
-                    { "peer": "12D3KooWa", "served": 120, "confirmed": 80, "received": 0 },
+                    { "peer": "12D3KooWa", "served": 120, "confirmed": 80, "received": 0,
+                      "priority_here": 3, "priority_there": 2 },
+                    { "peer": "12D3KooWb", "served": 1, "confirmed": 0, "received": 0 },
                     { "peer": "broken" },
                 ],
             },
@@ -2493,18 +2558,49 @@ mod tests {
         );
         assert_eq!(
             credits.peers,
-            [CreditPeer {
-                peer: "12D3KooWa".into(),
-                given: 120,
-                confirmed: 80,
-                received: 0
-            }]
+            [
+                CreditPeer {
+                    peer: "12D3KooWa".into(),
+                    given: 120,
+                    confirmed: 80,
+                    received: 0,
+                    priority_here: 3,
+                    priority_there: 2,
+                },
+                // A node that says nothing about priority has nobody ahead.
+                CreditPeer {
+                    peer: "12D3KooWb".into(),
+                    given: 1,
+                    confirmed: 0,
+                    received: 0,
+                    priority_here: 1,
+                    priority_there: 1,
+                }
+            ]
         );
         assert!(credits.note.contains("sin economía"));
         // A status file from a node without a ledger says nothing.
         let old = Credits::of_node(Some(&serde_json::json!({ "updated": 1 })));
         assert_eq!((old.value, old.confirmed, old.received), (None, None, None));
     }
+
+    #[test]
+    fn the_piece_credits_are_read_from_the_node() {
+        let json = serde_json::json!({
+            "ledger": { "pieces": { "served": 10, "confirmed": 4, "received": 7 } },
+        });
+        assert_eq!(
+            Credits::of_node(Some(&json)).pieces,
+            Some(PieceCredits {
+                given: 10,
+                confirmed: 4,
+                received: 7,
+            })
+        );
+        let old = serde_json::json!({ "ledger": { "served": 1 } });
+        assert_eq!(Credits::of_node(Some(&old)).pieces, None);
+    }
+
     #[test]
     fn the_chosen_model_is_read_from_the_saved_choice() {
         let dir = tempfile::tempdir().unwrap();
