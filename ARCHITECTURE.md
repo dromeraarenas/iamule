@@ -14,6 +14,7 @@ IAMule is a Rust workspace (`Cargo.toml`: `members = ["crates/*"]`, `exclude = [
 | `crates/iamule-desktop` (lib `iamule_desktop`, binary `iamule-app`) | Native Slint desktop window and tray icon talking to the node's local API. | `iamule-control`, `iamule-update` |
 | `crates/iamule-update` | Updates: asks GitHub for the latest release, downloads it, verifies the minisign (SLH-DSA) signature of `SHA256SUMS` with the compiled-in release key and the archive's SHA-256, extracts it into a per-user private folder and starts the installer in update mode (waiting for it to say it runs). | — |
 | `vendor/candle-core` | `candle-core 0.11.1` patched via `[patch.crates-io]` to ask `cudarc` for `dynamic-loading` so CUDA builds load CUDA DLLs on first use and still start without them. | — |
+| `vendor/libp2p-upnp` | `libp2p-upnp 0.7.0` patched via `[patch.crates-io]`: `igd-next 0.18` (PPPoE routers) and port mappings that point at the address the router is reached from, not at a virtual adapter. | — |
 
 ## Module map
 

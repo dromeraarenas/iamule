@@ -16,6 +16,11 @@ repository = "https://github.com/dromeraarenas/iamule"
 # i-slint-backend-winit 1.17.1 as published, but with the dead-key fix of Slint 1.19.1 (see
 # vendor/i-slint-backend-winit/event_loop.rs): on Windows, dead key + e typed an accent and then e.
 # Slint 1.19 itself cannot be used yet: it conflicts with libp2p-swarm's `js-sys` pin.
+#
+# libp2p-upnp 0.7.0 as published, but on igd-next 0.18 (routers that only offer
+# WANPPPConnection) and asking the router to forward to the address this PC reaches it
+# from, not to whichever private address it listens on (see vendor/libp2p-upnp/src/lib.rs).
 [patch.crates-io]
 candle-core = { path = "vendor/candle-core" }
 i-slint-backend-winit = { path = "vendor/i-slint-backend-winit" }
+libp2p-upnp = { path = "vendor/libp2p-upnp" }
