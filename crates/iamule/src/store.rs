@@ -37,6 +37,8 @@ pub trait PeerPieces: Send + Sync {
     fn fetch(&self, id: &PieceId, len: u64, stop: &dyn Fn() -> bool) -> Result<Vec<u8>>;
     /// The bytes `fetch` returned for `id` did not pass the manifest's SHA-256.
     fn rejected(&self, id: &PieceId);
+    /// The bytes `fetch` gave passed the check and are stored.
+    fn accepted(&self, _id: &PieceId, _bytes: u64) {}
     /// What each node has given in this download so far. Only for the Downloads screen.
     fn given(&self) -> Vec<PeerRow> {
         Vec::new()
@@ -825,7 +827,9 @@ impl PieceStore {
             .with_context(|| format!("piece {} is not in the manifest", id.key()))?;
         ensure!(!(halt.stop)(), "stopped");
         let bytes = peers.fetch(id, len, halt.stop)?;
-        self.verify_and_store(id, &bytes, halt, || peers.rejected(id))
+        self.verify_and_store(id, &bytes, halt, || peers.rejected(id))?;
+        peers.accepted(id, len);
+        Ok(())
     }
 
     /// Checks the bytes of a whole piece against the manifest and stores them. `on_bad`
@@ -3137,6 +3141,7 @@ mod tests {
         aside: Mutex<HashSet<PieceId>>,
         fetched: Mutex<Vec<PieceId>>,
         rejected: Mutex<Vec<PieceId>>,
+        accepted: Mutex<Vec<(PieceId, u64)>>,
         /// What `given` reports.
         report: Vec<PeerRow>,
     }
@@ -3152,6 +3157,7 @@ mod tests {
                 aside: Default::default(),
                 fetched: Default::default(),
                 rejected: Default::default(),
+                accepted: Default::default(),
                 report: Vec::new(),
             })
         }
@@ -3198,6 +3204,9 @@ mod tests {
             self.aside.lock().unwrap().insert(*id);
             self.rejected.lock().unwrap().push(*id);
         }
+        fn accepted(&self, id: &PieceId, bytes: u64) {
+            self.accepted.lock().unwrap().push((*id, bytes));
+        }
         fn given(&self) -> Vec<PeerRow> {
             self.report.clone()
         }
@@ -3237,6 +3246,33 @@ mod tests {
             .unwrap();
         assert_all_stored(&fx, &store, &ids);
         assert_eq!(peers.fetched().len(), ids.len());
+    }
+
+    #[test]
+    fn a_piece_from_a_peer_is_accepted_only_once_it_verifies() {
+        let fx = fixture(0);
+        fx.server.set_mode(Mode::Gone);
+        let (store, ids) = (fx.store(), all_pieces(&fx));
+        let good = FakePeers::new(&fx, Peer::Good);
+        store
+            .fetch_all(&ids, &Arc::new(AtomicBool::new(false)), Some(good.clone()))
+            .unwrap();
+        let mut accepted = good.accepted.lock().unwrap().clone();
+        let mut wanted: Vec<_> = (ids.iter())
+            .map(|id| (*id, fx.expected(id).len() as u64))
+            .collect();
+        accepted.sort_by_key(|(id, _)| id.key());
+        wanted.sort_by_key(|(id, _)| id.key());
+        assert_eq!(accepted, wanted);
+
+        let fx = fixture(0);
+        let store = fx.store();
+        let bad = FakePeers::new(&fx, Peer::Bad);
+        fetch_all_holding_http(&fx, &store, &bad, || {
+            !bad.rejected.lock().unwrap().is_empty()
+        })
+        .unwrap();
+        assert!(bad.accepted.lock().unwrap().is_empty());
     }
 
     #[test]

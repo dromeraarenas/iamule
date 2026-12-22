@@ -6,6 +6,11 @@
 //! download; a node that fails, or sends bytes that do not pass, is set aside for the
 //! rest of the call and the piece goes to another source. The failure also costs it
 //! priority for 60 s in later downloads of the same node.
+//!
+//! Both sides note the bytes in their ledger of pieces: the sender as it hands them
+//! over, the receiver once a piece passes the check. When a download ends, the
+//! receiver signs for them (`iamule_net`'s receipts). Accounting only: it gives no
+//! priority.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -16,8 +21,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use iamule_model::PieceId;
 use iamule_net::{
-    Holdings, NodeHandle, PIECE_NOT_STORED, PIECES_BUSY, PeerId, PieceRequest, PieceResponse,
-    is_pieces_busy,
+    Holdings, Ledger, NodeHandle, PIECE_NOT_STORED, PIECES_BUSY, PeerId, PieceRequest,
+    PieceResponse, is_pieces_busy,
 };
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
@@ -70,6 +75,8 @@ pub(crate) struct PieceLane {
     served: Arc<Mutex<Given>>,
     /// What this node has given to others, published in its status.
     counters: Arc<Counters>,
+    /// The bytes given to each peer.
+    ledger: Ledger,
 }
 
 /// What the lane has given since it last said so.
@@ -111,12 +118,17 @@ impl Drop for Slot {
 
 impl PieceLane {
     /// One node's lane: adds delivered bytes to the shared counters.
-    pub(crate) fn new(stores: Vec<Arc<PieceStore>>, counters: Arc<Counters>) -> Self {
+    pub(crate) fn new(
+        stores: Vec<Arc<PieceStore>>,
+        counters: Arc<Counters>,
+        ledger: Ledger,
+    ) -> Self {
         Self {
             stores: stores.into(),
             serving: Arc::new(AtomicUsize::new(0)),
             served: Arc::new(Mutex::new(Given::new())),
             counters,
+            ledger,
         }
     }
 
@@ -171,6 +183,7 @@ impl PieceLane {
     /// Adds `bytes` given to `peer` and, every `SERVING_LOG_EVERY`, says how much.
     fn count(&self, peer: PeerId, bytes: u64) {
         self.counters.share_bytes(bytes);
+        self.ledger.serve(peer, bytes);
         transfers::global().gave(&short_peer(&peer), bytes);
         let mut served = lock(&self.served);
         served.bytes += bytes;
@@ -484,6 +497,13 @@ impl PeerPieces for NetPieces {
         rows
     }
 
+    fn accepted(&self, id: &PieceId, bytes: u64) {
+        // Taken out: a piece counts once.
+        if let Some(peer) = lock(&self.state).from.remove(id) {
+            self.node.piece_ledger().receive(peer, bytes);
+        }
+    }
+
     fn rejected(&self, id: &PieceId) {
         let Some(peer) = lock(&self.state).reject(id) else {
             return;
@@ -497,7 +517,8 @@ impl PeerPieces for NetPieces {
     }
 }
 
-/// The summary of the call, when its last thread lets go of the source.
+/// The summary of the call, and the receipts for what it gave, when its last thread
+/// lets go of the source.
 impl Drop for NetPieces {
     fn drop(&mut self) {
         for (peer, got) in &lock(&self.state).given {
@@ -510,6 +531,13 @@ impl Drop for NetPieces {
                 mb_per_s = format!("{:.1}", mb / secs),
                 "fetched from peer"
             );
+            // Nothing is sent to a node none of whose pieces passed.
+            let (node, model, peer) = (self.node.clone(), self.model.clone(), *peer);
+            self.rt.spawn(async move {
+                if let Err(e) = node.send_piece_receipt(peer, &model).await {
+                    debug!(%peer, "receipt for pieces not sent: {e:#}");
+                }
+            });
         }
     }
 }
@@ -642,7 +670,7 @@ mod tests {
     }
 
     fn test_lane(stores: Vec<Arc<PieceStore>>) -> PieceLane {
-        PieceLane::new(stores, Arc::new(Counters::default()))
+        PieceLane::new(stores, Arc::default(), Ledger::default())
     }
 
     async fn ask_lane(lane: &PieceLane, request: PieceRequest) -> PieceResponse {
@@ -712,7 +740,7 @@ mod tests {
         let id = node_pieces(&full)[0];
         let whole = full.read(&id).unwrap();
         let counters = Arc::new(Counters::default());
-        let lane = PieceLane::new(vec![full.clone()], counters.clone());
+        let lane = PieceLane::new(vec![full.clone()], counters.clone(), Ledger::default());
 
         let slice = ask_lane(&lane, request(&full, &id, 3, 5)).await.unwrap();
         assert_eq!(counters.bytes_shared(), slice.len() as u64);
@@ -731,6 +759,74 @@ mod tests {
         lane.answer(PeerId::random(), request(&full, &id, 0, 1), reply);
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!(counters.bytes_shared(), (slice.len() + all.len()) as u64);
+    }
+
+    #[tokio::test]
+    async fn bytes_given_are_noted_in_the_piece_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = tiny_store(&dir, "full", true);
+        let id = node_pieces(&full)[0];
+        let ledger = Ledger::default();
+        let lane = PieceLane::new(vec![full.clone()], Arc::default(), ledger.clone());
+        let peer = PeerId::random();
+        let (reply, answer) = oneshot::channel();
+        lane.answer(peer, request(&full, &id, 3, 5), reply);
+        answer.await.unwrap().unwrap();
+        assert_eq!(ledger.account(&peer).served, 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_verified_piece_is_noted_as_received_from_its_sender() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = tiny_store(&dir, "full", true);
+        let server = serve_pieces(Some(full.clone()), all_layers()).await;
+        let asker = asker(&[&server]).await;
+        let source = asker.source();
+        let id = node_pieces(&full)[0];
+        let got = fetch(&source, &full, id).await.unwrap();
+        let ledger = asker.node.piece_ledger();
+        let from = server.node.peer_id();
+        assert_eq!(ledger.account(&from).received, 0, "not checked yet");
+        source.accepted(&id, got.len() as u64);
+        assert_eq!(ledger.account(&from).received, got.len() as u64);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_piece_with_bad_bytes_is_never_signed_for() {
+        let asker = asker(&[]).await;
+        let peer = PeerId::random();
+        let source = NetPieces::new(
+            asker.node.clone(),
+            asker.table.clone(),
+            TINY,
+            asker.failures.clone(),
+        );
+        lock(&source.state).from.insert(EXPERT, peer);
+        source.rejected(&EXPERT);
+        source.accepted(&EXPERT, 10);
+        assert_eq!(asker.node.piece_ledger().account(&peer).received, 0);
+        assert_eq!(asker.node.piece_ledger().unreceipted(peer), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_download_ends_with_a_receipt_for_the_verified_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = tiny_store(&dir, "full", true);
+        let server = serve_pieces(Some(full.clone()), all_layers()).await;
+        let asker = asker(&[&server]).await;
+        let source = asker.source();
+        let id = node_pieces(&full)[0];
+        let len = fetch(&source, &full, id).await.unwrap().len() as u64;
+        source.accepted(&id, len);
+        drop(source);
+        let (given, to) = (server.node.piece_ledger(), asker.node.peer_id());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while given.account(&to).confirmed != len {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no receipt for the download");
     }
 
     #[tokio::test]
@@ -780,7 +876,12 @@ mod tests {
     }
 
     async fn serve_lane(lane: PieceLane, holdings: Holdings) -> Server {
-        let (node, mut events) = iamule_net::spawn(loopback(vec![])).unwrap();
+        // The node takes receipts for what its lane gives.
+        let config = iamule_net::NodeConfig {
+            piece_ledger: lane.ledger.clone(),
+            ..loopback(vec![])
+        };
+        let (node, mut events) = iamule_net::spawn(config).unwrap();
         let addr = listening_addr(&mut events).await.unwrap();
         node.announce(Some(holdings));
         let task = tokio::spawn(async move {

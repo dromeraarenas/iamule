@@ -1446,3 +1446,23 @@ msgstr "{} connected, {} serve layers"
 msgctxt "rust"
 msgid "no layers"
 msgstr "no layers"
+
+msgctxt "rust"
+msgid "Model pieces given"
+msgstr "Model pieces given"
+
+msgctxt "rust"
+msgid "Model pieces given, confirmed by receipts"
+msgstr "Model pieces given, confirmed by receipts"
+
+msgctxt "rust"
+msgid "Model pieces received"
+msgstr "Model pieces received"
+
+msgctxt "rust"
+msgid "Clients of this PC"
+msgstr "Clients of this PC"
+
+msgctxt "rust"
+msgid "Credits received include what the clients on this PC asked for through this node."
+msgstr "Credits received include what the clients on this PC asked for through this node."

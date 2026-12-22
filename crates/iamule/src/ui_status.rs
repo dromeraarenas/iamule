@@ -540,10 +540,34 @@ pub struct Credits {
     /// The busiest peers, with what each gave and received.
     #[serde(default)]
     pub peers: Vec<CreditPeer>,
+    /// Model pieces, in bytes; `None` if the node does not count them.
+    #[serde(default)]
+    pub pieces: Option<PieceCredits>,
     #[serde(skip_deserializing, default)]
     pub formula: &'static str,
     #[serde(skip_deserializing, default)]
     pub note: &'static str,
+}
+
+/// What this node has given to and received from others of model pieces, in bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PieceCredits {
+    pub given: u64,
+    /// Of `given`, what the peers signed receipts for.
+    pub confirmed: u64,
+    pub received: u64,
+}
+
+impl PieceCredits {
+    /// The totals of the pieces ledger in the node's status file.
+    fn of(json: &serde_json::Value) -> Option<Self> {
+        let figure = |key: &str| json.get(key)?.as_u64();
+        Some(Self {
+            given: figure("served")?,
+            confirmed: figure("confirmed")?,
+            received: figure("received")?,
+        })
+    }
 }
 
 /// The weight of a peer nobody says anything about: one with no history.
@@ -597,6 +621,7 @@ impl Credits {
             confirmed: figure("confirmed"),
             received: figure("received"),
             peers,
+            pieces: ledger.and_then(|ledger| PieceCredits::of(ledger.get("pieces")?)),
             formula: CREDITS_FORMULA,
             note: CREDITS_NOTE,
         }
@@ -2557,6 +2582,23 @@ mod tests {
         let old = Credits::of_node(Some(&serde_json::json!({ "updated": 1 })));
         assert_eq!((old.value, old.confirmed, old.received), (None, None, None));
     }
+    #[test]
+    fn the_piece_credits_are_read_from_the_node() {
+        let json = serde_json::json!({
+            "ledger": { "pieces": { "served": 10, "confirmed": 4, "received": 7 } },
+        });
+        assert_eq!(
+            Credits::of_node(Some(&json)).pieces,
+            Some(PieceCredits {
+                given: 10,
+                confirmed: 4,
+                received: 7,
+            })
+        );
+        let old = serde_json::json!({ "ledger": { "served": 1 } });
+        assert_eq!(Credits::of_node(Some(&old)).pieces, None);
+    }
+
     #[test]
     fn the_chosen_model_is_read_from_the_saved_choice() {
         let dir = tempfile::tempdir().unwrap();

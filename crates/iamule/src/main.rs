@@ -286,6 +286,7 @@ impl NetArgs {
         let remembered = Remembered::load(&identity.with_extension("nodes"), SystemTime::now());
         let mut config = self.node_config(Some(keypair), remembered.addrs())?;
         config.ledger = Ledger::load(&identity.with_extension("ledger"));
+        config.piece_ledger = Ledger::load(&identity.with_extension("pieces.ledger"));
         Ok(config)
     }
 

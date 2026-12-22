@@ -140,8 +140,8 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
 - `crates/iamule-net/src/holdings.rs`: announces what each node holds.
 - `crates/iamule-net/src/pieces.rs`: `/iamule/pieces/0.1.0` piece slice transfer.
 - `crates/iamule-net/src/chat.rs`: `/iamule/chat/0.1.0` streamed chat protocol.
-- `crates/iamule-net/src/receipt.rs`: `/iamule/receipt/0.1.0` signed receipts for the work a peer ran.
-- `crates/iamule-net/src/ledger.rs`: per-peer accounting (given, received, confirmed by receipts) kept next to the identity file.
+- `crates/iamule-net/src/receipt.rs`: `/iamule/receipt/0.1.0` signed receipts for the work a peer ran and for the model pieces it gave; the node on a PC signs for what it carries for that PC's clients.
+- `crates/iamule-net/src/ledger.rs`: per-peer accounting (given, received, confirmed by receipts) kept next to the identity file, one ledger of layer-tokens and one of piece bytes.
 - `crates/iamule-net/src/gateway.rs`: `/iamule/gateway/0.1.0` client traffic relay through a local node.
 - `crates/iamule-net/src/nat.rs`: reachability and advertised address tracking.
 - `crates/iamule-net/src/amino.rs`: IPFS Amino DHT bootstrap discovery.

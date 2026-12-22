@@ -612,6 +612,7 @@ pub(crate) fn loopback(bootstrap: Vec<Multiaddr>) -> NodeConfig {
         remembered: Vec::new(),
         amino_budget: None,
         ledger: Ledger::default(),
+        piece_ledger: Ledger::default(),
     }
 }
 

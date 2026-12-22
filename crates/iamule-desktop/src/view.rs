@@ -957,6 +957,23 @@ pub fn credits_view(status: &Status) -> Vec<(String, String)> {
             ),
         ),
     ];
+    let pieces = credits.pieces.as_ref();
+    let size = |bytes: Option<u64>| bytes.map_or_else(unmeasured, size_text);
+    rows.extend([
+        (tr("Model pieces given"), size(pieces.map(|p| p.given))),
+        (
+            tr("Model pieces given, confirmed by receipts"),
+            size(pieces.map(|p| p.confirmed)),
+        ),
+        (
+            tr("Model pieces received"),
+            size(pieces.map(|p| p.received)),
+        ),
+        (
+            tr("Clients of this PC"),
+            tr("Credits received include what the clients on this PC asked for through this node."),
+        ),
+    ]);
     rows.extend(contribution_rows(&status.contribution));
     rows.extend(credits.peers.iter().take(PEERS_SHOWN).map(|p| {
         let figures = [p.given, p.received, p.confirmed].map(|n| decimal(n as f64, 0));
@@ -1498,6 +1515,28 @@ mod tests {
     fn downloads_fixture() -> Downloads {
         serde_json::from_str(include_str!("../tests/fixtures/downloads.json"))
             .expect("the fixture is what the API serializes")
+    }
+
+    #[test]
+    fn the_credits_screen_shows_piece_receipts() {
+        let mut status = fixture();
+        status.credits.pieces = Some(crate::status::PieceCredits {
+            given: 2048,
+            confirmed: 1024,
+            received: 512,
+        });
+        let rows = credits_view(&status);
+        let value = |name: &str| {
+            let row = rows.iter().find(|(n, _)| *n == tr(name));
+            row.unwrap_or_else(|| panic!("no row {name}")).1.clone()
+        };
+        assert_eq!(value("Model pieces given"), "2 KiB");
+        assert_eq!(value("Model pieces given, confirmed by receipts"), "1 KiB");
+        assert_eq!(value("Model pieces received"), "512 B");
+        assert_eq!(
+            value("Clients of this PC"),
+            tr("Credits received include what the clients on this PC asked for through this node.")
+        );
     }
 
     #[test]

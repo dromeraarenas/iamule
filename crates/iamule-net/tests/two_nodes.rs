@@ -587,6 +587,22 @@ async fn a_failed_call_is_not_counted_and_a_receipt_needs_work() {
 }
 
 #[tokio::test]
+async fn a_piece_receipt_confirms_the_bytes_served() {
+    let ((a, _a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/udp/0/quic-v1").await;
+    let (a_id, b_id) = (a.peer_id(), b.peer_id());
+    // As the two ends of a download note them.
+    a.piece_ledger().serve(b_id, 500);
+    b.piece_ledger().receive(a_id, 500);
+    b.send_piece_receipt(a_id, "m.gguf").await.unwrap();
+    eventually("the receipt", || {
+        a.piece_ledger().account(&b_id).confirmed == 500
+    })
+    .await;
+    assert_eq!(b.piece_ledger().account(&a_id).receipted, 500);
+    assert_eq!(a.ledger().account(&b_id), Default::default());
+}
+
+#[tokio::test]
 async fn an_answer_of_another_shape_earns_no_credit() {
     let ((a, mut a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/tcp/0").await;
     tokio::spawn(async move {

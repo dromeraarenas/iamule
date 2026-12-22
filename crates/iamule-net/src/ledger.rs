@@ -7,6 +7,9 @@
 //! received; the node keeps in `confirmed` how much of its `served` a peer has
 //! signed for, which can never exceed what the node measured itself.
 //!
+//! A second ledger of the same shape counts the bytes of model pieces
+//! (`NodeConfig::piece_ledger`), sent (`served`) and verified (`received`).
+//!
 //! Nothing here is redeemable or an economy: it is accounting, and the limits of
 //! what it proves are in `docs/2026-12-21-issue-197-creditos.md`.
 

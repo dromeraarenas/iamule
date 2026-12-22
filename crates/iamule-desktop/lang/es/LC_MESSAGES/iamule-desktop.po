@@ -1446,3 +1446,23 @@ msgstr "{} conectados, {} sirven capas"
 msgctxt "rust"
 msgid "no layers"
 msgstr "sin capas"
+
+msgctxt "rust"
+msgid "Model pieces given"
+msgstr "Piezas de modelo entregadas"
+
+msgctxt "rust"
+msgid "Model pieces given, confirmed by receipts"
+msgstr "Piezas de modelo entregadas y confirmadas por recibos"
+
+msgctxt "rust"
+msgid "Model pieces received"
+msgstr "Piezas de modelo recibidas"
+
+msgctxt "rust"
+msgid "Clients of this PC"
+msgstr "Clientes de este PC"
+
+msgctxt "rust"
+msgid "Credits received include what the clients on this PC asked for through this node."
+msgstr "Los créditos recibidos incluyen lo que los clientes de este PC pidieron a través de este nodo."

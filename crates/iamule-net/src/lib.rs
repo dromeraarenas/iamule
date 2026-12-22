@@ -57,7 +57,7 @@ pub use protocol::{
     Activations, CACHE_LOST, NO_ROOM_MEMORY, NO_ROOM_QUOTA, STAGE_PROTOCOL, StageFailed,
     StageRequest, StageResponse, is_cache_lost, is_no_room_memory, is_no_room_quota, node_said,
 };
-pub use receipt::{RECEIPT_PROTOCOL, Receipt};
+pub use receipt::{Kind, RECEIPT_PROTOCOL, Receipt};
 
 /// The version of the network, apart from the app's (`Cargo.toml`): raised, to
 /// the version of the release that brings it, only when a wire protocol changes
@@ -117,8 +117,6 @@ const HOLDINGS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const EXPERTS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// A chunk of a piece is a few MiB: long enough for a slow home uplink.
 const PIECES_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long a receipt may take to open its stream and be written.
-const RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a question waits for the stream to its coordinator to open.
 const CHAT_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an IAMule peer may be reached only through a relay, with no word
@@ -170,6 +168,8 @@ pub struct NodeConfig {
     /// What this node and each peer have done for each other, kept by the
     /// caller across runs (`Ledger::load`). Empty by default.
     pub ledger: Ledger,
+    /// The same for model pieces, in bytes. Empty by default.
+    pub piece_ledger: Ledger,
 }
 
 /// How a client on this PC and the node on it share the node's connections.
@@ -208,6 +208,7 @@ impl Default for NodeConfig {
             remembered: Vec::new(),
             amino_budget: None,
             ledger: Ledger::default(),
+            piece_ledger: Ledger::default(),
         }
     }
 }
@@ -330,8 +331,7 @@ pub struct NodeHandle {
     commands: mpsc::UnboundedSender<Command>,
     /// Opens the streams questions go over, without the swarm's task.
     chat: libp2p_stream::Control,
-    keypair: Keypair,
-    ledger: Ledger,
+    signer: receipt::Signer,
 }
 
 impl NodeHandle {
@@ -355,7 +355,7 @@ impl NodeHandle {
             .map_err(|_| anyhow!("node stopped"))?
             .map_err(|said| protocol::stage_failed(peer, said))?;
         if peer != self.peer_id && is_the_work(rows, &answer) {
-            self.ledger.receive(peer, units);
+            self.ledger().receive(peer, units);
         }
         Ok(answer)
     }
@@ -423,7 +423,17 @@ impl NodeHandle {
 
     /// What this node and each peer have done for each other.
     pub fn ledger(&self) -> &Ledger {
-        &self.ledger
+        &self.signer.ledgers.layers
+    }
+
+    /// What this node and each peer have given each other of model pieces.
+    pub fn piece_ledger(&self) -> &Ledger {
+        &self.signer.ledgers.pieces
+    }
+
+    /// As [`NodeHandle::send_receipt`], for the bytes of model pieces `peer` gave.
+    pub async fn send_piece_receipt(&self, peer: PeerId, model: &str) -> Result<()> {
+        self.signer.send(Kind::Pieces, peer, model, 0).await
     }
 
     /// Signs and sends `peer` a receipt for everything it has run for this node
@@ -432,29 +442,8 @@ impl NodeHandle {
     /// take it (an older node, or gone) loses nothing, and the next receipt
     /// covers this one's work too.
     pub async fn send_receipt(&self, peer: PeerId, model: &str, session: u64) -> Result<()> {
-        let Some(total) = self.ledger.unreceipted(peer) else {
-            return Ok(());
-        };
-        let receipt = Receipt {
-            server: peer,
-            session,
-            model: model.to_string(),
-            total,
-            issued_at: unix_now(),
-        };
-        let frame = receipt::sign(&self.keypair, &receipt)?;
-        let mut control = self.chat.clone();
-        let open = control.open_stream(peer, RECEIPT_PROTOCOL);
-        let mut stream = tokio::time::timeout(RECEIPT_TIMEOUT, open)
-            .await
-            .map_err(|_| anyhow!("no receipt stream to {peer} after {RECEIPT_TIMEOUT:?}"))?
-            .map_err(|e| anyhow!("cannot send a receipt to {peer}: {e}"))?;
-        tokio::time::timeout(RECEIPT_TIMEOUT, protocol::write_frame(&mut stream, &frame))
-            .await
-            .map_err(|_| anyhow!("receipt to {peer} timed out"))??;
-        // Only now is it taken as sent: a failed send is tried again with the next turn.
-        self.ledger.receipted(peer, total);
-        Ok(())
+        let signer = &self.signer;
+        signer.send(Kind::Layers, peer, model, session).await
     }
 
     /// Replaces what this node announces and pushes it to every connected peer
@@ -736,18 +725,25 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
     let receipts = chat
         .accept(RECEIPT_PROTOCOL)
         .expect("the receipt protocol is accepted once");
+    let signer = receipt::Signer {
+        control: chat.clone(),
+        keypair,
+        ledgers: receipt::Ledgers {
+            layers: config.ledger,
+            pieces: config.piece_ledger,
+        },
+    };
     let handle = NodeHandle {
         peer_id: *swarm.local_peer_id(),
         commands: commands_tx,
         chat,
-        keypair,
-        ledger: config.ledger.clone(),
+        signer: signer.clone(),
     };
     tokio::spawn(chat::accept(questions, events_tx.clone()));
     tokio::spawn(receipt::accept(
         receipts,
         handle.peer_id,
-        config.ledger.clone(),
+        signer.ledgers.clone(),
     ));
     let (respond_tx, respond_rx) = mpsc::unbounded_channel();
     tokio::spawn(
@@ -784,7 +780,7 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
             externals: HashSet::new(),
             externals_since: Instant::now(),
             gateway: config.gateway,
-            ledger: config.ledger,
+            signer,
             loopback: HashMap::new(),
             pending_gateway: HashMap::new(),
             gateway_peer: None,
@@ -941,7 +937,7 @@ struct EventLoop {
     loopback: HashMap<ConnectionId, PeerId>,
     /// Serving the gateway: stage requests sent for a client, and where to
     /// send their answers.
-    pending_gateway: HashMap<OutboundRequestId, ResponseChannel<GatewayResponse>>,
+    pending_gateway: HashMap<OutboundRequestId, Relayed>,
     /// Using the gateway: the node on this PC that carries this one's requests.
     gateway_peer: Option<PeerId>,
     /// The `Peers` request on its way to the gateway, if any: a slow answer
@@ -951,8 +947,20 @@ struct EventLoop {
     via_gateway: HashMap<PeerId, GatewayPeer>,
     /// Stage requests sent through the gateway, and who waits for each.
     pending_via_gateway: HashMap<OutboundRequestId, oneshot::Sender<StageResponse>>,
-    /// Counts the stage calls this node answers for its peers.
-    ledger: Ledger,
+    /// Its ledgers count what this node answers for its peers; it signs for
+    /// what it carries for the clients on its PC.
+    signer: receipt::Signer,
+}
+
+/// A stage call the gateway carries for a client on its PC. The node on the
+/// other end sees this one ask, so this one counts the work and signs for it.
+struct Relayed {
+    channel: ResponseChannel<GatewayResponse>,
+    peer: PeerId,
+    rows: u32,
+    units: u64,
+    /// The model and session of the turn, if the call says it is over.
+    over: Option<(String, u64)>,
 }
 
 impl EventLoop {
@@ -1618,7 +1626,7 @@ impl EventLoop {
                     reply,
                 });
                 let respond = self.respond.clone();
-                let ledger = self.ledger.clone();
+                let ledger = self.signer.ledgers.layers.clone();
                 tokio::spawn(async move {
                     // A caller that gave up closes `channel`: dropping `answer` then
                     // tells the work loop to skip the call instead of computing it.
@@ -1998,8 +2006,28 @@ impl EventLoop {
     fn stage_answered(&mut self, request_id: OutboundRequestId, response: StageResponse) {
         if let Some(reply) = self.pending.remove(&request_id) {
             let _ = reply.send(response);
-        } else if let Some(channel) = self.pending_gateway.remove(&request_id) {
-            self.respond_gateway(channel, GatewayResponse::Stage(response));
+        } else if let Some(call) = self.pending_gateway.remove(&request_id) {
+            self.count_relayed(&call, &response);
+            self.respond_gateway(call.channel, GatewayResponse::Stage(response));
+        }
+    }
+
+    /// Counts the work of a call carried for a client, and signs for it once the
+    /// turn is over.
+    fn count_relayed(&self, call: &Relayed, response: &StageResponse) {
+        let peer = call.peer;
+        let done = matches!(response, Ok(answer) if is_the_work(call.rows, answer));
+        if !done || peer == *self.swarm.local_peer_id() {
+            return;
+        }
+        self.signer.ledgers.layers.receive(peer, call.units);
+        if let Some((model, session)) = call.over.clone() {
+            let signer = self.signer.clone();
+            tokio::spawn(async move {
+                if let Err(e) = signer.send(Kind::Layers, peer, &model, session).await {
+                    tracing::debug!(%peer, "receipt not sent: {e:#}");
+                }
+            });
         }
     }
 
@@ -2072,12 +2100,25 @@ impl EventLoop {
                 let refused = GatewayResponse::Stage(Err(GATEWAY_ONLY_HERE.into()));
                 self.respond_gateway(channel, refused);
             }
-            GatewayRequest::Stage { peer, request } => match self.send_stage(peer, request) {
-                Ok(id) => {
-                    self.pending_gateway.insert(id, channel);
+            GatewayRequest::Stage { peer, request } => {
+                let (rows, units) = (request.hidden.rows, layer_tokens(&request));
+                let over = (rows == 0).then(|| (request.model.clone(), request.session));
+                match self.send_stage(peer, request) {
+                    Ok(id) => {
+                        let call = Relayed {
+                            channel,
+                            peer,
+                            rows,
+                            units,
+                            over,
+                        };
+                        self.pending_gateway.insert(id, call);
+                    }
+                    Err(refused) => {
+                        self.respond_gateway(channel, GatewayResponse::Stage(Err(refused)));
+                    }
                 }
-                Err(refused) => self.respond_gateway(channel, GatewayResponse::Stage(Err(refused))),
-            },
+            }
         }
     }
 

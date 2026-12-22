@@ -1767,13 +1767,15 @@ pub(crate) async fn run_node_with_jobs(
     let counters = Arc::new(Counters::default());
     lock(&peers).set_counters(counters.clone());
     let ledger = node.ledger().clone();
-    lock(&peers).set_ledger(ledger.clone());
+    let piece_ledger = node.piece_ledger().clone();
+    lock(&peers).set_ledgers(ledger.clone(), piece_ledger.clone());
     let pieces = PieceLane::new(
         match &measure {
             Measure::Fixed(_) => Vec::new(),
             Measure::Auto(auto) => auto.stores(),
         },
         counters.clone(),
+        piece_ledger.clone(),
     );
     let counted = counts_coordinating(matches!(measure, Measure::Fixed(_)), &held);
     // The RAM's: a node of fixed layers on a GPU measures the GPU's memory, and
