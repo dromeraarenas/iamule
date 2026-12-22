@@ -48,6 +48,7 @@ With a node running, three more commands use the network:
   | Gemma 4 26B-A4B (off the ladder) | `gemma-4-26b-a4b` | 16.9 GB | 262,144 tokens |
   | Nemotron Bolt E4B (off the ladder) | `nemotron-bolt-e4b` | 5.1 GB, one PC holds it | 131,072 tokens |
   | Nemotron Bolt E2B (off the ladder) | `nemotron-bolt-e2b` | 4.1 GB, one PC holds it | 65,536 tokens |
+  | Nemotron-Labs-Cascade-3-30B-A3B (off the ladder) | `nemotron-cascade-3-30b-a3b` | 18.9 GB | 1,048,576 tokens |
   | Inkling-2-Mini (off the ladder; a node must hold it whole) | `inkling-2-mini` | 16.6 GB | 1,048,576 tokens |
 
   The context comes from each model's GGUF. The 2507 models answer without a think block, which suits editors and agents; Qwen does not publish their GGUF files, so they come from unsloth, pinned by size and SHA-256 like every file.

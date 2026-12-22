@@ -1973,6 +1973,21 @@ Write one sentence about the sea.<|im_end|>
         );
     }
 
+    /// Nemotron-Labs-Cascade-3-30B-A3B cut to its first six blocks
+    /// (`make_nemotron_cascade3_fixture`), with Lightning's prompts: the same
+    /// ChatML with an empty think block. Against llama.cpp b12835.
+    #[test]
+    #[ignore = "needs cascade-3-first6.gguf in IAMULE_TEST_MODEL's folder and IAMULE_LLAMA_DLL"]
+    fn nemotron_cascade3_first6_matches_llama_cpp() {
+        agree_with_llama_cpp_in_turns(
+            "cascade-3-first6.gguf",
+            ModelId::NemotronCascade3_30bA3b,
+            NEMOTRON_LIGHTNING_PROMPTS,
+            5,
+            2,
+        );
+    }
+
     /// The per-layer table of the real E4B, read row by row from the file, gives
     /// the bits the table loaded in memory gives. Loads the ends twice, one after
     /// the other (never both in memory).

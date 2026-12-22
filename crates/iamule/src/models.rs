@@ -493,6 +493,24 @@ pub const NEMOTRON_LIGHTNING_30B_A3B: ModelFile = ModelFile {
     sha256: "b09a3de2c7459c63590e23f4ddc52670d12dc7c28fd834e71cb6c917423b133b",
 };
 
+/// The tokenizer of Nemotron-Labs-Cascade-3-30B-A3B.
+pub const NEMOTRON_CASCADE3_TOKENIZER: ModelFile = ModelFile {
+    name: "Nemotron-Labs-Cascade-3-30B-A3B-tokenizer.json",
+    url: "https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/resolve/main/tokenizer.json",
+    size: 17_078_326,
+    sha256: "3e2ca77237bf38244493a2cc8259ee308923fe008459f886178a523b981f66f8",
+};
+
+/// Nemotron-Labs-Cascade-3-30B-A3B (OpenMDW-1.1): Lightning's `nemotron_h_moe`
+/// layout, in a community GGUF with the same tensor types as ggml-org's
+/// Lightning Q4_0.
+pub const NEMOTRON_CASCADE3_30B_A3B: ModelFile = ModelFile {
+    name: "cascade-3-Q4_0-experts-Q8_0.gguf",
+    url: "https://huggingface.co/Jpluethe/Nemotron-Labs-Cascade-3-30B-A3B-GGUF/resolve/main/cascade-3-Q4_0-experts-Q8_0.gguf",
+    size: 18_898_091_424,
+    sha256: "7c339b1f80e0087f77f35e75eaf4479d0970d4ee775e9390a2b93e7483548b48",
+};
+
 /// Qwen3.5-122B-A10B: 48 layers (36 linear, 12 full attention), 256 experts (8 used,
 /// 1 shared), split across 3 GGUF parts in unsloth's Q4_K_M.
 pub const QWEN35_122B_A10B_1: ModelFile = ModelFile {
@@ -765,6 +783,8 @@ pub enum ModelId {
     Glm53Flash,
     #[value(name = "sensenova-loop-9b")]
     SenseNovaLoop9b,
+    #[value(name = "nemotron-cascade-3-30b-a3b")]
+    NemotronCascade3_30bA3b,
 }
 
 impl ModelId {
@@ -815,6 +835,7 @@ impl ModelId {
                 | ModelId::GptOss20b
                 | ModelId::Hy3
                 | ModelId::NemotronLightning30bA3b
+                | ModelId::NemotronCascade3_30bA3b
                 | ModelId::MaxwellV1Flash
                 | ModelId::Raon1Mini
                 | ModelId::Inkling2Mini
@@ -916,7 +937,7 @@ impl ModelId {
             // 6 full-attention blocks × 2 key/value heads × 128 × 2 (keys and values)
             // × 2 bytes. The 23 Mamba2 blocks add a fixed 47.6 MiB per conversation
             // ([`ModelId::fixed_state_bytes`]).
-            ModelId::NemotronLightning30bA3b => 6_144,
+            ModelId::NemotronLightning30bA3b | ModelId::NemotronCascade3_30bA3b => 6_144,
             // 45 blocks × 4 key/value heads × 128 × 2 (keys and values) × 2 bytes.
             ModelId::MaxwellV1Flash => 92_160,
             // 11 DSA blocks × 3200 bytes per position (MLA latent, one row per position).
@@ -961,7 +982,9 @@ impl ModelId {
             ModelId::NemotronBoltE2b => 11 * (256 * 2 * 2) * (512 + 16),
             // 23 Mamba2 blocks, each a convolution state (3 × 6144) plus the
             // scan state (64 heads × 64 × 128), in f32.
-            ModelId::NemotronLightning30bA3b => 23 * (3 * 6_144 + 64 * 64 * 128) * 4,
+            ModelId::NemotronLightning30bA3b | ModelId::NemotronCascade3_30bA3b => {
+                23 * (3 * 6_144 + 64 * 64 * 128) * 4
+            }
             // 34 KDA blocks × 4_489_216 bytes of fixed recurrent state.
             ModelId::Glm53Flash => 34 * 4_489_216,
             // 42 linear logical layers (each visit of the loop has its own state), each a
@@ -998,6 +1021,7 @@ impl ModelId {
             | ModelId::GptOss20b
             | ModelId::Hy3
             | ModelId::NemotronLightning30bA3b
+            | ModelId::NemotronCascade3_30bA3b
             | ModelId::MaxwellV1Flash
             | ModelId::Raon1Mini
             | ModelId::Inkling2Mini
@@ -1062,6 +1086,7 @@ impl ModelId {
             ModelId::GptOss20b => std::slice::from_ref(&GPT_OSS_20B),
             ModelId::Hy3 => &[HY3_1, HY3_2, HY3_3, HY3_4, HY3_5],
             ModelId::NemotronLightning30bA3b => std::slice::from_ref(&NEMOTRON_LIGHTNING_30B_A3B),
+            ModelId::NemotronCascade3_30bA3b => std::slice::from_ref(&NEMOTRON_CASCADE3_30B_A3B),
             ModelId::MaxwellV1Flash => std::slice::from_ref(&MAXWELL_V1_FLASH),
             ModelId::Raon1Mini => std::slice::from_ref(&RAON_1_MINI),
             ModelId::Inkling2Mini => std::slice::from_ref(&INKLING2_MINI),
@@ -1128,6 +1153,7 @@ impl ModelId {
             model if model.is_gemma() => GEMMA4_TOKENIZER,
             ModelId::GptOss20b => GPT_OSS_TOKENIZER,
             ModelId::NemotronLightning30bA3b => NEMOTRON_LIGHTNING_TOKENIZER,
+            ModelId::NemotronCascade3_30bA3b => NEMOTRON_CASCADE3_TOKENIZER,
             ModelId::MaxwellV1Flash => MAXWELL_TOKENIZER,
             ModelId::Raon1Mini => RAON_TOKENIZER,
             ModelId::Inkling2Mini => INKLING2_TOKENIZER,
@@ -1162,6 +1188,7 @@ impl ModelId {
             | ModelId::GptOss20b
             | ModelId::Hy3
             | ModelId::NemotronLightning30bA3b
+            | ModelId::NemotronCascade3_30bA3b
             | ModelId::MaxwellV1Flash
             | ModelId::Raon1Mini
             | ModelId::Inkling2Mini
@@ -1186,17 +1213,19 @@ impl ModelId {
     /// does with a rejected proposal. The linear blocks of Qwen3.5 and Qwen3.6
     /// keep a state that has folded the positions in, but `Recurrent::truncate`
     /// now rolls it back inside the marks window of the last call, so every
-    /// model rolls back (Qwen3.8 inherits this) except Nemotron Lightning
-    /// (its Mamba2 blocks keep no marks) and Inkling-2-Mini (its recurrent loop
-    /// keeps a short-convolution history per visit that cannot drop positions:
-    /// `Inkling::resume` answers `BEYOND_LAST_CALL`). A rejected proposal cannot be
-    /// dropped there. The `llama.dll` path keeps its own check (`bench.rs`): its
-    /// `seq_rm` cannot roll a linear block back, so lookup stays at 0 for
-    /// hybrid models there.
+    /// model rolls back (Qwen3.8 inherits this) except Nemotron Lightning and
+    /// Cascade 3 (their Mamba2 blocks keep no marks) and Inkling-2-Mini (its
+    /// recurrent loop keeps a short-convolution history per visit that cannot
+    /// drop positions: `Inkling::resume` answers `BEYOND_LAST_CALL`). A rejected
+    /// proposal cannot be dropped there. The `llama.dll` path keeps its own check
+    /// (`bench.rs`): its `seq_rm` cannot roll a linear block back, so lookup stays
+    /// at 0 for hybrid models there.
     pub fn rolls_back(self) -> bool {
         !matches!(
             self,
-            ModelId::NemotronLightning30bA3b | ModelId::Inkling2Mini
+            ModelId::NemotronLightning30bA3b
+                | ModelId::NemotronCascade3_30bA3b
+                | ModelId::Inkling2Mini
         )
     }
 }
@@ -3253,6 +3282,23 @@ mod tests {
     }
 
     #[test]
+    fn nemotron_cascade3_is_a_moe_with_its_own_tokenizer_and_no_draft() {
+        let m = ModelId::NemotronCascade3_30bA3b;
+        assert_eq!(m.to_string(), "nemotron-cascade-3-30b-a3b");
+        assert!(m.is_moe() && !m.thinks() && m.draft().is_none() && m.mtp().is_none());
+        assert_eq!(m.file().size, 18_898_091_424);
+        assert_eq!(
+            m.tokenizer().name,
+            "Nemotron-Labs-Cascade-3-30B-A3B-tokenizer.json"
+        );
+        assert_eq!(m.kv_bytes_per_position(), 6_144);
+        assert_eq!(m.fixed_state_bytes(), 49_930_240);
+        assert_eq!(m.draft_kv_bytes_per_position(), 0);
+        // Mamba2 blocks keep no marks: a rejected lookup proposal cannot be dropped.
+        assert!(!m.rolls_back());
+    }
+
+    #[test]
     #[ignore = "needs the GLM-4.7 and GLM-5.3 tokenizer.json files in the test models directory"]
     fn glm53_flash_chat_tokens_match_glm4() {
         // The real tokenizers confirm the GLM chat format: the chat delimiters
@@ -3327,6 +3373,37 @@ mod tests {
         assert_eq!(
             config.fixed_state_bytes(0..config.num_layers),
             ModelId::NemotronLightning30bA3b.fixed_state_bytes()
+        );
+    }
+
+    /// Nemotron-Labs-Cascade-3-30B-A3B cut to its first six blocks, as
+    /// Lightning's, for the parity test against llama.cpp.
+    #[test]
+    #[ignore = "writes cascade-3-first6.gguf from the full GGUF in the test models directory"]
+    fn make_nemotron_cascade3_fixture() {
+        write_first(
+            &[NEMOTRON_CASCADE3_30B_A3B.name],
+            "nemotron_h_moe",
+            "cascade-3-first6.gguf",
+            6,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs cascade-3-Q4_0-experts-Q8_0.gguf in the test models directory"]
+    fn nemotron_cascade3_header_has_6144_cache_bytes_per_position() {
+        use iamule_model::ModelConfig;
+
+        let config =
+            ModelConfig::read(&test_models_dir().join(NEMOTRON_CASCADE3_30B_A3B.name)).unwrap();
+        assert_eq!(config.num_layers, 52);
+        assert_eq!(
+            config.cache_bytes(0..config.num_layers, 1),
+            ModelId::NemotronCascade3_30bA3b.kv_bytes_per_position()
+        );
+        assert_eq!(
+            config.fixed_state_bytes(0..config.num_layers),
+            ModelId::NemotronCascade3_30bA3b.fixed_state_bytes()
         );
     }
 

@@ -12,6 +12,7 @@ of each tag are its section below.
 ### Added
 
 - Memory: when a long turn's cache does not fit on the GPU of an automatic node, it moves just enough of its last GPU layers to the RAM and serves the turn, instead of answering `no-room-memory` (#196).
+- Model: Nemotron-Labs-Cascade-3-30B-A3B (`--model-id nemotron-cascade-3-30b-a3b`, off the ladder, OpenMDW-1.1), with tool calling (#201). Same layout as Nemotron 3.5 Lightning; reasoning is off. The GGUF is a community one (Jpluethe, Q4_0 with Q8_0 experts, 18.9 GB) and neither it nor the tokenizer has a ModelScope mirror: both come from Hugging Face only.
 
 ## [0.12.2] - 2026-12-21
 

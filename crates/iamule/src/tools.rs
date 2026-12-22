@@ -243,6 +243,8 @@ pub enum Dialect {
     /// Nemotron 3.5 Lightning: the calls of `QwenXml`, its tools in XML after
     /// the system text.
     Lightning,
+    /// Nemotron Cascade 3: as `Lightning`, with results in a `tool` turn.
+    Cascade,
     /// Qwen4: the calls of `QwenXml`, a system turn of its own for the tools
     /// and a `tool` role for results.
     Qwen4,
@@ -261,6 +263,7 @@ pub fn dialect(model: ModelId) -> Option<Dialect> {
         | Qwen38_27b | Qwen35_122bA10b | Qwen35_397bA17b | SenseNovaLoop9b | MaxwellV1Flash
         | Raon1Mini => Dialect::QwenXml,
         NemotronLightning30bA3b => Dialect::Lightning,
+        NemotronCascade3_30bA3b => Dialect::Cascade,
         Qwen4_35bA3b => Dialect::Qwen4,
         Glm47Flash | Glm45Air => Dialect::Glm,
         Glm53Flash => Dialect::Glm53,
@@ -273,8 +276,8 @@ pub fn dialect(model: ModelId) -> Option<Dialect> {
 pub fn unsupported(model: ModelId) -> String {
     format!(
         "this model ({model}) does not support tools (function calling); use a Qwen3, \
-         Qwen3.5/3.6/3.8, Qwen4, GLM, Nemotron 3.5 Lightning, SenseNova, Maxwell or Raon \
-         model, or leave `tools` out"
+         Qwen3.5/3.6/3.8, Qwen4, GLM, Nemotron (Lightning, Cascade 3), SenseNova, Maxwell or \
+         Raon model, or leave `tools` out"
     )
 }
 
@@ -294,7 +297,9 @@ pub fn written(dialect: Dialect, tools: &[Json], said: Vec<Said>) -> Vec<Message
             .peek()
             .is_some_and(|s| matches!(s.message.role.as_str(), "system" | "developer"));
         let content = match dialect {
-            Dialect::Hermes | Dialect::QwenXml | Dialect::Lightning if first_is_system => {
+            Dialect::Hermes | Dialect::QwenXml | Dialect::Lightning | Dialect::Cascade
+                if first_is_system =>
+            {
                 let system = said.next().expect("peeked").message.content;
                 beside_system(dialect, system.trim(), listed)
             }
@@ -384,7 +389,7 @@ fn tools_text(dialect: Dialect, tools: &[Json]) -> String {
             text.push_str("\n</tools>");
             text.push_str(QWEN_XML_RULES);
         }
-        Dialect::Lightning => {
+        Dialect::Lightning | Dialect::Cascade => {
             text.push_str("# Tools\n\nYou have access to the following functions:\n\n<tools>");
             for tool in tools {
                 lightning_tool(&mut text, tool.get("function").unwrap_or(tool));
@@ -570,7 +575,7 @@ fn with_calls(dialect: Dialect, content: &str, calls: &[Call]) -> String {
                 }
                 text.push_str(&xml_call(call));
             }
-            Dialect::Lightning => {
+            Dialect::Lightning | Dialect::Cascade => {
                 if first && !content.is_empty() {
                     text.push('\n');
                 }
@@ -595,7 +600,7 @@ fn with_calls(dialect: Dialect, content: &str, calls: &[Call]) -> String {
 }
 
 /// A run of tool results as one turn: GLM's `tool` role (its template's
-/// `<|observation|>`), a user turn for the others.
+/// `<|observation|>`), Cascade's `tool` turn, a user turn for the others.
 fn results_turn(dialect: Dialect, results: &[String]) -> Message {
     match dialect {
         Dialect::Glm | Dialect::Glm53 => {
@@ -609,7 +614,12 @@ fn results_turn(dialect: Dialect, results: &[String]) -> Message {
                 .map(|r| format!("<tool_response>\n{r}\n</tool_response>"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            message("user", content)
+            let role = if dialect == Dialect::Cascade {
+                "tool"
+            } else {
+                "user"
+            };
+            message(role, content)
         }
     }
 }
@@ -638,10 +648,10 @@ pub fn prefill(dialect: Dialect, forced: &Forced) -> String {
             "<tool_call>\n{{\"name\": {}, \"arguments\": ",
             serde_json::to_string(name).unwrap_or_default()
         ),
-        (Dialect::QwenXml | Dialect::Lightning | Dialect::Qwen4, None) => {
+        (Dialect::QwenXml | Dialect::Lightning | Dialect::Cascade | Dialect::Qwen4, None) => {
             "<tool_call>\n<function=".into()
         }
-        (Dialect::QwenXml | Dialect::Lightning | Dialect::Qwen4, Some(name)) => {
+        (Dialect::QwenXml | Dialect::Lightning | Dialect::Cascade | Dialect::Qwen4, Some(name)) => {
             format!("<tool_call>\n<function={name}>\n")
         }
         (Dialect::Glm | Dialect::Glm53, name) => {
@@ -662,7 +672,9 @@ pub struct Parsed {
 fn openers(dialect: Dialect) -> &'static [&'static str] {
     match dialect {
         Dialect::Hermes | Dialect::Glm | Dialect::Glm53 => &["<tool_call>"],
-        Dialect::QwenXml | Dialect::Lightning | Dialect::Qwen4 => &["<tool_call>", "<function="],
+        Dialect::QwenXml | Dialect::Lightning | Dialect::Cascade | Dialect::Qwen4 => {
+            &["<tool_call>", "<function="]
+        }
     }
 }
 
@@ -695,7 +707,9 @@ pub fn read(dialect: Dialect, tools: &[Json], text: &str) -> Parsed {
     loop {
         let read = match dialect {
             Dialect::Hermes => hermes_call(rest),
-            Dialect::QwenXml | Dialect::Lightning | Dialect::Qwen4 => xml_call_in(tools, rest),
+            Dialect::QwenXml | Dialect::Lightning | Dialect::Cascade | Dialect::Qwen4 => {
+                xml_call_in(tools, rest)
+            }
             Dialect::Glm | Dialect::Glm53 => glm_call(tools, rest),
         };
         let Some((call, after)) = read else {
@@ -1132,6 +1146,23 @@ mod tests {
         );
     }
 
+    /// Nemotron Cascade 3: Lightning's tools and calls, the results of a run
+    /// together in one `tool` turn.
+    #[test]
+    fn cascade_writes_results_in_a_tool_turn() {
+        let cascade = written(Dialect::Cascade, &[weather()], history());
+        let lightning = written(Dialect::Lightning, &[weather()], history());
+        assert_eq!(contents(&cascade[..3]), contents(&lightning[..3]));
+        assert_eq!(
+            contents(&cascade[3..]),
+            [(
+                "tool".into(),
+                "<tool_response>\nsunny\n</tool_response>\n<tool_response>\nwarm\n</tool_response>"
+                    .into()
+            )]
+        );
+    }
+
     /// Qwen4's tools go in a system turn of their own, and each result in a `tool` turn.
     #[test]
     fn qwen4_lists_tools_apart_and_keeps_each_result_in_a_tool_turn() {
@@ -1237,15 +1268,17 @@ mod tests {
         let text = "Checking.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\n123\n</parameter>\n\
                     <parameter=days>\n2\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n\
                     <function=other>\n<parameter=note>\ntwo\nlines\n</parameter>\n</function>\n</tool_call>";
-        let parsed = read(Dialect::QwenXml, &[weather()], text);
-        assert_eq!(parsed.content.as_deref(), Some("Checking."));
-        assert_eq!(
-            parsed.calls,
-            [
-                call("get_weather", r#"{"city":"123","days":2}"#),
-                call("other", r#"{"note":"two\nlines"}"#),
-            ]
-        );
+        for dialect in [Dialect::QwenXml, Dialect::Cascade] {
+            let parsed = read(dialect, &[weather()], text);
+            assert_eq!(parsed.content.as_deref(), Some("Checking."));
+            assert_eq!(
+                parsed.calls,
+                [
+                    call("get_weather", r#"{"city":"123","days":2}"#),
+                    call("other", r#"{"note":"two\nlines"}"#),
+                ]
+            );
+        }
     }
 
     /// Qwen4 and Raon drop `<tool_call>` when decoding: a bare `<function=…>` is a call.
@@ -1387,10 +1420,11 @@ mod tests {
         assert_ne!(calls[0]["id"], calls[1]["id"]);
     }
 
-    const DIALECTS: [Dialect; 6] = [
+    const DIALECTS: [Dialect; 7] = [
         Dialect::Hermes,
         Dialect::QwenXml,
         Dialect::Lightning,
+        Dialect::Cascade,
         Dialect::Qwen4,
         Dialect::Glm,
         Dialect::Glm53,
@@ -1407,7 +1441,12 @@ mod tests {
             prefill(Dialect::Hermes, &named()),
             "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": "
         );
-        for xml in [Dialect::QwenXml, Dialect::Lightning, Dialect::Qwen4] {
+        for xml in [
+            Dialect::QwenXml,
+            Dialect::Lightning,
+            Dialect::Cascade,
+            Dialect::Qwen4,
+        ] {
             assert_eq!(prefill(xml, &Forced::Any), "<tool_call>\n<function=");
             assert_eq!(
                 prefill(xml, &named()),
@@ -1436,7 +1475,7 @@ mod tests {
     fn a_forced_answer_is_read_after_its_prefill() {
         let paris = call("get_weather", r#"{"city":"Paris"}"#);
         let tools = [weather()];
-        let cases: [(Dialect, Forced, &str); 7] = [
+        let cases: [(Dialect, Forced, &str); 8] = [
             (
                 Dialect::Hermes,
                 Forced::Any,
@@ -1454,6 +1493,11 @@ mod tests {
             ),
             (
                 Dialect::Lightning,
+                named(),
+                "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+            ),
+            (
+                Dialect::Cascade,
                 named(),
                 "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
             ),

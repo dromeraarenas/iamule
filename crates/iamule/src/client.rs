@@ -1950,8 +1950,19 @@ pub(crate) fn chat_prompt(messages: &[Message], model: ModelId) -> String {
     };
     let mut text = written(earlier, model);
     text.push_str(generation_header(model));
+    text.push_str(cascade_call_break(prefill, model));
     text.push_str(prefill);
     text
+}
+
+/// Cascade 3's template puts a call that follows no text on a line of its own,
+/// after the empty think block.
+fn cascade_call_break(content: &str, model: ModelId) -> &'static str {
+    if model == ModelId::NemotronCascade3_30bA3b && content.starts_with("<tool_call>") {
+        "\n"
+    } else {
+        ""
+    }
 }
 
 /// The last message and the ones before it, when that message is an
@@ -1973,6 +1984,14 @@ fn before_last_message(messages: &[Message], model: ModelId) -> String {
     let Some((last, earlier)) = messages.split_last() else {
         return String::new();
     };
+    // A first message that is a system one takes the place of Cascade's empty
+    // system turn, which `written` of nothing would put before it.
+    if model == ModelId::NemotronCascade3_30bA3b
+        && earlier.is_empty()
+        && matches!(last.role.as_str(), "system" | "developer")
+    {
+        return header(&last.role, model).to_string();
+    }
     // Hy3 writes its system messages before the first turn: a last one of those
     // continues the text of the earlier ones.
     if matches!(model, ModelId::Hy3) && is_hy3_system(last) {
@@ -2011,9 +2030,26 @@ fn written(messages: &[Message], model: ModelId) -> String {
         _ if model.is_gemma() => "<bos>",
         _ => "",
     });
+    let cascade = model == ModelId::NemotronCascade3_30bA3b;
+    // Cascade 3's template always writes a system turn, empty without one.
+    if cascade
+        && !(messages.first()).is_some_and(|m| matches!(m.role.as_str(), "system" | "developer"))
+    {
+        text.push_str("<|im_start|>system\n<|im_end|>\n");
+    }
     for m in messages {
         text.push_str(header(&m.role, model));
-        text.push_str(m.content.trim());
+        let content = m.content.trim();
+        if m.role == "assistant" {
+            text.push_str(cascade_call_break(content, model));
+        }
+        text.push_str(content);
+        // ...and ends a turn of calls or of results with a line break.
+        if cascade
+            && (m.role == "tool" || m.role == "assistant" && content.ends_with("</tool_call>"))
+        {
+            text.push('\n');
+        }
         if model.is_gemma() {
             text.push_str("<turn|>\n");
         } else if model == ModelId::MaxwellV1Flash {
@@ -2258,10 +2294,12 @@ fn header(role: &str, model: ModelId) -> &'static str {
         (ModelId::Raon1Mini, "assistant") => "<|im_start|>assistant\n<think></think>\n\n",
         (_, "system" | "developer") => "<|im_start|>system\n",
         (ModelId::Qwen4_35bA3b, "assistant") => "<|im_start|>assistant\n<think>",
-        (ModelId::Qwen4_35bA3b, "tool") => "<|im_start|>tool\n",
+        (ModelId::Qwen4_35bA3b | ModelId::NemotronCascade3_30bA3b, "tool") => "<|im_start|>tool\n",
         // Thinking is off: its template opens every answer, past or to come,
         // with an empty think block.
-        (ModelId::NemotronLightning30bA3b, "assistant") => "<|im_start|>assistant\n<think></think>",
+        (ModelId::NemotronLightning30bA3b | ModelId::NemotronCascade3_30bA3b, "assistant") => {
+            "<|im_start|>assistant\n<think></think>"
+        }
         (_, "assistant") if model.thinks() => "<|im_start|>assistant\n<think>\n\n</think>\n\n",
         (_, "assistant") => "<|im_start|>assistant\n",
         _ => "<|im_start|>user\n",
@@ -3329,6 +3367,52 @@ mod tests {
              <|im_start|>assistant\n<think></think>¡Hola!<|im_end|>\n\
              <|im_start|>user\n¿qué tal?<|im_end|>\n\
              <|im_start|>assistant\n<think></think>"
+        );
+    }
+
+    /// Its template always writes a system turn, empty when the request has none.
+    #[test]
+    fn nemotron_cascade3_uses_chatml_with_an_empty_system_turn() {
+        assert_eq!(
+            chat_prompt(&two_questions(), ModelId::NemotronCascade3_30bA3b),
+            "<|im_start|>system\n<|im_end|>\n\
+             <|im_start|>user\nhola<|im_end|>\n\
+             <|im_start|>assistant\n<think></think>¡Hola!<|im_end|>\n\
+             <|im_start|>user\n¿qué tal?<|im_end|>\n\
+             <|im_start|>assistant\n<think></think>"
+        );
+    }
+
+    #[test]
+    fn nemotron_cascade3_before_last_message_is_a_prefix_of_the_prompt() {
+        let model = ModelId::NemotronCascade3_30bA3b;
+        let [hi, answer, again] = two_questions();
+        let system = says("system", "Be brief.");
+        let conversations: [&[Message]; 6] = [
+            std::slice::from_ref(&hi),
+            std::slice::from_ref(&system),
+            &[hi.clone(), answer.clone()],
+            &[system.clone(), hi.clone()],
+            &[hi.clone(), answer.clone(), again],
+            &[system.clone(), hi.clone(), answer.clone()],
+        ];
+        for messages in conversations {
+            let before = before_last_message(messages, model);
+            let prompt = chat_prompt(messages, model);
+            assert!(prompt.starts_with(&before), "{before:?} in {prompt:?}");
+        }
+    }
+
+    /// A forced call is prefilled as a past one is written, so the next turn
+    /// reuses the cache.
+    #[test]
+    fn nemotron_cascade3_opens_a_forced_call_on_its_own_line() {
+        let model = ModelId::NemotronCascade3_30bA3b;
+        let open = says("assistant", "<tool_call>\n<function=");
+        let prompt = chat_prompt(&[says("user", "hola"), open], model);
+        assert!(
+            prompt.ends_with("<think></think>\n<tool_call>\n<function="),
+            "{prompt:?}"
         );
     }
 

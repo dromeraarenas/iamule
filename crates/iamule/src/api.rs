@@ -5979,6 +5979,40 @@ mod tests {
         }])
     }
 
+    /// A whole round of tools in the bytes of Nemotron Cascade 3's template:
+    /// its line breaks and its `tool` turn for results.
+    #[test]
+    fn nemotron_cascade3_writes_a_whole_tool_round_as_its_template() {
+        for (said, before_call) in [("", "\n"), ("Ok.", "Ok.\n")] {
+            let turn = turn_of(json!({
+                "tools": weather_tools(),
+                "messages": [
+                    { "role": "system", "content": "Be brief." },
+                    { "role": "user", "content": "Weather?" },
+                    { "role": "assistant", "content": said, "tool_calls": [{
+                        "id": "call_1", "type": "function",
+                        "function": { "name": "get_weather", "arguments": "{\"city\":\"Paris\"}" },
+                    }] },
+                    { "role": "tool", "tool_call_id": "call_1", "content": "Sunny" },
+                ],
+            }));
+            let model = ModelId::NemotronCascade3_30bA3b;
+            let prompt = crate::client::chat_prompt(&(turn.messages)(model), model);
+            let end = format!(
+                "<|im_start|>assistant\n<think></think>{before_call}<tool_call>\n\
+                 <function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n\
+                 </tool_call>\n<|im_end|>\n\
+                 <|im_start|>tool\n<tool_response>\nSunny\n</tool_response>\n<|im_end|>\n\
+                 <|im_start|>assistant\n<think></think>"
+            );
+            assert!(prompt.ends_with(&end), "{prompt}");
+            assert!(
+                prompt.starts_with("<|im_start|>system\nBe brief.\n\n# Tools"),
+                "{prompt}"
+            );
+        }
+    }
+
     /// A Qwen3 answer that calls a tool after a sentence.
     const CALL: &str = "I will check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": \
                         {\"city\": \"Paris\"}}\n</tool_call>";
