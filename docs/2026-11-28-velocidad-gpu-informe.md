@@ -253,3 +253,27 @@ Detalle y tablas en [`2026-12-03-issue-35-medidas.md`](2026-12-03-issue-35-medid
   `ggml_set_rows` y ventana de atención en múltiplos de 256. En Vulkan: 39,4 → 56,3 tok/s (+43 %). En CUDA, con
   `IAMULE_ENGINE=ggml`: ~100 tok/s en una etapa y ~98 en dos, frente a candle.
 - Los paquetes de llama.cpp para CUDA se descargan la primera vez (con confirmación) en `llama-cuda`; sin ellos, candle.
+
+## Ronda del 21-dic: issue #198, motores de inferencia
+
+Detalle, artefactos y método en [el acta](2026-12-21-motores-inferencia.md). RTX 3060 Ti, generación en tok/s.
+
+Qwen3-4B-Q4_K_M, todo en GPU (VRAM pico ~3,0 GB con `llama-bench`):
+
+| Motor | tok/s | Orden |
+| --- | ---: | --- |
+| ik_llama.cpp `91cf0daf` (compilado) | 127,9 ± 0,5 | `llama-bench -p 512 -n 48 -r 3 -ngl 99` |
+| llama.cpp b12835 | 122,9 ± 0,1 | igual |
+| llama.cpp b13584 | 121,8 ± 0,0 | igual |
+| IAMule `llama.dll` b12835 | 115 | `iamule bench --stages 1 --rtt-ms 0` (columna *plain*) |
+| IAMule tronco ggml CUDA | 104 | igual |
+| IAMule candle CUDA | 64 | igual |
+| IAMule ggml Vulkan | 58 | igual, `IAMULE_DEVICE=vulkan` |
+
+Mejor motor en los demás modelos:
+
+- Qwen3-0.6B: llama.cpp b13584, 385.
+- Qwen3.5-9B: empate llama.cpp / ik_llama.cpp, 70-72.
+- Qwen3-14B: llama.cpp con 36 de las capas en GPU, 22; `llama.dll` con todas en GPU desborda y da 15,3 (20,9 con `IAMULE_GPU_LAYERS=36`).
+- Qwen3-30B-A3B y GLM-4.7-Flash: llama.cpp con expertos en RAM, 15 y 22.
+- Qwen3.6-35B-A3B: Strata, 3,2 (llama.cpp 0,8); no cabe en la práctica en 15 GB de RAM.
