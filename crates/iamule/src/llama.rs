@@ -1988,6 +1988,72 @@ Write one sentence about the sea.<|im_end|>
         );
     }
 
+    /// The usual six, the chat ones in Muse Glimmer's format.
+    const MUSE_GLIMMER_PROMPTS: [&str; 6] = [
+        "<|begin_of_text|><|start|>user<|message|>Hola<|eot|><|start|>assistant to=user<|message|>",
+        "<|begin_of_text|><|start|>user<|message|>What is the capital of France?<|eot|><|start|>assistant to=user<|message|>",
+        "The quick brown fox jumps over the lazy dog and",
+        "<|begin_of_text|><|start|>user<|message|>Write one sentence about the sea.<|eot|><|start|>assistant to=user<|message|>",
+        "<|begin_of_text|><|start|>user<|message|>2+2=<|eot|><|start|>assistant to=user<|message|>",
+        "def fib(n):\n    if n < 2:\n        return n\n    return",
+    ];
+
+    /// Muse-Glimmer-1.5-30B cut to its first four blocks (`make_muse_glimmer_fixture`:
+    /// three sliding and one full) against llama.cpp b12835 on the same file.
+    #[test]
+    #[ignore = "needs Muse-Glimmer-1.5-30B-first4.gguf in IAMULE_TEST_MODEL and IAMULE_LLAMA_DLL"]
+    fn muse_glimmer_first4_matches_llama_cpp() {
+        agree_with_llama_cpp(
+            "Muse-Glimmer-1.5-30B-first4.gguf",
+            ModelId::MuseGlimmer15_30b,
+            MUSE_GLIMMER_PROMPTS,
+        );
+    }
+
+    /// A prompt longer than the window (2048): the sliding blocks have forgotten
+    /// its start on both engines, so the first token must still agree.
+    #[test]
+    #[ignore = "needs Muse-Glimmer-1.5-30B-first4.gguf in IAMULE_TEST_MODEL and IAMULE_LLAMA_DLL"]
+    fn muse_glimmer_first4_matches_llama_cpp_past_the_window() {
+        let dir = test_models_dir();
+        let path = dir.join("Muse-Glimmer-1.5-30B-first4.gguf");
+        let text = MUSE_GLIMMER_PROMPTS[2].repeat(240);
+        let ids = tokenize(&muse_glimmer_tokenizer(&dir), &text).unwrap();
+        assert!((2_200..=2_600).contains(&ids.len()), "{} tokens", ids.len());
+        let mut ours = candle_cpu(&path);
+        let mut theirs = LlamaSession::new(&path, context_for(ids.len(), 8, 0)).unwrap();
+        let (mine, _) = futures::executor::block_on(generate(&mut ours, &ids, 8, &[])).unwrap();
+        let (llama, _) = futures::executor::block_on(generate(&mut theirs, &ids, 8, &[])).unwrap();
+        println!("{} tokens: candle {mine:?} llama {llama:?}", ids.len());
+        assert_eq!(mine[0], llama[0], "first token");
+    }
+
+    /// The whole model against llama.cpp on the same GGUF: first greedy token of
+    /// a chat prompt. One engine at a time, as with gpt-oss.
+    #[test]
+    #[ignore = "needs Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf in IAMULE_TEST_MODEL, IAMULE_LLAMA_DLL and 24 GB of RAM"]
+    fn muse_glimmer_full_first_token_matches_llama_cpp() {
+        let dir = test_models_dir();
+        let path = dir.join(ModelId::MuseGlimmer15_30b.file().name);
+        let ids = tokenize(&muse_glimmer_tokenizer(&dir), MUSE_GLIMMER_PROMPTS[1]).unwrap();
+        let mine = {
+            let mut ours = candle_cpu(&path);
+            assert_eq!(ModelConfig::read(&path).unwrap().num_layers, 52);
+            futures::executor::block_on(generate(&mut ours, &ids, 8, &[]))
+                .unwrap()
+                .0
+        };
+        let mut theirs = LlamaSession::new(&path, context_for(ids.len(), 8, 0)).unwrap();
+        let (llama, _) = futures::executor::block_on(generate(&mut theirs, &ids, 8, &[])).unwrap();
+        let agree = mine.iter().zip(&llama).take_while(|(a, b)| a == b).count();
+        println!("full model greedy candle {mine:?} llama {llama:?}, prefix {agree}/8");
+        assert_eq!(mine[0], llama[0], "first token");
+    }
+
+    fn muse_glimmer_tokenizer(dir: &Path) -> Tokenizer {
+        Tokenizer::from_file(dir.join(ModelId::MuseGlimmer15_30b.tokenizer().name)).unwrap()
+    }
+
     /// The per-layer table of the real E4B, read row by row from the file, gives
     /// the bits the table loaded in memory gives. Loads the ends twice, one after
     /// the other (never both in memory).

@@ -252,6 +252,9 @@ pub enum Dialect {
     Glm,
     /// GLM-5.3: as `Glm`, but it lists only each tool's function.
     Glm53,
+    /// Muse Glimmer: `<atem:invoke>` calls, one per message addressed to the
+    /// tool, and each result in a message of the tool's.
+    Atem,
 }
 
 /// The dialect of `model`; `None` for a model whose tool format IAMule does not write.
@@ -267,6 +270,7 @@ pub fn dialect(model: ModelId) -> Option<Dialect> {
         Qwen4_35bA3b => Dialect::Qwen4,
         Glm47Flash | Glm45Air => Dialect::Glm,
         Glm53Flash => Dialect::Glm53,
+        MuseGlimmer15_30b => Dialect::Atem,
         MiniCpm5_15bA2_5b | Flint1_1 | Nanbeige43_33b | Gemma4_26bA4b | NemotronBoltE4b
         | NemotronBoltE2b | GptOss20b | Hy3 | Inkling2Mini => return None,
     })
@@ -276,8 +280,8 @@ pub fn dialect(model: ModelId) -> Option<Dialect> {
 pub fn unsupported(model: ModelId) -> String {
     format!(
         "this model ({model}) does not support tools (function calling); use a Qwen3, \
-         Qwen3.5/3.6/3.8, Qwen4, GLM, Nemotron (Lightning, Cascade 3), SenseNova, Maxwell or \
-         Raon model, or leave `tools` out"
+         Qwen3.5/3.6/3.8, Qwen4, GLM, Nemotron (Lightning, Cascade 3), SenseNova, Maxwell, \
+         Raon or Muse Glimmer model, or leave `tools` out"
     )
 }
 
@@ -285,10 +289,15 @@ pub fn unsupported(model: ModelId) -> String {
 pub struct Said {
     pub message: Message,
     pub calls: Vec<Call>,
+    /// The tool a result comes from, for the dialects that name it.
+    pub tool: Option<String>,
 }
 
 /// `said` as `dialect` writes it, with the `tools` offered (none: no tools text).
 pub fn written(dialect: Dialect, tools: &[Json], said: Vec<Said>) -> Vec<Message> {
+    if dialect == Dialect::Atem {
+        return atem_written(tools, said);
+    }
     let mut out = Vec::with_capacity(said.len() + 1);
     let mut said = said.into_iter().peekable();
     if !tools.is_empty() {
@@ -307,7 +316,10 @@ pub fn written(dialect: Dialect, tools: &[Json], said: Vec<Said>) -> Vec<Message
         };
         out.push(message("system", content));
     }
-    while let Some(Said { message: m, calls }) = said.next() {
+    while let Some(Said {
+        message: m, calls, ..
+    }) = said.next()
+    {
         if m.role == "assistant" && !calls.is_empty() {
             let content = with_calls(dialect, m.content.trim(), &calls);
             out.push(Message { content, ..m });
@@ -428,6 +440,7 @@ fn tools_text(dialect: Dialect, tools: &[Json]) -> String {
             }
             text.push_str(GLM_FORMAT);
         }
+        Dialect::Atem => atem_tools(&mut text, tools),
     }
     text
 }
@@ -594,6 +607,7 @@ fn with_calls(dialect: Dialect, content: &str, calls: &[Call]) -> String {
                 }
                 text.push_str("</tool_call>");
             }
+            Dialect::Atem => text.push_str(&atem_call(call)),
         }
     }
     text
@@ -657,6 +671,13 @@ pub fn prefill(dialect: Dialect, forced: &Forced) -> String {
         (Dialect::Glm | Dialect::Glm53, name) => {
             format!("<tool_call>{}", name.map_or("", String::as_str))
         }
+        // The message is addressed to the tool: "any call" cannot be forced.
+        (Dialect::Atem, None) => String::new(),
+        (Dialect::Atem, Some(name)) => format!(
+            "{}<|message|><atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+            atem_header(name),
+            atem_attribute(name)
+        ),
     }
 }
 
@@ -675,6 +696,7 @@ fn openers(dialect: Dialect) -> &'static [&'static str] {
         Dialect::QwenXml | Dialect::Lightning | Dialect::Cascade | Dialect::Qwen4 => {
             &["<tool_call>", "<function="]
         }
+        Dialect::Atem => &["<atem:function_calls>"],
     }
 }
 
@@ -693,7 +715,7 @@ fn nonempty(text: &str) -> Option<String> {
 /// The calls in an answer's `text`, and its text outside them (before,
 /// between and after the calls). Any call that does not read leaves the whole
 /// text as text, with no calls. `tools` says which arguments are texts.
-pub fn read(dialect: Dialect, tools: &[Json], text: &str) -> Parsed {
+pub fn read<'a>(dialect: Dialect, tools: &[Json], text: &'a str) -> Parsed {
     let as_text = || Parsed {
         content: nonempty(text),
         calls: Vec::new(),
@@ -705,17 +727,19 @@ pub fn read(dialect: Dialect, tools: &[Json], text: &str) -> Parsed {
     let mut rest = &text[start..];
     let mut calls = Vec::new();
     loop {
+        let one = |read: Option<(Call, &'a str)>| read.map(|(call, after)| (vec![call], after));
         let read = match dialect {
-            Dialect::Hermes => hermes_call(rest),
+            Dialect::Hermes => one(hermes_call(rest)),
             Dialect::QwenXml | Dialect::Lightning | Dialect::Cascade | Dialect::Qwen4 => {
-                xml_call_in(tools, rest)
+                one(xml_call_in(tools, rest))
             }
-            Dialect::Glm | Dialect::Glm53 => glm_call(tools, rest),
+            Dialect::Glm | Dialect::Glm53 => one(glm_call(tools, rest)),
+            Dialect::Atem => atem_block(tools, rest),
         };
-        let Some((call, after)) = read else {
+        let Some((found, after)) = read else {
             return as_text();
         };
-        calls.push(call);
+        calls.extend(found);
         let Some(next) = opening(dialect, after) else {
             outside.push(after);
             break;
@@ -745,11 +769,204 @@ pub fn read_forced(
     let Some(forced) = forced else {
         return read(dialect, tools, text);
     };
-    let prefilled = read(dialect, tools, &(prefill(dialect, forced) + text));
+    // Atem's prefill starts with the header of its message, which is no text.
+    let opening = prefill(dialect, forced);
+    let opening = (opening.split_once("<|message|>")).map_or(opening.as_str(), |(_, body)| body);
+    let prefilled = read(dialect, tools, &format!("{opening}{text}"));
     if prefilled.calls.is_empty() {
         read(dialect, tools, text)
     } else {
         prefilled
+    }
+}
+
+/// A name in a message header of Muse Glimmer.
+fn atem_header(name: &str) -> String {
+    crate::client::glimmer_text(name).replace(['\r', '\n'], " ")
+}
+
+/// A name in an attribute of its calls and results, as its template escapes it.
+fn atem_attribute(name: &str) -> String {
+    atem_header(name)
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// What Muse Glimmer's template says before the tools.
+const ATEM_HEAD: &str = "In this environment you have access to a set of tools you can use to \
+answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" \
+block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n\
+<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n\
+</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and \
+objects should use JSON format. Note that spaces for string values are not stripped. The output is \
+not expected to be valid XML and is parsed with regular expressions.\nHere are the functions \
+available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n\
+// Function schemas";
+
+/// What it says after them.
+const ATEM_RULES: &str = "\n\nHere are examples of how to call functions in the tool set. To make \
+parallel tool calls, emit each call as its own message (one tool call per message) in consecutive \
+messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as \
+`example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n\
+to=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n\
+<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n\
+<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n\
+</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n\
+<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n\
+<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can \
+span\n\"multiple\" lines\n</atem:parameter>\n\
+<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n\
+</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single \
+message. To invoke multiple tools in parallel, emit them across separate messages in the same \
+assistant turn, one per message.";
+
+/// The definitions of `tools` as Muse Glimmer's template lists functions (the
+/// API has no namespaces).
+fn atem_tools(text: &mut String, tools: &[Json]) {
+    let json = |value: String| Json::String(value).python();
+    let escape = crate::client::glimmer_text;
+    text.push_str(ATEM_HEAD);
+    for tool in tools {
+        let function = tool.get("function").unwrap_or(tool);
+        let name = function.get("name").map(plain).unwrap_or_default();
+        let mut description = function
+            .get("description")
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let deferred = function.get("defer_loading") == Some(&Json::Bool(true));
+        if deferred {
+            description.push_str(" [deferred: use tool_search to load full schema]");
+        }
+        text.push_str(&format!(
+            "\n{{\"name\": {}, \"description\": {}, ",
+            escape(&json(name)),
+            escape(&json(description))
+        ));
+        if deferred {
+            text.push_str("\"defer_loading\": true}");
+            continue;
+        }
+        let parameters = match function.get("parameters") {
+            Some(Json::Object(fields)) if !fields.is_empty() => {
+                let mut fields = fields.clone();
+                if fields.iter().all(|(k, _)| k != "additionalProperties") {
+                    fields.push(("additionalProperties".into(), Json::Bool(false)));
+                }
+                Json::Object(fields)
+            }
+            _ => Json::Object(vec![
+                ("type".into(), Json::String("object".into())),
+                ("properties".into(), Json::Object(Vec::new())),
+                ("additionalProperties".into(), Json::Bool(false)),
+            ]),
+        };
+        text.push_str(&format!(
+            "\"parameters\": {}}}",
+            escape(&parameters.python())
+        ));
+    }
+    text.push_str(ATEM_RULES);
+}
+
+/// One call as the block of its message.
+fn atem_call(call: &Call) -> String {
+    let mut text = format!(
+        "<atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+        atem_attribute(&call.name)
+    );
+    for (key, value) in call.fields() {
+        text.push_str(&format!(
+            "<atem:parameter name=\"{}\">{}</atem:parameter>\n",
+            atem_attribute(&key),
+            crate::client::glimmer_text(&argument(&value))
+        ));
+    }
+    text.push_str("</atem:invoke>\n</atem:function_calls>");
+    text
+}
+
+/// `said` as Muse Glimmer's template takes it: the system block with the tools,
+/// a message per call addressed to its tool (the text before them in
+/// `commentary`) and a message of the tool per result. The roles name the
+/// recipient or the tool, which `client` writes in the header.
+fn atem_written(tools: &[Json], said: Vec<Said>) -> Vec<Message> {
+    let mut out = Vec::with_capacity(said.len() + 1);
+    let mut said = said.into_iter().peekable();
+    if let Some(first) = tools.first() {
+        let instructions = said
+            .next_if(|s| matches!(s.message.role.as_str(), "system" | "developer"))
+            .map(|s| s.message.content)
+            .unwrap_or_default();
+        let first = (first.get("function").unwrap_or(first).get("name"))
+            .map(plain)
+            .unwrap_or_default();
+        let definitions = tools_text(Dialect::Atem, tools);
+        let system = crate::client::glimmer_system(&instructions, Some((&definitions, &first)));
+        out.push(message(crate::client::GLIMMER_SYSTEM_ROLE, system));
+    }
+    for Said {
+        message: m,
+        calls,
+        tool,
+    } in said
+    {
+        if m.role == "assistant" && !calls.is_empty() {
+            if !m.content.is_empty() {
+                let text = crate::client::glimmer_text(&m.content);
+                out.push(message("assistant to=commentary", text));
+            }
+            for call in &calls {
+                let role = format!("assistant to={}", atem_header(&call.name));
+                out.push(message(&role, atem_call(call)));
+            }
+        } else if m.role == "tool" {
+            let name = tool.unwrap_or_else(|| "tool".into());
+            let content = format!(
+                "<tool_output name=\"{}\">\n{}\n</tool_output>",
+                atem_attribute(&name),
+                crate::client::glimmer_text(&m.content)
+            );
+            out.push(message(&format!("tool {}", atem_header(&name)), content));
+        } else {
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// `<atem:function_calls>` with its `<atem:invoke name="…">`, each with a
+/// `<atem:parameter name="key">value</atem:parameter>` per argument.
+fn atem_block<'a>(tools: &[Json], text: &'a str) -> Option<(Vec<Call>, &'a str)> {
+    let mut rest = after(text, "<atem:function_calls>")?;
+    let mut calls = Vec::new();
+    while let Some(invoke) = after(rest, "<atem:invoke name=\"") {
+        let (name, mut inside) = until(invoke, "\">")?;
+        let mut fields = Vec::new();
+        while let Some(parameter) = after(inside, "<atem:parameter name=\"") {
+            let (key, parameter) = until(parameter, "\">")?;
+            // Its template does not strip the value.
+            let (raw, next) = until(parameter, "</atem:parameter>")?;
+            fields.push((key.to_string(), value(tools, name, key, raw)));
+            inside = next;
+        }
+        rest = after(inside, "</atem:invoke>")?;
+        calls.push(Call {
+            name: name.to_string(),
+            arguments: Json::Object(fields).compact(),
+        });
+    }
+    if calls.is_empty() {
+        return None;
+    }
+    // A block cut before its closing tag reads all the same at the end.
+    match after(rest, "</atem:function_calls>") {
+        Some(next) => Some((calls, next)),
+        None if rest.trim().is_empty() => Some((calls, "")),
+        None => None,
     }
 }
 
@@ -892,10 +1109,6 @@ impl Watch {
     /// have moved to another): what it holds is watched again in it. The part
     /// of that to pass on now.
     pub fn follow(&mut self, dialect: Option<Dialect>) -> String {
-        if self.forced.is_some() {
-            self.dialect = dialect;
-            return String::new();
-        }
         if dialect == self.dialect {
             return String::new();
         }
@@ -905,9 +1118,17 @@ impl Watch {
         self.text(&pending)
     }
 
+    /// Whether the answer follows a forced call's prefill. A dialect with no
+    /// prefill for it (Atem's "any call") leaves the answer to the model.
+    fn forcing(&self) -> bool {
+        self.forced.as_ref().is_some_and(|forced| {
+            (self.dialect).is_none_or(|dialect| !prefill(dialect, forced).is_empty())
+        })
+    }
+
     /// The part of `text`, the answer's next piece, to pass on now.
     pub fn text(&mut self, text: &str) -> String {
-        if self.forced.is_some() {
+        if self.forcing() {
             self.held.push_str(text);
             return String::new();
         }
@@ -938,8 +1159,8 @@ impl Watch {
 
     /// At the end of the answer: the text still to pass on, and its calls.
     pub fn end(self, tools: &[Json]) -> Parsed {
-        if let (Some(forced), Some(dialect)) = (&self.forced, self.dialect) {
-            return read_forced(dialect, tools, Some(forced), &self.held);
+        if let (true, Some(dialect)) = (self.forcing(), self.dialect) {
+            return read_forced(dialect, tools, self.forced.as_ref(), &self.held);
         }
         // A call opens only in a dialect.
         let (Some(call), Some(dialect)) = (self.call, self.dialect) else {
@@ -968,6 +1189,7 @@ mod tests {
         Said {
             message: message(role, content.into()),
             calls: Vec::new(),
+            tool: None,
         }
     }
 
@@ -995,6 +1217,7 @@ mod tests {
             Said {
                 message: message("assistant", "Let me check.".into()),
                 calls: vec![call("get_weather", r#"{"city":"Paris","days":2}"#)],
+                tool: None,
             },
             said("tool", "sunny"),
             said("tool", "warm"),
@@ -1033,6 +1256,118 @@ mod tests {
         assert_eq!(Call::from_openai(&Json::parse("{}").unwrap()), None);
     }
 
+    const ATEM_CALL: &str = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n\
+        <atem:parameter name=\"city\">Paris</atem:parameter>\n\
+        <atem:parameter name=\"days\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+
+    #[test]
+    fn atem_lists_the_tools_as_the_template() {
+        let bare = Json::parse(r#"{"name": "f"}"#).unwrap();
+        let later = Json::parse(
+            r#"{"name": "later", "description": "A <|eot|> one.", "defer_loading": true}"#,
+        )
+        .unwrap();
+        let text = tools_text(Dialect::Atem, &[weather(), bare, later]);
+        assert!(text.starts_with("In this environment you have access"));
+        let listed = "// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n\
+            {\"name\": \"get_weather\", \"description\": \"The weather.\", \"parameters\": \
+            {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": \
+            {\"type\": \"integer\"}}, \"required\": [\"city\"], \"additionalProperties\": false}}\n\
+            {\"name\": \"f\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \
+            \"properties\": {}, \"additionalProperties\": false}}\n\
+            {\"name\": \"later\", \"description\": \"A < |eot|> one. [deferred: use tool_search to \
+            load full schema]\", \"defer_loading\": true}\n\nHere are examples";
+        assert!(text.contains(listed), "{text}");
+        assert!(text.ends_with("one per message."));
+    }
+
+    #[test]
+    fn atem_writes_commentary_calls_and_results_as_messages() {
+        let mut said = history();
+        said[3].tool = Some("get_weather".into());
+        said[4].tool = Some("get_weather".into());
+        let written = written(Dialect::Atem, &[weather()], said);
+        assert!(written[0].content.starts_with("You are an open source"));
+        assert!(
+            written[0]
+                .content
+                .contains("\n\nBe brief.\n\nIn this environment")
+        );
+        let output =
+            |text: &str| format!("<tool_output name=\"get_weather\">\n{text}\n</tool_output>");
+        assert_eq!(
+            contents(&written[1..]),
+            [
+                ("user".into(), "Weather in Paris?".into()),
+                ("assistant to=commentary".into(), "Let me check.".into()),
+                ("assistant to=get_weather".into(), ATEM_CALL.into()),
+                ("tool get_weather".into(), output("sunny")),
+                ("tool get_weather".into(), output("warm")),
+            ]
+        );
+    }
+
+    #[test]
+    fn atem_reads_one_call_and_types_its_arguments() {
+        let text = format!("I will check.\n\n{ATEM_CALL}");
+        let parsed = read(Dialect::Atem, &[weather()], &text);
+        assert_eq!(parsed.content.as_deref(), Some("I will check."));
+        assert_eq!(
+            parsed.calls,
+            [call("get_weather", r#"{"city":"Paris","days":2}"#)]
+        );
+        // One cut short stays text.
+        let cut = &text[..text.len() - 40];
+        assert!(read(Dialect::Atem, &[weather()], cut).calls.is_empty());
+    }
+
+    #[test]
+    fn atem_reads_parallel_calls() {
+        let text = format!("{ATEM_CALL}\n\n{ATEM_CALL}");
+        let parsed = read(Dialect::Atem, &[weather()], &text);
+        assert_eq!((parsed.calls.len(), parsed.content), (2, None));
+        // Two invocations in one block read too.
+        let both = "<atem:function_calls>\n<atem:invoke name=\"a\">\n</atem:invoke>\n\
+                    <atem:invoke name=\"b\">\n</atem:invoke>\n</atem:function_calls>";
+        assert_eq!(
+            read(Dialect::Atem, &[], both).calls,
+            [call("a", "{}"), call("b", "{}")]
+        );
+    }
+
+    #[test]
+    fn the_watch_holds_back_an_atem_call() {
+        // "Any call" opens nothing for Atem: its answer streams as it comes.
+        let mut any = Watch::new(Some(Dialect::Atem), Some(Forced::Any));
+        assert_eq!(any.text("Sure. "), "Sure. ");
+        let mut moved = Watch::new(Some(Dialect::Hermes), Some(Forced::Any));
+        assert_eq!(moved.text("Sure. "), "");
+        assert_eq!(moved.follow(Some(Dialect::Atem)), "Sure. ");
+        let mut watch = Watch::new(Some(Dialect::Atem), None);
+        let mut shown = String::new();
+        let text = format!("Ok. <b>\n\n{ATEM_CALL}");
+        for c in text.chars() {
+            shown.push_str(&watch.text(&c.to_string()));
+        }
+        assert_eq!(shown, "Ok. <b>\n\n");
+        assert_eq!(watch.end(&[weather()]).calls.len(), 1);
+    }
+
+    #[test]
+    fn a_forced_atem_answer_is_read_after_its_prefill() {
+        let forced = Forced::Function("get_weather".into());
+        assert_eq!(
+            prefill(Dialect::Atem, &forced),
+            "get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+        );
+        assert_eq!(prefill(Dialect::Atem, &Forced::Any), "");
+        let answer = "<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n\
+                      </atem:function_calls>";
+        let parsed = read_forced(Dialect::Atem, &[weather()], Some(&forced), answer);
+        assert_eq!(parsed.content, None);
+        assert_eq!(parsed.calls, [call("get_weather", r#"{"city":"Paris"}"#)]);
+    }
+
     #[test]
     fn every_catalogue_model_has_a_dialect_or_is_refused_by_name() {
         use clap::ValueEnum;
@@ -1043,6 +1378,7 @@ mod tests {
         }
         assert_eq!(dialect(ModelId::Qwen3_4b), Some(Dialect::Hermes));
         assert_eq!(dialect(ModelId::Qwen35_9b), Some(Dialect::QwenXml));
+        assert_eq!(dialect(ModelId::MuseGlimmer15_30b), Some(Dialect::Atem));
         assert_eq!(dialect(ModelId::GptOss20b), None);
     }
 

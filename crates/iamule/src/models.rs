@@ -511,6 +511,24 @@ pub const NEMOTRON_CASCADE3_30B_A3B: ModelFile = ModelFile {
     sha256: "7c339b1f80e0087f77f35e75eaf4479d0970d4ee775e9390a2b93e7483548b48",
 };
 
+/// The tokenizer of Muse-Glimmer-1.5-30B.
+pub const MUSE_GLIMMER_TOKENIZER: ModelFile = ModelFile {
+    name: "Muse-Glimmer-1.5-30B-tokenizer.json",
+    url: "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/resolve/main/tokenizer.json",
+    size: 28_129_897,
+    sha256: "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+};
+
+/// Muse-Glimmer-1.5-30B (Apache 2.0, with Meta's usage policy): 52 dense blocks,
+/// three with a sliding window of 2048 for each full one, in Meta's 4-bit
+/// quantization-aware GGUF, stored as Q4_K. Text only.
+pub const MUSE_GLIMMER_15_30B: ModelFile = ModelFile {
+    name: "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    url: "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    size: 15_686_273_440,
+    sha256: "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+};
+
 /// Qwen3.5-122B-A10B: 48 layers (36 linear, 12 full attention), 256 experts (8 used,
 /// 1 shared), split across 3 GGUF parts in unsloth's Q4_K_M.
 pub const QWEN35_122B_A10B_1: ModelFile = ModelFile {
@@ -785,6 +803,8 @@ pub enum ModelId {
     SenseNovaLoop9b,
     #[value(name = "nemotron-cascade-3-30b-a3b")]
     NemotronCascade3_30bA3b,
+    #[value(name = "muse-glimmer-1.5-30b")]
+    MuseGlimmer15_30b,
 }
 
 impl ModelId {
@@ -932,6 +952,10 @@ impl ModelId {
             // × 2 bytes. The 12 sliding blocks keep a fixed ring per conversation,
             // which `ModelConfig::cache_bytes` counts.
             ModelId::GptOss20b => 24_576,
+            // 13 full-attention blocks × 2 key/value heads × 128 × 2 (keys and values) ×
+            // 2 bytes. The 39 sliding blocks keep a fixed ring per conversation
+            // ([`ModelId::fixed_state_bytes`]).
+            ModelId::MuseGlimmer15_30b => 13 * 2 * 128 * 2 * 2,
             // 80 trunk blocks × 8 key/value heads × 128 × 2 (keys and values) × 2 bytes.
             ModelId::Hy3 => 327_680,
             // 6 full-attention blocks × 2 key/value heads × 128 × 2 (keys and values)
@@ -985,6 +1009,9 @@ impl ModelId {
             ModelId::NemotronLightning30bA3b | ModelId::NemotronCascade3_30bA3b => {
                 23 * (3 * 6_144 + 64 * 64 * 128) * 4
             }
+            // The rings of the 39 sliding blocks, each of window + 16 positions:
+            // 2 heads × 128 × 2 × 2 bytes × (2048 + 16).
+            ModelId::MuseGlimmer15_30b => 39 * (2 * 128 * 2 * 2) * (2048 + 16),
             // 34 KDA blocks × 4_489_216 bytes of fixed recurrent state.
             ModelId::Glm53Flash => 34 * 4_489_216,
             // 42 linear logical layers (each visit of the loop has its own state), each a
@@ -1026,7 +1053,8 @@ impl ModelId {
             | ModelId::Raon1Mini
             | ModelId::Inkling2Mini
             | ModelId::Glm53Flash
-            | ModelId::SenseNovaLoop9b => 0,
+            | ModelId::SenseNovaLoop9b
+            | ModelId::MuseGlimmer15_30b => 0,
             _ => 114_688,
         }
     }
@@ -1087,6 +1115,7 @@ impl ModelId {
             ModelId::Hy3 => &[HY3_1, HY3_2, HY3_3, HY3_4, HY3_5],
             ModelId::NemotronLightning30bA3b => std::slice::from_ref(&NEMOTRON_LIGHTNING_30B_A3B),
             ModelId::NemotronCascade3_30bA3b => std::slice::from_ref(&NEMOTRON_CASCADE3_30B_A3B),
+            ModelId::MuseGlimmer15_30b => std::slice::from_ref(&MUSE_GLIMMER_15_30B),
             ModelId::MaxwellV1Flash => std::slice::from_ref(&MAXWELL_V1_FLASH),
             ModelId::Raon1Mini => std::slice::from_ref(&RAON_1_MINI),
             ModelId::Inkling2Mini => std::slice::from_ref(&INKLING2_MINI),
@@ -1154,6 +1183,7 @@ impl ModelId {
             ModelId::GptOss20b => GPT_OSS_TOKENIZER,
             ModelId::NemotronLightning30bA3b => NEMOTRON_LIGHTNING_TOKENIZER,
             ModelId::NemotronCascade3_30bA3b => NEMOTRON_CASCADE3_TOKENIZER,
+            ModelId::MuseGlimmer15_30b => MUSE_GLIMMER_TOKENIZER,
             ModelId::MaxwellV1Flash => MAXWELL_TOKENIZER,
             ModelId::Raon1Mini => RAON_TOKENIZER,
             ModelId::Inkling2Mini => INKLING2_TOKENIZER,
@@ -1193,7 +1223,8 @@ impl ModelId {
             | ModelId::Raon1Mini
             | ModelId::Inkling2Mini
             | ModelId::Glm53Flash
-            | ModelId::SenseNovaLoop9b => None,
+            | ModelId::SenseNovaLoop9b
+            | ModelId::MuseGlimmer15_30b => None,
             // Gemma's own drafts (the MTP `gemma4-assistant`, Nemotron's `dflash`) are
             // other engines; the Qwen 0.6B has another vocabulary.
             model if model.is_gemma() => None,
@@ -3279,6 +3310,45 @@ mod tests {
         assert_eq!(m.fixed_state_bytes(), 49_930_240);
         // Mamba2 blocks keep no marks: a rejected lookup proposal cannot be dropped.
         assert!(!m.rolls_back());
+    }
+
+    #[test]
+    fn muse_glimmer_is_dense_with_its_own_tokenizer_and_no_draft() {
+        let m = ModelId::MuseGlimmer15_30b;
+        assert_eq!(m.to_string(), "muse-glimmer-1.5-30b");
+        assert!(!m.is_moe() && !m.thinks() && m.draft().is_none() && m.mtp().is_none());
+        assert_eq!(m.file().size, 15_686_273_440);
+        assert_eq!(m.tokenizer().name, "Muse-Glimmer-1.5-30B-tokenizer.json");
+        assert_eq!(m.kv_bytes_per_position(), 13_312);
+        assert_eq!(m.fixed_state_bytes(), 82_427_904);
+        assert_eq!(m.draft_kv_bytes_per_position(), 0);
+        assert!(m.rolls_back());
+    }
+
+    /// Muse-Glimmer-1.5-30B cut to its first four blocks (three sliding, one
+    /// full), byte-exact, for the parity test against llama.cpp.
+    #[test]
+    #[ignore = "writes Muse-Glimmer-1.5-30B-first4.gguf from the full GGUF in the test models directory"]
+    fn make_muse_glimmer_fixture() {
+        write_first4(
+            &[MUSE_GLIMMER_15_30B.name],
+            "muse-glimmer",
+            "Muse-Glimmer-1.5-30B-first4.gguf",
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf in the test models directory"]
+    fn muse_glimmer_header_matches_the_catalogue_cache_sizes() {
+        use iamule_model::ModelConfig;
+
+        let config = ModelConfig::read(&test_models_dir().join(MUSE_GLIMMER_15_30B.name)).unwrap();
+        assert_eq!(config.num_layers, 52);
+        let m = ModelId::MuseGlimmer15_30b;
+        assert_eq!(
+            config.cache_bytes(0..config.num_layers, 1),
+            m.kv_bytes_per_position() + m.fixed_state_bytes()
+        );
     }
 
     #[test]

@@ -117,7 +117,7 @@ impl Manifest {
 
     /// The manifest compiled into the binary for `model`; parsed once.
     pub fn builtin(model: ModelId) -> &'static Manifest {
-        static CELLS: [OnceLock<Manifest>; 32] = [const { OnceLock::new() }; 32];
+        static CELLS: [OnceLock<Manifest>; 33] = [const { OnceLock::new() }; 33];
         let json = match model {
             ModelId::Qwen3_30bA3b => include_str!("../manifests/qwen3-30b-a3b-q4_k_m.json"),
             ModelId::Qwen3_4b => include_str!("../manifests/qwen3-4b-q4_k_m.json"),
@@ -176,6 +176,9 @@ impl Manifest {
             }
             ModelId::NemotronCascade3_30bA3b => {
                 include_str!("../manifests/nemotron-cascade-3-30b-a3b-q4_0.json")
+            }
+            ModelId::MuseGlimmer15_30b => {
+                include_str!("../manifests/muse-glimmer-1.5-30b-int4-q4_k.json")
             }
         };
         let cell = &CELLS[model as usize];
@@ -959,6 +962,7 @@ mod tests {
             (ModelId::NemotronLightning30bA3b, 52, 128, 29),
             // Cascade 3 has Lightning's layout.
             (ModelId::NemotronCascade3_30bA3b, 52, 128, 29),
+            (ModelId::MuseGlimmer15_30b, 52, 0, 0),
             // Three dense blocks, then 42 with 256 experts.
             (ModelId::MaxwellV1Flash, 45, 256, 3),
             // One dense block, then 24 with 128 experts.
@@ -1310,6 +1314,7 @@ mod tests {
             ModelId::Hy3,
             ModelId::NemotronLightning30bA3b,
             ModelId::NemotronCascade3_30bA3b,
+            ModelId::MuseGlimmer15_30b,
             ModelId::Raon1Mini,
             ModelId::Inkling2Mini,
             ModelId::SenseNovaLoop9b,
@@ -1429,6 +1434,10 @@ mod tests {
         assert_eq!(
             ModelId::from_str("nemotron-cascade-3-30b-a3b", false).unwrap(),
             ModelId::NemotronCascade3_30bA3b
+        );
+        assert_eq!(
+            ModelId::from_str("muse-glimmer-1.5-30b", false).unwrap(),
+            ModelId::MuseGlimmer15_30b
         );
     }
 

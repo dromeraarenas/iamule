@@ -283,6 +283,10 @@ pub(crate) const SENSENOVA_LOOP: &str = "sensenova_loop";
 /// The longest context at which Maxwell-V1-Flash still uses dense attention.
 const MAXWELL_DENSE_CONTEXT: usize = 16_384;
 
+/// Muse Glimmer: dense grouped-query attention with a gate, four norms per
+/// block, a normed embedding and scaled, capped logits.
+const MUSE_GLIMMER: &str = "muse-glimmer";
+
 /// The architecture with Mamba2 blocks and relu² MoE MLPs (Nemotron-H).
 pub(crate) const NEMOTRON_H_MOE: &str = "nemotron_h_moe";
 
@@ -407,6 +411,17 @@ pub struct ModelConfig {
     pub situ: Option<Situ>,
     /// Effort steering (`raon1`); `None` when the model declares none.
     pub effort: Option<Effort>,
+    /// Muse Glimmer also norms the output of each sublayer, before it is added to
+    /// the residual, with this epsilon (llama.cpp fixes it: no GGUF key).
+    pub(crate) post_norm_eps: Option<f64>,
+    /// Whether the token rows are normed to unit RMS, with no weights
+    /// (`muse-glimmer`).
+    pub(crate) embed_rms: bool,
+    /// What the logits are multiplied by (`muse-glimmer`).
+    pub(crate) logit_scale: Option<f32>,
+    /// `cap * tanh(logits / cap)` after the scale (`muse-glimmer`; `gemma4` keeps
+    /// its own in `gemma`).
+    pub(crate) logit_softcap: Option<f32>,
     /// Epsilon of the latent norms of MLA when the model sets one of its own.
     pub latent_norm_eps: Option<f64>,
     /// Recurrent core of an `inkling2_loop` model: the physical layers that
@@ -1169,10 +1184,12 @@ impl ModelConfig {
                     | RAON1
                     | "inkling2_loop"
                     | SENSENOVA_LOOP
+                    | MUSE_GLIMMER
             ),
-            "expected a qwen3, llama, qwen3moe, qwen35, qwen35moe, qwen4exp, deepseek2, glm4moe, minicpm5_moe, hy_v3, spark2_5, flint, gemma4, nemotron_h_moe, gpt-oss, glm5-next, maxwell-moe, raon1, inkling2_loop or sensenova_loop model, found {arch}"
+            "expected a qwen3, llama, qwen3moe, qwen35, qwen35moe, qwen4exp, deepseek2, glm4moe, minicpm5_moe, hy_v3, spark2_5, flint, gemma4, nemotron_h_moe, gpt-oss, glm5-next, maxwell-moe, raon1, inkling2_loop, sensenova_loop or muse-glimmer model, found {arch}"
         );
         let llama = arch == "llama";
+        let glimmer = arch == MUSE_GLIMMER;
         let hy3 = arch == "hy_v3";
         let maxwell = arch == MAXWELL_MOE;
         let raon = arch == RAON1;
@@ -1581,6 +1598,25 @@ impl ModelConfig {
             Some(v) => Some(v.to_u32()? as usize),
             None => None,
         };
+        // In Muse Glimmer only the sliding blocks rotate.
+        let nope = if glimmer {
+            let swa = swa.as_ref().with_context(|| {
+                format!(
+                    "GGUF metadata has no {}",
+                    key("attention.sliding_window_pattern")
+                )
+            })?;
+            Some(swa.iter().map(|&slides| !slides).collect())
+        } else {
+            nope
+        };
+        // One RoPE table serves every block that rotates.
+        if glimmer && let Some(base) = metadata.get(&key("rope.freq_base_swa")) {
+            ensure!(
+                f64::from(base.to_f32()?) == float("rope.freq_base")?,
+                "a rope.freq_base_swa other than rope.freq_base is not supported"
+            );
+        }
         let glm5 = arch == "glm5-next";
         let (kda_layers, mhc, kda, indexer) = if glm5 {
             let (kda_layers, mhc, kda, indexer) = glm5_next_dims(metadata, arch, num_layers)?;
@@ -1681,7 +1717,7 @@ impl ModelConfig {
             head_dim,
             rope_dim,
             qk_norm,
-            rope_pairs: llama,
+            rope_pairs: llama || glimmer,
             post_attention_norm,
             rms_norm_eps: float("attention.layer_norm_rms_epsilon")?,
             // `glm5-next` and `raon1` rotate nothing and declare no base.
@@ -1731,7 +1767,7 @@ impl ModelConfig {
                 }
                 _ => None,
             },
-            attn_gate: arch == "minicpm5_moe",
+            attn_gate: arch == "minicpm5_moe" || glimmer,
             shared_gate: matches!(arch.as_str(), "qwen35moe" | "qwen4exp"),
             bare_router_bias: hy3,
             routing,
@@ -1775,6 +1811,15 @@ impl ModelConfig {
                 Some((start..end, passes))
             } else {
                 None
+            },
+            post_norm_eps: glimmer.then_some(1e-8),
+            embed_rms: glimmer,
+            logit_scale: glimmer
+                .then(|| -> Result<f32> { Ok(get(&key("logit_scale"))?.to_f32()?) })
+                .transpose()?,
+            logit_softcap: match metadata.get(&key("final_logit_softcapping")) {
+                Some(cap) if glimmer => Some(cap.to_f32()?),
+                _ => None,
             },
         })
     }
@@ -2468,6 +2513,9 @@ enum Residual {
         ffn_norm: Option<RmsNorm>,
         /// GLM-4.5-Air's norm sits after the attention residual, not before the FFN.
         post_attn_norm: Option<RmsNorm>,
+        /// Muse Glimmer's norms of what the attention and the feed-forward give,
+        /// besides the ones before them.
+        post: Option<Box<(RmsNorm, RmsNorm)>>,
         /// The mHC of the attention and of the feed-forward (`glm5-next`): the block
         /// then reads and writes the streams, not one hidden state.
         mhc: Option<Box<(HyperConnection, HyperConnection)>>,
@@ -2559,10 +2607,20 @@ impl Block {
                     )))
                 })
                 .transpose()?;
+            let post = cfg
+                .post_norm_eps
+                .map(|eps| -> Result<_> {
+                    Ok(Box::new((
+                        rms_norm(source, &format!("{p}.post_attention_norm.weight"), eps)?,
+                        rms_norm(source, &format!("{p}.post_ffw_norm.weight"), eps)?,
+                    )))
+                })
+                .transpose()?;
             Residual::Plain {
                 attn_norm,
                 ffn_norm,
                 post_attn_norm,
+                post,
                 mhc,
                 pair_mhc,
             }
@@ -2629,6 +2687,7 @@ impl Block {
                 attn_norm,
                 ffn_norm,
                 post_attn_norm,
+                post,
                 mhc,
                 pair_mhc,
             } => {
@@ -2666,9 +2725,16 @@ impl Block {
                     let h = self.feed_forward(&before_ffn(&cur)?, local, remote)?;
                     return ffn_hc.merge(&x, &h, &route);
                 }
-                let h = self.attn.forward(&attn_norm.forward(x)?, offset, cache)?;
+                let mut h = self.attn.forward(&attn_norm.forward(x)?, offset, cache)?;
+                if let Some(post) = post {
+                    h = post.0.forward(&h)?;
+                }
                 let x = (x + h)?;
-                Ok((&x + self.feed_forward(&before_ffn(&x)?, local, remote)?)?)
+                let mut h = self.feed_forward(&before_ffn(&x)?, local, remote)?;
+                if let Some(post) = post {
+                    h = post.1.forward(&h)?;
+                }
+                Ok((&x + h)?)
             }
             Residual::Hyper(hyper) => {
                 let HyperResidual {
@@ -3346,6 +3412,12 @@ impl Stage {
                 None => Ok(rows),
             };
         }
+        let rows = if self.config.embed_rms {
+            let mean = rows.sqr()?.mean_keepdim(D::Minus1)?;
+            rows.broadcast_div(&(mean + self.config.rms_norm_eps)?.sqrt()?)?
+        } else {
+            rows
+        };
         let mut wide = match self.config.hyper {
             // The wide residual starts as `streams` identical copies of the row.
             Some(hyper) => Tensor::cat(&vec![&rows; hyper.streams], D::Minus1)?,
@@ -3563,7 +3635,12 @@ impl Stage {
         if let Some(finish) = &self.finish {
             return finish.apply(&logits);
         }
-        match self.config.gemma.as_ref().map(|g| g.logit_softcap) {
+        let logits = match self.config.logit_scale {
+            Some(scale) => (logits * f64::from(scale))?,
+            None => logits,
+        };
+        let gemma = self.config.gemma.as_ref().map(|g| g.logit_softcap);
+        match self.config.logit_softcap.or(gemma) {
             Some(cap) if cap > 0.0 => {
                 let cap = f64::from(cap);
                 Ok(((logits / cap)?.tanh()? * cap)?)
@@ -5469,6 +5546,222 @@ mod tests {
             bits(&with),
             bits(&no_sinks.forward(&x, 0, &mut None).unwrap())
         );
+    }
+
+    #[test]
+    fn muse_glimmer_reads_its_config() {
+        let cfg = config_of(&crate::testing::tiny_muse_glimmer_gguf());
+        assert!(cfg.qk_norm && cfg.rope_pairs && cfg.attn_gate && !cfg.post_attention_norm);
+        assert_eq!(cfg.post_norm_eps, Some(1e-8));
+        assert!(cfg.embed_rms);
+        assert_eq!(cfg.logit_scale, Some(0.5));
+        assert_eq!(cfg.logit_softcap, Some(20.0));
+        assert_eq!(cfg.sliding_window, Some(3));
+        let per_layer = |f: &dyn Fn(usize) -> bool| (0..4).map(f).collect::<Vec<_>>();
+        assert_eq!(per_layer(&|l| cfg.is_sliding(l)), [true, true, true, false]);
+        assert_eq!(per_layer(&|l| cfg.uses_rope(l)), [true, true, true, false]);
+        assert!(cfg.is_dense() && !cfg.fits_ggml_trunk());
+    }
+
+    /// The tiny Muse Glimmer model, open, with its config and RoPE tables.
+    fn tiny_glimmer(name: &str) -> (TempFile, GgufFile, ModelConfig, Arc<Rope>) {
+        let file = TempFile::new(name, &crate::testing::tiny_muse_glimmer_gguf());
+        let source = GgufFile::open(&file.0).unwrap();
+        let cfg = ModelConfig::from_metadata(source.metadata()).unwrap();
+        let rotary = Arc::new(Rope::new(cfg.rope_dims(), cfg.rope_theta, &Device::Cpu).unwrap());
+        (file, source, cfg, rotary)
+    }
+
+    /// `x` divided by the root of the mean of its squares (plus `eps`) over the
+    /// last dimension, then times `weight`, if any: RMS norm from its definition.
+    fn plain_rms(x: &Tensor, weight: Option<&Tensor>, eps: f64) -> Tensor {
+        let mean = x.sqr().unwrap().mean_keepdim(D::Minus1).unwrap();
+        let out = x
+            .broadcast_div(&(mean + eps).unwrap().sqrt().unwrap())
+            .unwrap();
+        match weight {
+            Some(weight) => out.broadcast_mul(weight).unwrap(),
+            None => out,
+        }
+    }
+
+    /// Both blocks of each kind by hand, as llama.cpp builds them: the four norms
+    /// in their places, the last two with their own epsilon.
+    #[test]
+    fn muse_glimmer_block_matches_a_plain_reference() {
+        let (_file, mut source, cfg, rotary) = tiny_glimmer("glimmer-block");
+        for i in [0, 3] {
+            let block = Block::load(&mut source, &cfg, &rotary, i).unwrap();
+            let attn = GqaAttention::load(&mut source, &cfg, &rotary, i).unwrap();
+            let mlp = Mlp::load(&mut source, &format!("blk.{i}"), "", false).unwrap();
+            let mut weight =
+                |name: &str| dequantized(&mut source, &format!("blk.{i}.{name}.weight")).unwrap();
+            let (attn_norm, post_attn) = (weight("attn_norm"), weight("post_attention_norm"));
+            let (ffn_norm, post_ffw) = (weight("ffn_norm"), weight("post_ffw_norm"));
+
+            // Small activations, so that the two epsilons of 1e-8 are not lost
+            // against 1e-5.
+            let x = crate::testing::values(&[1, 3, cfg.hidden_size], 5, 0.01);
+            let h = attn
+                .forward(&plain_rms(&x, Some(&attn_norm), 1e-5), 0, &mut None)
+                .unwrap();
+            let x1 = (&x + plain_rms(&h, Some(&post_attn), 1e-8)).unwrap();
+            let f = mlp.forward(&plain_rms(&x1, Some(&ffn_norm), 1e-5)).unwrap();
+            let want = (&x1 + plain_rms(&f, Some(&post_ffw), 1e-8)).unwrap();
+
+            let got = block
+                .forward(&x, 0, &mut None, &ExpertBank::default(), &NoExperts)
+                .unwrap();
+            crate::testing::assert_close(
+                &got.squeeze(0).unwrap().to_vec2().unwrap(),
+                &want.squeeze(0).unwrap().to_vec2().unwrap(),
+            );
+        }
+    }
+
+    /// One token at a time past the window (the ring) gives what one pass over
+    /// all of them gives (the window as a mask), up to the f16 of the cached
+    /// keys: far less than forgetting the window changes.
+    #[test]
+    fn muse_glimmer_decodes_past_its_window_as_a_masked_pass() {
+        let (file, ..) = tiny_glimmer("glimmer-window");
+        let config = ModelConfig::read(&file.0).unwrap();
+        let stage = load(&file.0, StageSpec::full(&config));
+        let tokens: Vec<u32> = (0..12).map(|i| (i * 7 + 3) % 32).collect();
+        let apart = |a: &Tensor, b: &Tensor| {
+            (a - b)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .max(0)
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap()
+        };
+
+        let embedded = stage.embed(&tokens).unwrap();
+        let whole = stage
+            .forward(&embedded, 0, &mut stage.new_cache(), &NoExperts)
+            .unwrap();
+        let mut cache = stage.new_cache();
+        let stepped: Vec<Tensor> = (0..tokens.len())
+            .map(|at| {
+                let row = stage.embed(&tokens[at..=at]).unwrap();
+                stage.forward(&row, at, &mut cache, &NoExperts).unwrap()
+            })
+            .collect();
+        let stepped = Tensor::cat(&stepped, 1).unwrap();
+
+        // The same model without its window answers otherwise past it.
+        let mut unwindowed = load(&file.0, StageSpec::full(&config));
+        unwindowed.config.sliding_window = Some(tokens.len() + 1);
+        let mut source = GgufFile::open(&file.0).unwrap();
+        let ropes = Ropes::load(&mut source, &unwindowed.config, &Device::Cpu).unwrap();
+        unwindowed.trunk = Trunk::Candle(
+            (0..4)
+                .map(|i| Layer::load(&mut source, &unwindowed.config, &ropes, i).unwrap())
+                .collect(),
+        );
+        let all_seen = unwindowed
+            .forward(&embedded, 0, &mut unwindowed.new_cache(), &NoExperts)
+            .unwrap();
+
+        let (rounding, window) = (apart(&stepped, &whole), apart(&all_seen, &whole));
+        assert!(
+            rounding < 5e-3 && window > 20.0 * rounding,
+            "stepped is {rounding} apart, no window {window}"
+        );
+    }
+
+    /// RoPE is only in the sliding blocks: another base changes what they give
+    /// and not what a global one does.
+    #[test]
+    fn muse_glimmer_global_blocks_ignore_position() {
+        let (_file, mut source, cfg, rotary) = tiny_glimmer("glimmer-rope");
+        let other = Arc::new(Rope::new(cfg.rope_dims(), 10.0, &Device::Cpu).unwrap());
+        let x = rows(3, cfg.hidden_size, 7).unsqueeze(0).unwrap();
+        let mut with = |layer: usize, rotary: &Arc<Rope>| {
+            let block = Block::load(&mut source, &cfg, rotary, layer).unwrap();
+            let out = block
+                .forward(&x, 0, &mut None, &ExpertBank::default(), &NoExperts)
+                .unwrap();
+            bits(&out)
+        };
+        assert_eq!(with(3, &rotary), with(3, &other));
+        assert_ne!(with(0, &rotary), with(0, &other));
+    }
+
+    #[test]
+    fn muse_glimmer_embeds_rows_of_unit_rms() {
+        let (file, mut source, ..) = tiny_glimmer("glimmer-embed");
+        let ends = StageSpec {
+            layers: 0..0,
+            embed: true,
+            head: false,
+            experts: 0..0,
+        };
+        let embedded = load(&file.0, ends).embed(&[0, 7, 31]).unwrap();
+        let ids = Tensor::new(&[0u32, 7, 31], &Device::Cpu).unwrap();
+        let table = dequantized(&mut source, "token_embd.weight")
+            .unwrap()
+            .index_select(&ids, 0)
+            .unwrap();
+        crate::testing::assert_close(
+            &embedded.squeeze(0).unwrap().to_vec2().unwrap(),
+            &plain_rms(&table, None, 1e-5).to_vec2().unwrap(),
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_scales_and_caps_its_logits() {
+        let (file, ..) = tiny_glimmer("glimmer-logits");
+        let config = ModelConfig::read(&file.0).unwrap();
+        let stage = load(&file.0, StageSpec::full(&config));
+        // Large rows, so that the cap bites.
+        let h = (rows(3, config.hidden_size, 9).unsqueeze(0).unwrap() * 100.0).unwrap();
+        let raw = stage
+            .lm_head()
+            .unwrap()
+            .logits(&stage.normed_hidden(&h).unwrap())
+            .unwrap();
+        let want = ((raw * (0.5 / 20.0)).unwrap().tanh().unwrap() * 20.0).unwrap();
+        crate::testing::assert_close(
+            &stage
+                .logits(&h)
+                .unwrap()
+                .squeeze(0)
+                .unwrap()
+                .to_vec2()
+                .unwrap(),
+            &want.squeeze(0).unwrap().to_vec2().unwrap(),
+        );
+    }
+
+    #[test]
+    fn a_muse_glimmer_block_without_a_post_norm_is_refused() {
+        struct Without(GgufFile);
+        impl TensorSource for Without {
+            fn metadata(&self) -> &HashMap<String, gguf_file::Value> {
+                self.0.metadata()
+            }
+            fn has(&self, name: &str) -> bool {
+                !name.ends_with("post_ffw_norm.weight") && self.0.has(name)
+            }
+            fn tensor(&mut self, name: &str) -> Result<QTensor> {
+                ensure!(self.has(name), "no tensor {name}");
+                self.0.tensor(name)
+            }
+            fn expert(&mut self, name: &str, expert: u32) -> Result<QTensor> {
+                self.0.expert(name, expert)
+            }
+        }
+        let (_file, source, cfg, rotary) = tiny_glimmer("glimmer-cut");
+        let error = Block::load(&mut Without(source), &cfg, &rotary, 0)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("post_ffw_norm"), "{error:#}");
     }
 
     #[test]

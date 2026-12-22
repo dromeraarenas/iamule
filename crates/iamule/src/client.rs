@@ -372,6 +372,8 @@ pub fn eos_tokens(tokenizer: &Tokenizer, model: ModelId) -> Vec<u32> {
         // start of a tool response (the model hands the turn to the tool).
         model if model.is_gemma() => &["<turn|>", "<eos>", "<|tool_response>"],
         ModelId::GptOss20b => &["<|return|>", "<|end|>", "<|call|>"],
+        // End of turn and end of text; `<|eom|>` only separates the messages of a turn.
+        ModelId::MuseGlimmer15_30b => &["<|eot|>", "<|end_of_text|>"],
         // Its end of sentence and the end of a chat turn (`eos_token_id` 2 and 200001).
         ModelId::MaxwellV1Flash => &["</s>", "<|maxwell_end|>"],
         _ => &["<|im_end|>", "<|endoftext|>"],
@@ -667,6 +669,10 @@ impl Prepared {
         let draft = parts.draft_cache_bytes(prompt.len() + max_tokens);
         let _draft_room = draft_room.map(|keep| keep(draft_room_bytes(pace, draft)));
         let tokenizer = &parts.tokenizer;
+        // Glimmer's answer is several messages, apart only by marks: what its
+        // prompt leaves written of the first one says how to read it.
+        let opening =
+            (parts.id == ModelId::MuseGlimmer15_30b).then(|| glimmer_left_open(&prompt).to_vec());
         let mut sent = 0;
         let mut sent_tokens = 0;
         let mut text = String::new();
@@ -689,7 +695,13 @@ impl Prepared {
                     sent_tokens = tokens.len();
                     // Decode everything so far and pass on what is new; a trailing
                     // replacement character is half of a multi-byte character, so wait.
-                    let Ok(decoded) = tokenizer.decode(tokens, true) else {
+                    let decoded = match &opening {
+                        Some(opening) => {
+                            glimmer_visible(opening, tokens, |ids| tokenizer.decode(ids, false))
+                        }
+                        None => tokenizer.decode(tokens, true),
+                    };
+                    let Ok(decoded) = decoded else {
                         return;
                     };
                     if !decoded.ends_with('\u{fffd}')
@@ -1944,10 +1956,15 @@ fn llama_serves(config: &ModelConfig, mtp: bool) -> bool {
 /// A last `assistant` message is a prefill: its turn stays open after its text,
 /// untrimmed and without an end mark, for the model to continue.
 pub(crate) fn chat_prompt(messages: &[Message], model: ModelId) -> String {
-    let (earlier, prefill) = match open_turn(messages, model) {
+    let open = open_turn(messages, model);
+    let (earlier, prefill) = match open {
         Some((last, earlier)) => (earlier, last.content.as_str()),
         None => (messages, ""),
     };
+    if model == ModelId::MuseGlimmer15_30b {
+        let forced = open.is_some_and(|(last, _)| last.role == GLIMMER_FORCED_ROLE);
+        return glimmer_prompt(messages, earlier.len(), prefill, forced);
+    }
     let mut text = written(earlier, model);
     text.push_str(generation_header(model));
     text.push_str(cascade_call_break(prefill, model));
@@ -1972,7 +1989,8 @@ fn cascade_call_break(content: &str, model: ModelId) -> &'static str {
 fn open_turn(messages: &[Message], model: ModelId) -> Option<(&Message, &[Message])> {
     let (last, earlier) = messages.split_last()?;
     let closed = matches!(model, ModelId::Inkling2Mini | ModelId::MiniCpm5_15bA2_5b);
-    (last.role == "assistant" && !closed).then_some((last, earlier))
+    let assistant = last.role == "assistant" || last.role == GLIMMER_FORCED_ROLE;
+    (assistant && !closed).then_some((last, earlier))
 }
 
 /// The conversation in `model`'s chat format up to where the text of its last
@@ -2000,6 +2018,13 @@ fn before_last_message(messages: &[Message], model: ModelId) -> String {
     if model == ModelId::Inkling2Mini {
         return inkling_before_last(earlier, last);
     }
+    if model == ModelId::MuseGlimmer15_30b {
+        // A first system message goes inside the system block, not after it.
+        if earlier.is_empty() && is_glimmer_first_system(last) {
+            return format!("{GLIMMER_BOS}<|start|>system<|message|>");
+        }
+        return glimmer_written(messages, earlier.len()) + &glimmer_header(&last.role);
+    }
     let mut text = written(earlier, model);
     text.push_str(header(&last.role, model));
     text
@@ -2022,6 +2047,9 @@ fn written(messages: &[Message], model: ModelId) -> String {
     }
     if matches!(model, ModelId::Inkling2Mini) {
         return inkling_written(messages);
+    }
+    if model == ModelId::MuseGlimmer15_30b {
+        return glimmer_written(messages, messages.len());
     }
     let glm = model.is_glm();
     let mut text = String::from(match model {
@@ -2080,6 +2108,212 @@ fn qwen4_written(messages: &[Message]) -> String {
         text.push_str("<|im_end|>\n");
     }
     text
+}
+
+const GLIMMER_BOS: &str = "<|begin_of_text|>";
+/// Opens a message of the assistant, up to where the model names its recipient.
+const GLIMMER_OPEN: &str = "<|start|>assistant";
+/// Opens a message of the assistant, up to its recipient.
+const GLIMMER_TURN: &str = "<|start|>assistant to=";
+/// Opens a direct answer, with no private reasoning.
+const GLIMMER_ANSWER: &str = "<|start|>assistant to=user<|message|>";
+/// The roles of the messages IAMule writes itself, which the API never passes on
+/// from a client: the system block with tools, and the prefill of a forced call.
+pub(crate) const GLIMMER_SYSTEM_ROLE: &str = "system atem";
+pub(crate) const GLIMMER_FORCED_ROLE: &str = "assistant forced";
+const GLIMMER_EOM: u32 = 200_007;
+const GLIMMER_START: u32 = 200_022;
+const GLIMMER_MESSAGE: u32 = 200_023;
+/// `<|end_of_text|>` and `<|eot|>`, which end an answer.
+const GLIMMER_ENDS: [u32; 2] = [200_001, 200_008];
+const GLIMMER_IDENTITY: &str =
+    "You are an open source large language model trained by Meta Superintelligence Labs";
+/// The line of the recipients that a system block with tools has.
+const GLIMMER_TOOL_RECIPIENT: &str =
+    "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
+
+/// Muse Glimmer's control marks and media placeholders, broken in a text that
+/// is not IAMule's own so that it cannot be read as structure.
+pub(crate) fn glimmer_text(text: &str) -> String {
+    text.replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+}
+
+/// Muse Glimmer's system block, as its template writes it: the `instructions`
+/// of the request and, with `tools`, their definitions and the name of the
+/// first. Without the line with the current date (the prompt would change every
+/// day and the nodes would lose their caches), and with the lowest reasoning
+/// strength unless the instructions set one.
+pub(crate) fn glimmer_system(instructions: &str, tools: Option<(&str, &str)>) -> String {
+    let mut instructions = glimmer_text(instructions);
+    for (from, to) in [
+        ("Reasoning effort", "Reasoning strength"),
+        ("Reasoning Effort", "Reasoning Strength"),
+        ("reasoning effort", "reasoning strength"),
+        ("REASONING EFFORT", "REASONING STRENGTH"),
+    ] {
+        instructions = instructions.replace(from, to);
+    }
+    let set = instructions.to_lowercase().contains("reasoning strength:");
+    let mut parts = vec![
+        GLIMMER_IDENTITY.to_string(),
+        "Knowledge cutoff: 2026-02-28.".to_string(),
+    ];
+    if !instructions.is_empty() {
+        parts.push(instructions);
+    }
+    if let Some((definitions, _)) = tools {
+        parts.push(definitions.to_string());
+    }
+    if !set {
+        parts.push("Reasoning strength: 8.".to_string());
+    }
+    let (tool_line, tool_name) = match tools {
+        Some((_, first)) => (
+            GLIMMER_TOOL_RECIPIENT,
+            format!(
+                "\"[func_name] (e.g., {})\", ",
+                glimmer_text(first).replace(['\r', '\n'], " ")
+            ),
+        ),
+        None => ("", String::new()),
+    };
+    parts.push(format!(
+        "Use the appropriate recipient for each message:\n\n\
+         - \"self\": private reasoning and tool planning.\n\
+         - \"commentary\": user-visible intermediate updates while the assistant will continue \
+         working, including messages sent to the user before or between tool calls.\n\
+         {tool_line}\
+         - \"user\": messages that end the assistant turn, such as a completed response or \
+         clarification question that waits for the user's reply; do not use for pre-tool updates \
+         or partial responses.\n\n\
+         # Valid recipients: \"self\", \"commentary\", {tool_name}\"user\"."
+    ));
+    parts.join("\n\n")
+}
+
+/// Whether `message`, the first one, is the system block or goes inside it.
+fn is_glimmer_first_system(message: &Message) -> bool {
+    matches!(
+        message.role.as_str(),
+        "system" | "developer" | GLIMMER_SYSTEM_ROLE
+    )
+}
+
+fn glimmer_header(role: &str) -> String {
+    match role {
+        "assistant" => GLIMMER_ANSWER.to_string(),
+        "system" | "developer" => format!("<|start|>{role}<|message|>"),
+        // The roles `tools.rs` writes name the recipient or the tool.
+        role if role.starts_with("assistant to=") || role.starts_with("tool ") => {
+            format!("<|start|>{role}<|message|>")
+        }
+        _ => "<|start|>user<|message|>".to_string(),
+    }
+}
+
+/// The system block and the first `count` of `messages`; the ones after say how
+/// the last of those ends.
+fn glimmer_written(messages: &[Message], count: usize) -> String {
+    let first = messages.first().filter(|m| is_glimmer_first_system(m));
+    let system = match first {
+        Some(m) if m.role == GLIMMER_SYSTEM_ROLE => m.content.clone(),
+        _ => glimmer_system(first.map_or("", |m| &m.content), None),
+    };
+    let mut text = format!("{GLIMMER_BOS}<|start|>system<|message|>{system}<|eot|>");
+    let skipped = usize::from(first.is_some());
+    for (i, m) in messages.iter().enumerate().take(count).skip(skipped) {
+        text.push_str(&glimmer_header(&m.role));
+        // What `tools.rs` writes comes escaped already, around marks of its own.
+        let ours = m.role.starts_with("assistant to=") || m.role.starts_with("tool ");
+        if ours {
+            text.push_str(&m.content);
+        } else {
+            text.push_str(&glimmer_text(&m.content));
+        }
+        // A message of the assistant's followed by another does not end its turn.
+        let goes_on = m.role.starts_with("assistant to=")
+            && messages
+                .get(i + 1)
+                .is_some_and(|next| next.role.starts_with("assistant"));
+        text.push_str(if goes_on { "<|eom|>" } else { "<|eot|>" });
+    }
+    text
+}
+
+/// The prompt: the first `count` of `messages`, and the assistant's turn. With
+/// tools the model chooses the recipient (it may call one); without them it
+/// answers the user at once. `prefill` is the open last message, if any, and
+/// `forced` says it is the start of a call `tools.rs` wrote.
+fn glimmer_prompt(messages: &[Message], count: usize, prefill: &str, forced: bool) -> String {
+    let mut text = glimmer_written(messages, count);
+    let tools = messages
+        .first()
+        .is_some_and(|m| m.role == GLIMMER_SYSTEM_ROLE);
+    if forced && !prefill.is_empty() {
+        // A forced call names its own recipient.
+        text.push_str(GLIMMER_TURN);
+        text.push_str(prefill);
+    } else if (tools || forced) && prefill.is_empty() {
+        text.push_str(GLIMMER_OPEN);
+    } else {
+        text.push_str(GLIMMER_ANSWER);
+        text.push_str(&glimmer_text(prefill));
+    }
+    text
+}
+
+/// What `prompt` leaves written of the answer's first message: its tokens from
+/// the last `<|start|>`.
+fn glimmer_left_open(prompt: &[u32]) -> &[u32] {
+    let at = prompt.iter().rposition(|&t| t == GLIMMER_START);
+    at.map_or(&[], |at| &prompt[at..])
+}
+
+/// The bodies of the messages of `turn` that are for the user or for a tool.
+/// The messages and their headers are told apart by token, so a mark written as
+/// text stays text.
+fn glimmer_bodies<E>(
+    turn: &[u32],
+    decode: &impl Fn(&[u32]) -> std::result::Result<String, E>,
+) -> std::result::Result<String, E> {
+    let mut out = String::new();
+    for message in turn.split(|&t| t == GLIMMER_EOM) {
+        // Without its `<|message|>` the header is still being written.
+        let Some(at) = message.iter().position(|&t| t == GLIMMER_MESSAGE) else {
+            continue;
+        };
+        let header = decode(&message[..at])?;
+        let recipient = header.rsplit_once(" to=").map_or("", |(_, to)| to);
+        let mut body = &message[at + 1..];
+        while body.last().is_some_and(|t| GLIMMER_ENDS.contains(t)) {
+            body = &body[..body.len() - 1];
+        }
+        // `self` is private reasoning.
+        if recipient == "self" || body.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&decode(body)?);
+    }
+    Ok(out)
+}
+
+/// What the client sees of `generated`, the answer so far, after what the prompt
+/// left open (`glimmer_left_open`): the messages to the user and in commentary,
+/// and the blocks of the calls, which `tools` reads. What it gives for the start
+/// of an answer is the start of what it gives for the whole of it.
+fn glimmer_visible<E>(
+    opening: &[u32],
+    generated: &[u32],
+    decode: impl Fn(&[u32]) -> std::result::Result<String, E>,
+) -> std::result::Result<String, E> {
+    let written = glimmer_bodies(opening, &decode)?.len();
+    let all = glimmer_bodies(&[opening, generated].concat(), &decode)?;
+    Ok(all.get(written..).unwrap_or_default().to_string())
 }
 
 /// gpt-oss's Harmony format. IAMule leaves out the line with the current date
@@ -2881,6 +3115,232 @@ mod tests {
         assert_eq!(encoding.get_tokens(), ["1", "234", "567"]);
         let text = tokenizer.decode(encoding.get_ids(), false).unwrap();
         assert_eq!(text, "1234567");
+    }
+
+    /// The system block its template writes without tools, instructions or date.
+    const GLIMMER_PLAIN: &str = "You are an open source large language model trained by Meta \
+        Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: 8.\n\n\
+        Use the appropriate recipient for each message:\n\n\
+        - \"self\": private reasoning and tool planning.\n\
+        - \"commentary\": user-visible intermediate updates while the assistant will continue \
+        working, including messages sent to the user before or between tool calls.\n\
+        - \"user\": messages that end the assistant turn, such as a completed response or \
+        clarification question that waits for the user's reply; do not use for pre-tool updates \
+        or partial responses.\n\n\
+        # Valid recipients: \"self\", \"commentary\", \"user\".";
+
+    const GLIMMER: ModelId = ModelId::MuseGlimmer15_30b;
+
+    #[test]
+    fn muse_glimmer_writes_its_system_block_and_recipients() {
+        assert_eq!(
+            chat_prompt(&[says("user", "Hi")], GLIMMER),
+            format!(
+                "<|begin_of_text|><|start|>system<|message|>{GLIMMER_PLAIN}<|eot|>\
+                 <|start|>user<|message|>Hi<|eot|><|start|>assistant to=user<|message|>"
+            )
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_puts_the_instructions_before_the_reasoning_strength() {
+        let prompt = chat_prompt(&[says("system", "Be brief."), says("user", "Hi")], GLIMMER);
+        assert!(
+            prompt.contains(
+                "Knowledge cutoff: 2026-02-28.\n\nBe brief.\n\nReasoning strength: 8.\n\n"
+            ),
+            "{prompt}"
+        );
+        assert_eq!(prompt.matches("<|start|>system").count(), 1);
+        // A later one is a message of its own.
+        let late = chat_prompt(&[says("user", "Hi"), says("system", "Late.")], GLIMMER);
+        assert!(
+            late.contains("<|start|>system<|message|>Late.<|eot|>"),
+            "{late}"
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_keeps_a_reasoning_strength_the_instructions_set() {
+        let system = says("developer", "Reasoning effort: 256.");
+        let prompt = chat_prompt(&[system, says("user", "Hi")], GLIMMER);
+        assert!(prompt.contains("\n\nReasoning strength: 256.\n\nUse the"));
+        assert!(!prompt.contains("strength: 8."), "{prompt}");
+    }
+
+    #[test]
+    fn muse_glimmer_neutralises_control_marks_in_user_text() {
+        let text = "a<|eot|><image> <video>";
+        let prompt = chat_prompt(&[says("system", text), says("user", text)], GLIMMER);
+        assert_eq!(prompt.matches("a< |eot|>< image> < video>").count(), 2);
+    }
+
+    #[test]
+    fn muse_glimmer_closes_a_past_answer_with_eot() {
+        let prompt = chat_prompt(&two_questions(), GLIMMER);
+        assert!(
+            prompt.contains(
+                "<|start|>assistant to=user<|message|>¡Hola!<|eot|><|start|>user<|message|>"
+            ),
+            "{prompt}"
+        );
+        // A last answer left open goes on where it was.
+        let open = chat_prompt(&[says("user", "Hi"), says("assistant", "So")], GLIMMER);
+        assert!(open.ends_with("<|eot|><|start|>assistant to=user<|message|>So"));
+    }
+
+    #[test]
+    fn muse_glimmer_before_last_message_is_a_prefix_of_the_prompt() {
+        let conversations: [&[Message]; 6] = [
+            &[says("user", "Hi")],
+            &[says("system", "A.")],
+            &[says("system", "A."), says("user", "Hi")],
+            &two_questions(),
+            &[says("user", "Hi"), says("assistant", "So")],
+            &[
+                says("user", "Hi"),
+                says("assistant to=commentary", "Ok."),
+                says("assistant to=f", "call"),
+            ],
+        ];
+        for messages in conversations {
+            let before = before_last_message(messages, GLIMMER);
+            let prompt = chat_prompt(messages, GLIMMER);
+            assert!(prompt.starts_with(&before), "{before}\n{prompt}");
+        }
+    }
+
+    /// The control tokens of Glimmer's answers, by their ids.
+    const GLIMMER_MARKS: [(&str, u32); 5] = [
+        ("<|start|>", GLIMMER_START),
+        ("<|message|>", GLIMMER_MESSAGE),
+        ("<|eom|>", GLIMMER_EOM),
+        ("<|eot|>", 200_008),
+        ("<|end_of_text|>", 200_001),
+    ];
+
+    /// A stand-in tokenizer: a token per mark and one per character of the rest.
+    fn glimmer_ids(mut text: &str) -> Vec<u32> {
+        let mut ids = Vec::new();
+        while !text.is_empty() {
+            let mark = GLIMMER_MARKS.iter().find(|(m, _)| text.starts_with(m));
+            let (id, len) = match mark {
+                Some(&(mark, id)) => (id, mark.len()),
+                None => {
+                    let c = text.chars().next().expect("not empty");
+                    (u32::from(c), c.len_utf8())
+                }
+            };
+            ids.push(id);
+            text = &text[len..];
+        }
+        ids
+    }
+
+    fn glimmer_decode(ids: &[u32]) -> std::result::Result<String, std::convert::Infallible> {
+        let text = |&id: &u32| match GLIMMER_MARKS.iter().find(|(_, mark)| *mark == id) {
+            Some((mark, _)) => (*mark).to_string(),
+            None => char::from_u32(id).expect("a character").to_string(),
+        };
+        Ok(ids.iter().map(text).collect())
+    }
+
+    fn visible_after(opening: &str, generated: &[u32]) -> String {
+        glimmer_visible(&glimmer_ids(opening), generated, glimmer_decode).unwrap()
+    }
+
+    fn visible(opening: &str, raw: &str) -> String {
+        visible_after(opening, &glimmer_ids(raw))
+    }
+
+    #[test]
+    fn glimmer_visible_passes_a_direct_answer() {
+        assert_eq!(visible(GLIMMER_ANSWER, "Paris."), "Paris.");
+        // What the prompt already wrote of the answer is not given again.
+        let so = format!("{GLIMMER_ANSWER}So ");
+        assert_eq!(visible(&so, "it is."), "it is.");
+        assert_eq!(
+            glimmer_left_open(&glimmer_ids(
+                "<|start|>assistant to=a<|message|>b<|eot|><|start|>assistant"
+            )),
+            glimmer_ids(GLIMMER_OPEN)
+        );
+    }
+
+    #[test]
+    fn glimmer_visible_reads_a_header_the_model_finishes() {
+        assert_eq!(visible(GLIMMER_OPEN, " to=user<|message|>Paris."), "Paris.");
+        let raw = " to=self<|message|>hmm<|eom|><|start|>assistant to=user<|message|>Paris.";
+        assert_eq!(visible(GLIMMER_OPEN, raw), "Paris.");
+    }
+
+    #[test]
+    fn glimmer_visible_keeps_commentary_and_tool_calls() {
+        let raw = " to=commentary<|message|>Let me check.<|eom|>\
+                   <|start|>assistant to=f<|message|><atem:function_calls>x<|eom|>\
+                   <|start|>assistant to=g<|message|><atem:function_calls>y<|eot|>";
+        assert_eq!(
+            visible(GLIMMER_OPEN, raw),
+            "Let me check.\n\n<atem:function_calls>x\n\n<atem:function_calls>y"
+        );
+        // After a forced call's prefill, only what the model adds.
+        let forced = "<|start|>assistant to=f<|message|><atem:function_calls>\n";
+        assert_eq!(visible(forced, "rest<|eot|>"), "rest");
+    }
+
+    #[test]
+    fn glimmer_visible_tells_marks_by_token_not_by_text() {
+        // The same letters as characters are the answer's own text.
+        let typed: Vec<u32> = "a<|eom|>b<|message|><".chars().map(u32::from).collect();
+        assert_eq!(
+            visible_after(GLIMMER_ANSWER, &typed),
+            "a<|eom|>b<|message|><"
+        );
+        // Nothing of a tail is held back.
+        assert_eq!(visible(GLIMMER_ANSWER, "1 <"), "1 <");
+    }
+
+    #[test]
+    fn glimmer_visible_is_monotonic_over_every_prefix() {
+        let raw = " to=self<|message|>a <b> <|eom|><|start|>assistant to=commentary<|message|>\
+                   Sí, 1 < 2.<|eom|><|start|>assistant to=f<|message|><atem:function_calls>z<|eot|>";
+        let raw = glimmer_ids(raw);
+        let whole = visible_after(GLIMMER_OPEN, &raw);
+        for at in 0..raw.len() {
+            let part = visible_after(GLIMMER_OPEN, &raw[..at]);
+            assert!(whole.starts_with(&part), "{at}: {part:?} of {whole:?}");
+        }
+    }
+
+    #[test]
+    fn glimmer_visible_strips_the_end_marks() {
+        for end in ["<|eot|>", "<|end_of_text|>"] {
+            assert_eq!(visible(GLIMMER_ANSWER, &format!("Ok.{end}")), "Ok.");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs Muse-Glimmer-1.5-30B-tokenizer.json in the test models directory"]
+    fn muse_glimmer_marks_are_single_tokens() {
+        let path = models::test_models_dir().join(models::MUSE_GLIMMER_TOKENIZER.name);
+        let tokenizer = Tokenizer::from_file(path).unwrap();
+        for (mark, id) in [
+            ("<|begin_of_text|>", Some(200_000)),
+            ("<|end_of_text|>", Some(200_001)),
+            ("<|eom|>", Some(200_007)),
+            ("<|eot|>", Some(200_008)),
+            ("<|start|>", Some(GLIMMER_START)),
+            ("<|message|>", Some(GLIMMER_MESSAGE)),
+        ] {
+            let ids = tokenize(&tokenizer, mark).unwrap();
+            assert_eq!(ids.len(), 1, "{mark}: {ids:?}");
+            if let Some(id) = id {
+                assert_eq!(ids, [id], "{mark}");
+            }
+        }
+        assert_eq!(eos_tokens(&tokenizer, GLIMMER), [200_008, 200_001]);
+        // The model writes ` to` and `=user`: a prompt must not end in `to=`.
+        assert_eq!(tokenize(&tokenizer, " to=user").unwrap().len(), 2);
     }
 
     fn says(role: &str, content: &str) -> Message {

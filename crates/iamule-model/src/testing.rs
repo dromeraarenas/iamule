@@ -463,6 +463,95 @@ pub fn tiny_gpt_oss_gguf() -> Vec<u8> {
     buf.into_inner()
 }
 
+/// Hidden size of the tiny Muse Glimmer model: two Q8_0 blocks.
+pub const TINY_GLIMMER_HIDDEN: usize = 64;
+
+/// The bytes of a GGUF file holding a `muse-glimmer` model, scaled down: 4
+/// blocks (three sliding with a window of 3, then a full one), hidden size 64, 4
+/// query heads of 16 (2 key/value heads), a QK norm, `attn_gate`, four norms per
+/// block, a dense SwiGLU of 128, a logit scale of 0.5 and a soft cap of 20, and a
+/// vocabulary of 32. The token table is Q8_0; matrices and norms are F32, so that
+/// one row and many give the same bits (quantized matmuls round activations).
+pub fn tiny_muse_glimmer_gguf() -> Vec<u8> {
+    use GgmlDType::{F32, Q8_0};
+    let h = TINY_GLIMMER_HIDDEN;
+    let (heads, kv_heads, head_dim, ff) = (4usize, 2usize, 16usize, 128usize);
+    let mut seed = 0u64;
+    let mut next = || {
+        seed += 1;
+        seed
+    };
+    let mut tensors: Vec<(String, QTensor)> = vec![
+        (
+            "token_embd.weight".into(),
+            quantized(&[TINY_VOCAB, h], next(), 1.0, Q8_0),
+        ),
+        ("output_norm.weight".into(), norm(h, next())),
+        (
+            "output.weight".into(),
+            quantized(&[TINY_VOCAB, h], next(), 0.5, F32),
+        ),
+    ];
+    for l in 0..4 {
+        let p = format!("blk.{l}");
+        let mut put = |name: &str, t: QTensor| tensors.push((format!("{p}.{name}.weight"), t));
+        for name in [
+            "attn_norm",
+            "post_attention_norm",
+            "ffn_norm",
+            "post_ffw_norm",
+        ] {
+            put(name, norm(h, next()));
+        }
+        for name in ["attn_q_norm", "attn_k_norm"] {
+            put(name, norm(head_dim, next()));
+        }
+        for (name, shape) in [
+            ("attn_q", [heads * head_dim, h]),
+            ("attn_k", [kv_heads * head_dim, h]),
+            ("attn_v", [kv_heads * head_dim, h]),
+            ("attn_gate", [heads * head_dim, h]),
+            ("attn_output", [h, heads * head_dim]),
+            ("ffn_gate", [ff, h]),
+            ("ffn_up", [ff, h]),
+            ("ffn_down", [h, ff]),
+        ] {
+            put(name, quantized(&shape, next(), 0.2, F32));
+        }
+    }
+
+    use gguf_file::Value;
+    let arch = "muse-glimmer";
+    let pattern = [true, true, true, false].map(Value::Bool).to_vec();
+    let mut metadata: Vec<(String, Value)> =
+        vec![("general.architecture".into(), Value::String(arch.into()))];
+    for (key, value) in [
+        ("block_count", Value::U32(4)),
+        ("embedding_length", Value::U32(h as u32)),
+        ("feed_forward_length", Value::U32(ff as u32)),
+        ("attention.head_count", Value::U32(heads as u32)),
+        ("attention.head_count_kv", Value::U32(kv_heads as u32)),
+        ("attention.key_length", Value::U32(head_dim as u32)),
+        ("attention.value_length", Value::U32(head_dim as u32)),
+        ("attention.layer_norm_rms_epsilon", Value::F32(1e-5)),
+        ("attention.sliding_window", Value::U32(3)),
+        ("attention.sliding_window_pattern", Value::Array(pattern)),
+        ("rope.freq_base", Value::F32(500_000.0)),
+        ("rope.freq_base_swa", Value::F32(500_000.0)),
+        ("rope.dimension_count", Value::U32(head_dim as u32)),
+        ("logit_scale", Value::F32(0.5)),
+        ("final_logit_softcapping", Value::F32(20.0)),
+        ("context_length", Value::U32(4096)),
+    ] {
+        metadata.push((format!("{arch}.{key}"), value));
+    }
+    let metadata: Vec<(&str, &Value)> = metadata.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let tensors: Vec<(&str, &QTensor)> = tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
+    let mut buf = Cursor::new(Vec::new());
+    gguf_file::write(&mut buf, &metadata, &tensors).unwrap();
+    buf.into_inner()
+}
+
 /// The bytes of a GGUF file holding a `minicpm5_moe` (MiniCPM5-15B-A2.5B shaped)
 /// model, scaled down: 2 trunk layers (1 dense, 1 mixture-of-experts), hidden
 /// size 256, 2 query heads of 128 (2 key/value heads), gated attention via
