@@ -16,7 +16,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.read.outputs.version }}
-      prerelease: ${{ steps.read.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
       - id: read
