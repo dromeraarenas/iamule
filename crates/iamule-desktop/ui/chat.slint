@@ -2,6 +2,7 @@ import { Button, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { NameInput, Confirm } from "agents.slint";
 import { EmptyState } from "empty.slint";
+import { Bar } from "models.slint";
 
 export enum BlockKind { text, heading, code }
 
@@ -56,10 +57,126 @@ export struct ChatBlock {
     lang: string,
 }
 
-// A row of the model selector: its place in the full list (what a choice sends) and its label.
+// A row of the model selector: its place in the full list (what a choice sends), its name,
+// whether it can be chosen (bar: 0 unknown, 1 yes, 2 no) and who can run it. The closed
+// selector is one too, with the icons of who serves it now.
 export struct ModelChoice {
     index: int,
     label: string,
+    sub: string,
+    help: string,
+    bar: int,
+    pc: bool,
+    net: bool,
+    // The download of the model: "43 %" and the fraction; empty when none.
+    percent: string,
+    progress: float,
+}
+
+// What the chat shows about its model, apart from the messages. Set by the app.
+export global ChatModelState {
+    in property <ModelChoice> current;
+    // The question before getting a model that is not on this PC; empty title for none.
+    in property <string> ask-title;
+    in property <string> ask-text;
+    in property <bool> ask-download;
+    in property <bool> ask-network;
+    // 0 cancel, 1 download, 2 only ask over the network.
+    callback answer(int);
+    // The download of the chat's model; empty for none.
+    in property <string> progress;
+    in property <float> fraction;
+    // Layers the network still has to serve, in a sentence; empty for none.
+    in property <string> missing;
+    // Why the last download or order failed; empty for none.
+    in property <string> order-notice;
+    // The download of the chat's model failed; empty if not.
+    in property <string> failed;
+}
+
+// One of the icons at the end of a model's line.
+component LineIcon inherits VerticalLayout {
+    in property <image> source <=> icon.source;
+    in property <brush> colorize <=> icon.colorize;
+    alignment: center;
+    icon := Image {
+        width: 20px;
+        height: 20px;
+        accessible-role: none;
+    }
+}
+
+// The bar, the name and the icons of a model: the same closed and open.
+component ModelLine inherits HorizontalLayout {
+    in property <ModelChoice> choice;
+    in property <bool> current;
+    padding-left: Theme.space-m;
+    padding-right: Theme.space-m;
+    spacing: Theme.space-m;
+    VerticalLayout {
+        alignment: center;
+        Rectangle {
+            width: 5px;
+            height: 24px;
+            border-radius: Theme.radius-s;
+            background: root.choice.bar == 1 ? Theme.ok : root.choice.bar == 2 ? Theme.bad : Theme.border;
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Text {
+            text: root.choice.label;
+            color: root.current ? Theme.accent : root.choice.bar == 2 ? Theme.muted : Theme.text;
+            overflow: elide;
+            accessible-role: none;
+        }
+        if root.choice.sub != "": Text {
+            text: root.choice.sub;
+            color: Theme.muted;
+            font-size: Theme.font-small;
+            overflow: elide;
+            accessible-role: none;
+        }
+        if root.choice.percent != "": HorizontalLayout {
+            spacing: Theme.space-s;
+            accessible-role: progress-indicator;
+            accessible-label: @tr("Download of {}", root.choice.label);
+            accessible-value: root.choice.percent;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Bar {
+                    height: 3px;
+                    fraction: root.choice.progress;
+                    fill: Theme.accent;
+                }
+            }
+            Text {
+                text: root.choice.percent;
+                color: Theme.muted;
+                font-size: Theme.font-small;
+                accessible-role: none;
+            }
+        }
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: Theme.space-s;
+        min-width: 48px;
+        if root.choice.pc: LineIcon {
+            source: @image-url("icons/pc.svg");
+            colorize: Theme.text;
+        }
+        if root.choice.net: LineIcon {
+            source: @image-url("icons/globe.svg");
+            colorize: Theme.text;
+        }
+        if root.choice.bar == 2: LineIcon {
+            source: @image-url("icons/none.svg");
+            colorize: Theme.bad;
+        }
+    }
 }
 
 // One message of the open chat. `model` is the one that wrote it; empty for the person's.
@@ -78,19 +195,21 @@ export struct ChatMessageRow {
     search: string,
 }
 
-// The model selector: a search field over the list of models, each with its state.
-// Esc closes; Enter takes the first of the list.
+// The model selector: a search field over the list of models, each with who can run it.
+// Esc closes; Enter takes the first of the list if it can be chosen.
 component ModelPicker inherits Rectangle {
     in property <[ModelChoice]> rows;
     in property <int> current;
     callback query(string);
     callback choose(int);
     callback close();
+    // The help of the row under the mouse.
+    property <string> help;
     init => {
         root.query("");
         search.focus();
     }
-    height: min(300px, 44px + root.rows.length * 36px + 2 * Theme.space-m);
+    height: min(340px, 72px + root.rows.length * 40px + 3 * Theme.space-m);
     background: Theme.surface;
     border-color: Theme.border;
     border-width: 1px;
@@ -114,7 +233,7 @@ component ModelPicker inherits Rectangle {
                 }
                 accepted => {
                     // Nothing typed: Enter only closes, so the chat keeps its model.
-                    if (self.text == "" || root.rows.length == 0) {
+                    if (self.text == "" || root.rows.length == 0 || root.rows[0].bar == 2) {
                         root.close();
                     } else {
                         root.choose(root.rows[0].index);
@@ -125,29 +244,43 @@ component ModelPicker inherits Rectangle {
                 VerticalLayout {
                     // Room for the scrollbar, so it never covers the content.
                     padding-right: Theme.scrollbar;
+                    alignment: start;
                     for row in root.rows: Rectangle {
-                        height: 36px;
+                        // A third line while it downloads.
+                        height: row.sub != "" && row.percent != "" ? 56px : 40px;
                         background: rowtouch.has-hover ? Theme.hover : transparent;
                         accessible-role: button;
                         accessible-label: row.label;
+                        accessible-description: row.sub == "" ? row.help : row.sub + " · " + row.help;
+                        accessible-enabled: row.bar != 2;
                         accessible-action-default => {
-                            root.choose(row.index);
+                            if (row.bar != 2) {
+                                root.choose(row.index);
+                            }
                         }
-                        Text {
-                            x: Theme.space-m;
-                            width: parent.width - 2 * Theme.space-m;
-                            text: row.label;
-                            color: row.index == root.current ? Theme.accent : Theme.text;
-                            vertical-alignment: center;
-                            overflow: elide;
+                        ModelLine {
+                            choice: row;
+                            current: row.index == root.current;
                         }
                         rowtouch := TouchArea {
+                            changed has-hover => {
+                                root.help = self.has-hover ? row.help : "";
+                            }
                             clicked => {
-                                root.choose(row.index);
+                                if (row.bar != 2) {
+                                    root.choose(row.index);
+                                }
                             }
                         }
                     }
                 }
+            }
+            Text {
+                height: 16px;
+                text: root.help;
+                color: Theme.muted;
+                font-size: Theme.font-small;
+                overflow: elide;
             }
         }
     }
@@ -174,6 +307,7 @@ export component ChatPanel inherits Rectangle {
     // The chat the panel shows: another one (or a new one) closes the selector.
     in property <string> chat-id;
     property <bool> picking;
+    property <bool> hovering-model;
     changed chat-id => {
         root.picking = false;
     }
@@ -249,23 +383,48 @@ export component ChatPanel inherits Rectangle {
                 vertical-alignment: center;
                 horizontal-stretch: 1;
             }
-            Button {
-                text: root.model-index >= 0 && root.model-index < root.model-options.length ? root.model-options[root.model-index] : "Auto";
-                accessible-label: @tr("Chat model");
-                clicked => {
-                    root.open-picker();
-                }
-            }
-            if root.messages.length > 0: Button {
-                text: @tr("Copy chat");
-                clicked => {
-                    root.copy(root.transcript);
-                }
-            }
-            if root.deletable: Button {
-                text: @tr("Delete chat");
-                clicked => {
-                    root.confirm-delete = true;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
+                    // As wide as the three ratings in one line.
+                    min-width: 300px;
+                    preferred-width: closed-line.preferred-width;
+                    // One more line while it downloads.
+                    height: ChatModelState.current.sub == "" ? 40px : ChatModelState.current.percent == "" ? 48px : 64px;
+                    background: closed-touch.has-hover ? Theme.hover : Theme.surface;
+                    border-color: closed-focus.has-focus ? Theme.accent : Theme.border;
+                    border-width: 1px;
+                    border-radius: Theme.radius-m;
+                    accessible-role: button;
+                    accessible-label: @tr("Chat model");
+                    accessible-value: ChatModelState.current.label;
+                    accessible-description: ChatModelState.current.sub == "" ? ChatModelState.current.help : ChatModelState.current.sub + " · " + ChatModelState.current.help;
+                    accessible-action-default => {
+                        root.open-picker();
+                    }
+                    closed-line := ModelLine {
+                        choice: ChatModelState.current;
+                    }
+                    closed-focus := FocusScope {
+                        width: 0px;
+                        key-pressed(event) => {
+                            if (event.text == Key.Return || event.text == " ") {
+                                root.open-picker();
+                                return accept;
+                            }
+                            reject
+                        }
+                    }
+                    closed-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        changed has-hover => {
+                            root.hovering-model = self.has-hover;
+                        }
+                        clicked => {
+                            root.open-picker();
+                        }
+                    }
                 }
             }
         }
@@ -285,21 +444,38 @@ export component ChatPanel inherits Rectangle {
         HorizontalLayout {
             spacing: Theme.space-m;
             Text {
-                text: root.model-label;
+                // Hovering the selector says who serves the model.
+                text: root.hovering-model ? ChatModelState.current.help : root.model-label;
                 color: Theme.muted;
                 font-size: Theme.font-small;
+                vertical-alignment: center;
+                overflow: elide;
                 accessible-role: text;
-                accessible-label: root.model-label;
+                accessible-label: self.text;
             }
             Rectangle {
                 horizontal-stretch: 1;
             }
             Text {
+                vertical-alignment: center;
                 text: root.context;
                 color: Theme.muted;
                 font-size: Theme.font-small;
                 accessible-role: text;
                 accessible-label: root.context;
+            }
+            // Under the header: beside the selector they do not fit in a narrow window.
+            if root.messages.length > 0: Button {
+                text: @tr("Copy chat");
+                clicked => {
+                    root.copy(root.transcript);
+                }
+            }
+            if root.deletable: Button {
+                text: @tr("Delete chat");
+                clicked => {
+                    root.confirm-delete = true;
+                }
             }
         }
         if root.pending != "": Text {
@@ -309,6 +485,44 @@ export component ChatPanel inherits Rectangle {
             wrap: word-wrap;
             accessible-role: text;
             accessible-label: @tr("Waiting to send: {}", root.pending);
+        }
+        if ChatModelState.progress != "": VerticalLayout {
+            vertical-stretch: 0;
+            alignment: start;
+            spacing: Theme.space-xs;
+            Text {
+                text: ChatModelState.progress;
+                color: Theme.muted;
+                font-size: Theme.font-small;
+                accessible-role: text;
+                accessible-label: self.text;
+            }
+            Bar {
+                height: 6px;
+                fraction: ChatModelState.fraction;
+                fill: Theme.accent;
+            }
+        }
+        if ChatModelState.missing != "": Text {
+            text: ChatModelState.missing;
+            color: Theme.warn;
+            wrap: word-wrap;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
+        if ChatModelState.failed != "": Text {
+            text: ChatModelState.failed;
+            color: Theme.bad;
+            wrap: word-wrap;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
+        if ChatModelState.order-notice != "": Text {
+            text: ChatModelState.order-notice;
+            color: Theme.bad;
+            wrap: word-wrap;
+            accessible-role: text;
+            accessible-label: self.text;
         }
         if root.action != "": HorizontalLayout {
             spacing: Theme.space-m;
@@ -526,6 +740,58 @@ export component ChatPanel inherits Rectangle {
             }
         }
     }
+    }
+
+    if ChatModelState.ask-title != "": Rectangle {
+        background: Theme.overlay;
+        TouchArea { }
+        Rectangle {
+            width: 460px;
+            height: ask.preferred-height;
+            border-radius: Theme.radius-l;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            ask := VerticalLayout {
+                padding: Theme.space-xl;
+                spacing: Theme.space-m;
+                Text {
+                    text: ChatModelState.ask-title;
+                    color: Theme.text;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: ChatModelState.ask-text;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-m;
+                    alignment: end;
+                    Button {
+                        text: @tr("Cancel");
+                        clicked => {
+                            ChatModelState.answer(0);
+                        }
+                    }
+                    if ChatModelState.ask-network: Button {
+                        text: @tr("Only ask over the network");
+                        clicked => {
+                            ChatModelState.answer(2);
+                        }
+                    }
+                    if ChatModelState.ask-download: Button {
+                        text: @tr("Download");
+                        primary: true;
+                        clicked => {
+                            ChatModelState.answer(1);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if root.confirm-delete: Confirm {

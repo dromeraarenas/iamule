@@ -126,6 +126,10 @@ pub enum Order {
     /// Fixes the network's model by its id; `auto` goes back to following the network.
     Choose(String),
     Download(String),
+    /// Only what asking the model over the network needs.
+    DownloadClient(String),
+    /// A stopped download, again as it was ordered (what is on disk is kept).
+    Resume(String),
     Delete(String),
 }
 
@@ -163,6 +167,17 @@ impl Order {
                 Some(serde_json::json!({ "id": id }).to_string()),
             ),
             Self::Download(id) => confirmed("/api/download", id),
+            Self::DownloadClient(id) => (
+                "/api/download".into(),
+                Some(
+                    serde_json::json!({ "id": id, "confirm": true, "client_only": true })
+                        .to_string(),
+                ),
+            ),
+            Self::Resume(id) => (
+                "/api/download".into(),
+                Some(serde_json::json!({ "id": id, "confirm": true, "resume": true }).to_string()),
+            ),
             Self::Delete(id) => confirmed("/api/delete", id),
         }
     }
@@ -170,7 +185,14 @@ impl Order {
     /// Whether this is an order of the model screens: the API only takes those from
     /// the panel (its origin and the installation's local token).
     pub fn is_for_the_models(&self) -> bool {
-        matches!(self, Self::Choose(_) | Self::Download(_) | Self::Delete(_))
+        matches!(
+            self,
+            Self::Choose(_)
+                | Self::Download(_)
+                | Self::DownloadClient(_)
+                | Self::Resume(_)
+                | Self::Delete(_)
+        )
     }
 }
 
@@ -397,6 +419,16 @@ mod tests {
                 Order::Download("qwen3.5-0.8b".into()),
                 "/api/download",
                 r#"{"confirm":true,"id":"qwen3.5-0.8b"}"#,
+            ),
+            (
+                Order::DownloadClient("qwen3.5-0.8b".into()),
+                "/api/download",
+                r#"{"client_only":true,"confirm":true,"id":"qwen3.5-0.8b"}"#,
+            ),
+            (
+                Order::Resume("qwen3.5-0.8b".into()),
+                "/api/download",
+                r#"{"confirm":true,"id":"qwen3.5-0.8b","resume":true}"#,
             ),
             (
                 Order::Delete("qwen3.5-0.8b".into()),

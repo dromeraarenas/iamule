@@ -2,6 +2,7 @@
   "models": [
     {
       "id": "qwen3-4b",
+      "stars": { "reasoning": 2, "code": null, "agents": null },
       "label": "Qwen3-4B",
       "role": "ladder",
       "status": "listo",
@@ -44,6 +45,7 @@
     },
     {
       "id": "qwen3.5-0.8b",
+      "stars": { "reasoning": 1, "code": 1, "agents": null },
       "label": "Qwen3.5-0.8B",
       "role": "library",
       "status": "no disponible",

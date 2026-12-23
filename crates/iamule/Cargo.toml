@@ -35,6 +35,8 @@ ureq = { version = "3.5.1", features = ["platform-verifier"] }
 zip = { version = "9.4.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
+# The wizard of `iamule setup`.
+cliclack = "0.5.8"
 libc = "0.2.191"
 
 [target.'cfg(windows)'.dependencies]
@@ -44,6 +46,10 @@ windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_
 [target.'cfg(windows)'.build-dependencies]
 # The icon of the executable (a Windows resource).
 winresource = "0.1.34"
+
+# Unix only, but `setup` is tested on Windows too.
+[target.'cfg(windows)'.dev-dependencies]
+cliclack = "0.5.8"
 
 [dev-dependencies]
 iamule-model = { path = "../iamule-model", features = ["testing"] }

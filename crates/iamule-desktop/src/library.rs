@@ -31,6 +31,15 @@ pub struct NetworkFit {
     pub needed: Memory,
 }
 
+/// The orientative rating of a model, 1 to 4 stars; `None` is no data.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub struct Stars {
+    pub reasoning: Option<u8>,
+    pub code: Option<u8>,
+    pub agents: Option<u8>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct LibraryModel {
@@ -44,6 +53,23 @@ pub struct LibraryModel {
     pub selectable: bool,
     pub note: String,
     pub needs_network: bool,
+    /// Whether the nodes of the network can run it.
+    pub network_can: bool,
+    /// Whether other nodes serve every layer now.
+    pub network_covers: bool,
+    pub layers: u32,
+    /// The layers some node (this one included) serves now.
+    pub layers_covered: u32,
+    /// Where it is served from now.
+    pub serving_here: bool,
+    pub serving_net: bool,
+    /// What deleting it from this PC would free.
+    pub disk_bytes: Memory,
+    /// The layers this PC's node serves of it.
+    pub local_layers: Vec<String>,
+    /// All its node pieces, and what of them is on disk.
+    pub pieces_bytes: Memory,
+    pub pieces_total_bytes: Memory,
     pub downloaded: Memory,
     pub total: Memory,
     pub percent: f64,
@@ -61,4 +87,5 @@ pub struct LibraryModel {
     pub deletable: bool,
     /// What the nodes offer it against what it needs; `None` for the draft or an old API.
     pub network_fit: Option<NetworkFit>,
+    pub stars: Stars,
 }

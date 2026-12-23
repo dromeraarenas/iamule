@@ -16,6 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.read.outputs.version }}
+      prerelease: ${{ steps.read.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
       - id: read
@@ -82,6 +83,10 @@ jobs:
         run: |
           rustup toolchain install ${{ env.RUST_TOOLCHAIN }} --profile minimal --target aarch64-pc-windows-msvc
           rustup default ${{ env.RUST_TOOLCHAIN }}
+      # For setup.exe: without it release-arm64.bat only builds the zip.
+      - name: Install Inno Setup
+        continue-on-error: true
+        run: choco upgrade innosetup -y --no-progress
       - run: .\release-arm64.bat
         shell: cmd
       - run: Move-Item dist\SHA256SUMS dist\SHA256SUMS-windows-arm64
@@ -91,12 +96,13 @@ jobs:
           name: windows-arm64
           path: |
             dist/*.zip
+            dist/*-setup.exe
             dist/SHA256SUMS-windows-arm64
           if-no-files-found: error
 
-  # The Windows archive is not built here: its GPU build (iamule-cuda12.exe) needs a CUDA
+  # The Windows x64 archive and its setup.exe are not built here: the GPU build (iamule-cuda12.exe) needs a CUDA
   # Toolkit 12.8 the runners do not have. It is built with release.bat on a machine that has
-  # one and attached to this release afterwards (see CONTRIBUTING.md), with its line added to
+  # one and attached to this release afterwards (see CONTRIBUTING.md), with their lines added to
   # SHA256SUMS.
   publish:
     needs: [version, unix, windows-arm64]

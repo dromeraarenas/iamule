@@ -507,6 +507,21 @@ impl Footprint {
         reserved.min(next_to_sessions) as u64
     }
 
+    /// The piece bytes a node has room for: of `ram` real bytes less the `coordinator`'s,
+    /// which are not for pieces ([`Footprint::piece_budget_reserving`]), plus the `gpu`
+    /// bytes of its own GPU.
+    pub fn node_room(
+        &self,
+        ram: u64,
+        coordinator: u64,
+        sessions: u64,
+        cache_per_piece: f64,
+        gpu: u64,
+    ) -> u64 {
+        let ram = ram.saturating_sub(coordinator);
+        (self.piece_budget_reserving(ram, sessions, cache_per_piece)).saturating_add(gpu)
+    }
+
     /// The piece bytes that fit in `target` real bytes, judged by what the node takes
     /// (`own`) with `held` piece bytes: what it holds and what the rest of the target
     /// holds at the factor, or less what own memory is over it. Unlike

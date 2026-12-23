@@ -9,6 +9,7 @@ pub mod local_token;
 pub mod memory_share;
 pub mod mode;
 pub mod registry;
+pub mod startup;
 pub mod supervisor;
 
 pub use files::*;
@@ -18,6 +19,7 @@ pub use memory_share::{
 };
 pub use mode::*;
 pub use registry::{CHILDREN_FILE, Owner, Pair, ProcRef, Registry};
+pub use startup::{Idle, Startup, read_startup, startup_file, write_startup};
 pub use supervisor::{ControlError, Governance, NOT_FOUND, Spec, Supervisor, child_args};
 
 /// Address of the API the node opens. Loopback only: the API has no authentication.
@@ -26,6 +28,9 @@ pub const API_HTTP: &str = "127.0.0.1:4667";
 pub const API_ENV: &str = "IAMULE_API_ADDR";
 /// Origin of the web panel, which the API lets through its CORS check.
 pub const PANEL_ORIGIN: &str = "http://127.0.0.1:4666";
+/// The `code` of the API's error for a question this machine cannot ask: it lacks a part
+/// of the model and may not download it.
+pub const NOT_DOWNLOADED_CODE: &str = "model_not_downloaded";
 /// Set on the children a supervisor starts: the token that tells their status file is theirs.
 pub const CONTROL_ENV: &str = "IAMULE_CONTROL";
 

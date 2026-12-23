@@ -14,9 +14,11 @@ use std::time::Duration;
 use crate::CONTROL_ENV;
 use crate::files::{beside, read_status_json, status_json_file, write_atomic};
 use crate::mode::{
-    DOWNLOAD_FILE, MODE_FILE, Mode, SHARE_FILE, read_download, read_mode, read_share, write_switch,
+    DOWNLOAD_FILE, MODE_FILE, Mode, SHARE_FILE, allows_local_download, read_mode,
+    read_saved_download, read_share, write_download, write_switch,
 };
 use crate::registry::{self, CHILDREN_FILE, Owner, Pair, Registry};
+use crate::startup::{Startup, write_startup};
 
 /// What the supervisor says about the children of this identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,8 @@ pub struct Spec<'a> {
     pub origin: &'a str,
     /// Loopback address passed to the API as `--http`.
     pub api: &'a str,
+    /// The node asks before moving up to a more capable model (only the app can ask).
+    pub ask_upgrade: bool,
 }
 
 /// Arguments of the node and of the API, without the executable. A separate
@@ -86,10 +90,13 @@ pub fn child_args(spec: &Spec) -> (Vec<String>, Vec<String>) {
         "--identity".into(),
         identity.clone(),
     ];
-    // `--no-internet` does not block downloads from Hugging Face or the CDN, so Local
-    // never gets the permission.
-    if spec.download && spec.mode == Mode::Internet {
+    // `--no-internet` does not block downloads from Hugging Face or the CDN: whether
+    // this mode may is already decided in `download` (`Supervisor::download`).
+    if spec.download {
         node.push("-y".into());
+    }
+    if spec.ask_upgrade {
+        node.push("--ask-upgrade".into());
     }
     let mut api = vec![
         "api".into(),
@@ -281,6 +288,7 @@ impl Supervisor {
             model,
             origin: &self.origin,
             api: &self.api,
+            ask_upgrade: self.owner == Owner::App,
         });
         // The token is saved before the node can write its status with it, so a
         // node we just stopped is never mistaken for someone else's.
@@ -296,6 +304,9 @@ impl Supervisor {
             what: "node",
             error: format!("{e:#}"),
         })?;
+        // Said from here: the node takes a while before it can write it, and the
+        // phase of an earlier run must not read as this one's.
+        write_startup(&self.identity, &Startup::Starting);
         let started = self.launch(&node_args, &api_args, token, &file);
         if started.is_err() {
             // Nothing new runs: the node we stopped keeps its token, so its status
@@ -391,9 +402,29 @@ impl Supervisor {
         read_share(&beside(&self.identity, SHARE_FILE))
     }
 
-    /// Whether the node may download the pieces it chooses to serve.
+    /// Whether the node may download the pieces it chooses to serve: what the person
+    /// saved, and with nothing saved only on Internet (Local downloads only when asked).
     pub fn download(&self) -> bool {
-        read_download(&beside(&self.identity, DOWNLOAD_FILE))
+        let file = beside(&self.identity, DOWNLOAD_FILE);
+        match self.mode() {
+            Mode::Internet => read_saved_download(&file).unwrap_or(true),
+            Mode::Local => allows_local_download(&file),
+        }
+    }
+
+    /// Whether a mode was ever chosen.
+    pub fn mode_saved(&self) -> bool {
+        beside(&self.identity, MODE_FILE).exists()
+    }
+
+    /// Saves the answers of the first run. Choosing Internet there is its confirmation.
+    /// The mode goes last: if saving fails, the person is asked again.
+    pub fn first_choice(&mut self, mode: Mode, download: bool) -> Result<(), ControlError> {
+        let save = |e: anyhow::Error| ControlError::Save(format!("{e:#}"));
+        write_download(&beside(&self.identity, DOWNLOAD_FILE), download, mode).map_err(save)?;
+        write_atomic(&beside(&self.identity, MODE_FILE), mode.as_str()).map_err(save)?;
+        self.confirmed_this_session = mode == Mode::Internet;
+        Ok(())
     }
 
     /// Saves whether the node downloads and restarts running children. `Ok(true)` if
@@ -406,8 +437,12 @@ impl Supervisor {
         if download == self.download() {
             return Ok(false);
         }
-        write_switch(&beside(&self.identity, DOWNLOAD_FILE), download)
-            .map_err(|e| ControlError::Save(format!("{e:#}")))?;
+        write_download(
+            &beside(&self.identity, DOWNLOAD_FILE),
+            download,
+            self.mode(),
+        )
+        .map_err(|e| ControlError::Save(format!("{e:#}")))?;
         self.restart(model)
     }
 
@@ -513,15 +548,24 @@ mod tests {
             model,
             origin: ORIGIN,
             api: API_HTTP,
+            ask_upgrade: false,
         };
-        let (node, api) = child_args(&spec(Mode::Local, true, Some("qwen3-4b")));
+        let (node, api) = child_args(&Spec {
+            download: false,
+            ..spec(Mode::Local, true, Some("qwen3-4b"))
+        });
         assert_eq!(node[0], "serve");
         assert_eq!(api[0], "api");
         assert!(node.contains(&"--no-internet".to_string()));
         assert!(api.contains(&"--no-internet".to_string()));
         let has =
             |args: &[String], a: &str, b: &str| args.windows(2).any(|w| w[0] == a && w[1] == b);
-        assert!(!node.contains(&"-y".to_string()), "Local never downloads");
+        assert!(!node.contains(&"-y".to_string()), "no permission, no -y");
+        let (consented, _) = child_args(&spec(Mode::Local, true, None));
+        assert!(
+            consented.contains(&"-y".to_string()),
+            "Local, if the person said so"
+        );
         let (node, _) = child_args(&spec(Mode::Internet, true, None));
         assert!(node.contains(&"-y".to_string()), "Internet may download");
         assert!(!api.contains(&"-y".to_string()));
@@ -547,6 +591,25 @@ mod tests {
         assert!(!api.contains(&"--no-internet".to_string()));
         assert!(!api.contains(&"--model-id".to_string()));
         assert!(!api.iter().any(|a| a == "0.0.0.0"));
+    }
+
+    #[test]
+    fn only_a_node_that_can_ask_is_told_to_ask_before_moving_up() {
+        let identity = Path::new("identity.key");
+        for ask_upgrade in [true, false] {
+            let (node, api) = child_args(&Spec {
+                mode: Mode::Local,
+                share: true,
+                download: true,
+                identity,
+                model: None,
+                origin: ORIGIN,
+                api: API_HTTP,
+                ask_upgrade,
+            });
+            assert_eq!(node.iter().any(|a| a == "--ask-upgrade"), ask_upgrade);
+            assert!(!api.iter().any(|a| a == "--ask-upgrade"));
+        }
     }
 
     #[test]
@@ -745,8 +808,43 @@ mod tests {
     }
 
     #[test]
-    fn downloading_is_on_by_default_and_the_choice_is_saved() {
+    fn local_downloads_only_with_an_explicit_yes() {
         let dir = tempfile::tempdir().unwrap();
+        let mut sup = supervisor(dir.path());
+        assert!(!sup.download(), "Local and nothing saved");
+        assert_eq!(sup.set_download(true, None), Ok(false));
+        assert!(sup.download());
+        assert_eq!(
+            fs::read_to_string(dir.path().join(DOWNLOAD_FILE)).unwrap(),
+            "local"
+        );
+        // An "on" from before (saved on Internet) is not a yes for Local mode.
+        fs::write(dir.path().join(DOWNLOAD_FILE), "on").unwrap();
+        assert!(!sup.download());
+    }
+
+    #[test]
+    fn the_first_choice_saves_mode_and_download_and_confirms_internet() {
+        let dir = tempfile::tempdir().unwrap();
+        for (mode, download, word) in [
+            (Mode::Local, true, "local"),
+            (Mode::Internet, false, "off"),
+            (Mode::Internet, true, "on"),
+        ] {
+            let mut sup = supervisor(dir.path());
+            sup.first_choice(mode, download).unwrap();
+            let read = |name| fs::read_to_string(dir.path().join(name)).unwrap();
+            assert_eq!(read(MODE_FILE), mode.as_str());
+            assert_eq!(read(DOWNLOAD_FILE), word);
+            assert_eq!(sup.download(), download);
+            assert!(sup.mode_saved() && !sup.confirmation_pending());
+        }
+    }
+
+    #[test]
+    fn downloading_is_on_by_default_on_internet_and_the_choice_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::write_atomic(&dir.path().join(MODE_FILE), "internet").unwrap();
         let mut sup = supervisor(dir.path());
         assert!(sup.download());
         assert_eq!(sup.set_download(true, None), Ok(false));
@@ -789,6 +887,21 @@ mod tests {
         assert_eq!(read_mode(&file), Mode::Internet);
         sup.set_mode(Mode::Local, false, None).unwrap();
         assert_eq!(read_mode(&file), Mode::Local);
+    }
+
+    #[test]
+    fn starting_replaces_the_phase_of_an_earlier_run() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("nope.exe"), "not a program").unwrap();
+        let mut sup = supervisor(dir.path());
+        crate::write_startup(&sup.identity, &crate::Startup::Ready);
+        // The launch fails, after the old phase is already replaced: the app never
+        // reads the old one, nor a missing one while the node gets ready to write.
+        assert!(sup.start(None, false).is_err());
+        assert_eq!(
+            crate::read_startup(&sup.identity),
+            Some(crate::Startup::Starting)
+        );
     }
 
     #[test]

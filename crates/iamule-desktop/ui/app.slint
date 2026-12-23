@@ -6,12 +6,31 @@ import { AboutPage } from "about.slint";
 import { NetworkPage, PeerRow } from "network.slint";
 import { AgentRow, ActivityRow } from "agents.slint";
 import { HomePage, ChatRow } from "home.slint";
-import { ChatMessageRow, ChatBlock, BlockKind, ModelChoice } from "chat.slint";
-import { ModelsPage, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow } from "models.slint";
+import { ChatMessageRow, ChatBlock, BlockKind, ModelChoice, ChatModelState } from "chat.slint";
+import { ModelRow, NodeRow, SegmentRow, VoteRow } from "models.slint";
 import { SettingsPage } from "settings.slint";
-import { DownloadsPage, TransferRow } from "downloads.slint";
+import { DownloadsPage, TransferRow, DiskRow } from "downloads.slint";
+import { WelcomePage } from "welcome.slint";
+import { StartupPage, StartupRow, StartupMark } from "startup.slint";
+export { StartupRow, StartupMark }
 
-export { Page, Theme, KeyValue, TransferRow, PeerRow, CatalogueRow, ModelRow, NodeRow, SegmentRow, VoteRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, ChatBlock, BlockKind, ModelChoice }
+export { Page, Theme, KeyValue, TransferRow, PeerRow, DiskRow, ChatModelState, ModelRow, NodeRow, SegmentRow, VoteRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, ChatBlock, BlockKind, ModelChoice }
+
+// A band over the page, of the color of what it says.
+component Band inherits Rectangle {
+    in property <color> tint;
+    background: root.tint.with-alpha(0.12);
+    border-width: 1px;
+    border-color: root.tint.with-alpha(0.35);
+    HorizontalLayout {
+        padding-left: Theme.space-l;
+        padding-right: Theme.space-l;
+        padding-top: Theme.space-m;
+        padding-bottom: Theme.space-m;
+        spacing: Theme.space-m;
+        @children
+    }
+}
 
 export component AppWindow inherits Window {
     title: "IAMule";
@@ -54,6 +73,24 @@ export component AppWindow inherits Window {
     callback local-chosen();
     callback internet-cancelled();
 
+    // The first run: how to connect is asked before anything starts.
+    in-out property <bool> welcome;
+    in-out property <bool> welcome-download: true;
+    callback welcome-chosen(bool, bool);
+    in-out property <bool> startup-visible;
+    in property <[StartupRow]> startup-rows;
+    in property <string> startup-problem;
+    callback startup-skip();
+    // Home warns that nobody can connect to this PC from the internet; empty for no warning.
+    in property <string> reach-notice;
+    // After trying again: waiting for the verdict, or that it worked.
+    in property <bool> reach-checking;
+    in property <bool> reach-open;
+    callback port-retry();
+    // Home asks before moving up to a bigger model the network can run; empty for no question.
+    in property <string> upgrade-model;
+    callback upgrade-answered(bool);
+
     // What the screens show.
     in property <string> data-state;
     in property <string> network-summary;
@@ -65,7 +102,6 @@ export component AppWindow inherits Window {
     in property <[NodeRow]> model-nodes;
     in property <[SegmentRow]> model-segments;
     in property <[VoteRow]> votes;
-    in property <[KeyValue]> downloads;
     // The Downloads screen: every transfer, how the last download ended, and what this node sent.
     in property <[TransferRow]> transfers;
     in property <string> downloads-banner;
@@ -76,13 +112,11 @@ export component AppWindow inherits Window {
     callback download-resume(string);
     in property <[KeyValue]> credit-rows;
     in-out property <int> selected-model: -1;
-    // The catalogue of the Models screen.
-    in property <[CatalogueRow]> catalogue;
-    in property <bool> auto-chosen;
+    // The models on this PC, on the Downloads screen.
+    in property <[DiskRow]> on-disk;
+    in property <string> on-disk-total;
     in property <string> catalogue-notice;
     in property <bool> catalogue-fresh;
-    callback model-chosen(string);
-    callback model-download(string);
     callback model-delete(string);
 
     // The chats of the home screen.
@@ -161,6 +195,7 @@ export component AppWindow inherits Window {
     in property <string> update-version;
     in property <string> update-status;
     in property <bool> update-busy;
+    in property <bool> update-checking;
     in property <string> cuda-status;
     in property <string> cuda-button;
     in property <bool> cuda-busy;
@@ -187,6 +222,8 @@ export component AppWindow inherits Window {
     callback pick-models-folder();
     callback memory-shares-chosen(int, int);
     callback updates-toggled(bool);
+    callback update-check-clicked();
+    callback update-declined();
     callback update-confirmed();
     callback cuda-clicked();
     callback update-page-opened(string);
@@ -215,29 +252,80 @@ export component AppWindow inherits Window {
         }
         VerticalLayout {
             // An error is a slim band with an icon and its text, never an illustration.
-            if root.notice != "": Rectangle {
-                background: Theme.bad.with-alpha(0.12);
-                border-width: 1px;
-                border-color: Theme.bad.with-alpha(0.35);
-                HorizontalLayout {
-                    padding-left: Theme.space-l;
-                    padding-right: Theme.space-l;
-                    padding-top: Theme.space-m;
-                    padding-bottom: Theme.space-m;
-                    spacing: Theme.space-m;
-                    Image {
-                        source: @image-url("icons/warning.svg");
-                        colorize: Theme.bad;
-                        width: 20px;
-                        height: 20px;
-                        accessible-role: none;
+            if root.notice != "": Band {
+                tint: Theme.bad;
+                Image {
+                    source: @image-url("icons/warning.svg");
+                    colorize: Theme.bad;
+                    width: 20px;
+                    height: 20px;
+                    accessible-role: none;
+                }
+                Text {
+                    text: root.notice;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+            }
+            if root.page == Page.home && root.reach-notice != "": Band {
+                tint: (root.reach-open ? Theme.ok : Theme.warn);
+                if !root.reach-open: Image {
+                    source: @image-url("icons/warning.svg");
+                    colorize: Theme.warn;
+                    width: 20px;
+                    height: 20px;
+                    accessible-role: none;
+                }
+                Text {
+                    text: root.reach-notice;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+                if !root.reach-open: VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: @tr("Try opening the port again");
+                        enabled: !root.read-only && !root.reach-checking;
+                        clicked => {
+                            root.port-retry();
+                        }
                     }
-                    Text {
-                        text: root.notice;
-                        color: Theme.text;
-                        wrap: word-wrap;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
+                }
+            }
+            if root.page == Page.home && root.upgrade-model != "": Band {
+                tint: Theme.ok;
+                Text {
+                    text: @tr("The network can run {}.", root.upgrade-model);
+                    color: Theme.text;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: @tr("Switch and download");
+                        primary: true;
+                        clicked => {
+                            root.upgrade-answered(true);
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: @tr("Not now");
+                        clicked => {
+                            root.upgrade-answered(false);
+                        }
                     }
                 }
             }
@@ -341,22 +429,11 @@ export component AppWindow inherits Window {
                     traffic: root.traffic;
                     credits: root.credits;
                     credits-note: root.credits-note;
-                }
-                if root.page == Page.models: ModelsPage {
-                    data-state: root.data-state;
                     models: root.models;
                     nodes: root.model-nodes;
                     segments: root.model-segments;
                     votes: root.votes;
                     selected-model <=> root.selected-model;
-                    catalogue: root.catalogue;
-                    auto-chosen: root.auto-chosen;
-                    catalogue-notice: root.catalogue-notice;
-                    catalogue-fresh: root.catalogue-fresh;
-                    read-only: root.read-only;
-                    choose(id) => { root.model-chosen(id); }
-                    download(id) => { root.model-download(id); }
-                    delete(id) => { root.model-delete(id); }
                 }
                 if root.page == Page.downloads: DownloadsPage {
                     transfers: root.transfers;
@@ -364,11 +441,15 @@ export component AppWindow inherits Window {
                     banner-warn: root.downloads-banner-warn;
                     sent: root.sent;
                     sent-total: root.sent-total;
-                    disk: root.downloads;
                     data-state: root.data-state;
                     read-only: root.read-only;
                     folder-hint: root.folder-hint;
                     folder-picker-enabled: root.folder-picker-enabled;
+                    on-disk: root.on-disk;
+                    on-disk-total: root.on-disk-total;
+                    order-notice: root.catalogue-notice;
+                    fresh: root.catalogue-fresh;
+                    delete(id) => { root.model-delete(id); }
                     resume(id) => { root.download-resume(id); }
                     pick-models-folder => { root.pick-models-folder(); }
                 }
@@ -414,6 +495,8 @@ export component AppWindow inherits Window {
                     cuda-busy: root.cuda-busy;
                     cuda-clicked => { root.cuda-clicked(); }
                     updates-toggled(v) => { root.updates-toggled(v); }
+                    update-checking: root.update-checking;
+                    update-check-clicked => { root.update-check-clicked(); }
                     update-clicked => { root.confirm-update = true; }
                     share-toggled(v) => { root.share-toggled(v); }
                     download-toggled(v) => { root.download-toggled(v); }
@@ -478,6 +561,23 @@ export component AppWindow inherits Window {
         }
         update-page-opened(url) => {
             root.update-page-opened(url);
+        }
+    }
+
+    // Over everything: nothing can be used until the question is answered.
+    if root.welcome: WelcomePage {
+        download <=> root.welcome-download;
+        chosen(internet) => {
+            root.welcome = false;
+            root.welcome-chosen(internet, root.welcome-download);
+        }
+    }
+
+    if root.startup-visible: StartupPage {
+        rows: root.startup-rows;
+        problem: root.startup-problem;
+        skip => {
+            root.startup-skip();
         }
     }
 
@@ -574,6 +674,7 @@ export component AppWindow inherits Window {
                         text: @tr("Cancel");
                         clicked => {
                             root.confirm-update = false;
+                            root.update-declined();
                         }
                     }
                     Button {

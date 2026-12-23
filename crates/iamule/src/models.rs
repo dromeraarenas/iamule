@@ -735,6 +735,14 @@ pub const GLM53_FLASH_TOKENIZER: ModelFile = ModelFile {
     sha256: "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
 };
 
+/// An orientative rating, 1 to 4 stars, of what a model does; `None` is no data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Stars {
+    pub reasoning: Option<u8>,
+    pub code: Option<u8>,
+    pub agents: Option<u8>,
+}
+
 /// The models the network can run; the CLI picks one by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum ModelId {
@@ -808,6 +816,45 @@ pub enum ModelId {
 }
 
 impl ModelId {
+    /// The model's rating. One whose tool format IAMule does not speak has no
+    /// stars for agents. A new model has no data until it is rated.
+    pub fn stars(self) -> Stars {
+        use ModelId::*;
+        // Reasoning, code, agents; 0 is no data.
+        let (reasoning, code, agents) = match self {
+            Qwen35_0_8b | Qwen35_2b => (1, 1, 0),
+            Qwen3_4b | NemotronBoltE4b | Glm47Flash | Qwen3_30bA3b => (2, 0, 0),
+            Qwen35_4b | Qwen35_9b | NemotronLightning30bA3b => (3, 2, 2),
+            Qwen3_14b => (2, 1, 1),
+            GptOss20b => (2, 2, 2),
+            Gemma4_26bA4b => (3, 3, 3),
+            Qwen38_27b | Glm53Flash => (4, 4, 4),
+            Qwen35_35bA3b | Glm45Air => (3, 0, 0),
+            Qwen36_35bA3b => (3, 3, 2),
+            Qwen35_122bA10b | Qwen35_397bA17b => (4, 3, 3),
+            Hy3 => (4, 4, 3),
+            Qwen3_4b2507
+            | NemotronBoltE2b
+            | SenseNovaLoop9b
+            | MiniCpm5_15bA2_5b
+            | Inkling2Mini
+            | Raon1Mini
+            | MuseGlimmer15_30b
+            | NemotronCascade3_30bA3b
+            | Qwen3_30bA3b2507
+            | Nanbeige43_33b
+            | Qwen4_35bA3b
+            | MaxwellV1Flash
+            | Flint1_1 => (0, 0, 0),
+        };
+        let rated = |stars: u8| (stars > 0).then_some(stars);
+        Stars {
+            reasoning: rated(reasoning),
+            code: rated(code),
+            agents: rated(agents).filter(|_| crate::tools::dialect(self).is_some()),
+        }
+    }
+
     /// Whether the model uses GLM's chat tokens, as GLM-4.7, GLM-4.5-Air and GLM-5.3 do.
     pub fn is_glm(self) -> bool {
         matches!(

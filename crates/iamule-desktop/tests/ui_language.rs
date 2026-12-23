@@ -33,5 +33,5 @@ fn switching_language_retranslates_the_window() {
 
     i18n::select("es");
     assert!(has_label(&window, "Idioma"));
-    assert_eq!(i18n::tr("Peers"), "Pares");
+    assert_eq!(i18n::tr("Peers"), "Nodos");
 }

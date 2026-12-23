@@ -1,4 +1,6 @@
 //! `/iamule/gateway/0.1.0`: a client sends its traffic through the node on its PC.
+//! `/iamule/gateway/0.13.0` is the same with [`Holdings::would`] in the holdings,
+//! which a 0.12.x client would take for garbage.
 //!
 //! A short-lived client (`ask`, `test`, `api`) has no connections worth the
 //! name: the node running on the same PC has direct ones to the rest of the
@@ -35,6 +37,8 @@ use crate::protocol::{
 };
 
 pub const GATEWAY_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/gateway/0.1.0");
+/// [`GATEWAY_PROTOCOL`] with [`Holdings::would`]. Both ends offer both.
+pub const GATEWAY_WOULD_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/gateway/0.13.0");
 
 // The stage request is written into one frame and answered at once: boxing it
 // would add an allocation to every gateway call just to shrink this enum.
@@ -144,7 +148,7 @@ impl request_response::Codec for GatewayCodec {
 
     async fn write_response<T>(
         &mut self,
-        _: &StreamProtocol,
+        protocol: &StreamProtocol,
         io: &mut T,
         res: GatewayResponse,
     ) -> io::Result<()>
@@ -156,8 +160,9 @@ impl request_response::Codec for GatewayCodec {
             GatewayResponse::Peers(peers) => {
                 buf.push(0);
                 put_len32(&mut buf, peers.len(), "a list of peers")?;
+                let would = *protocol == GATEWAY_WOULD_PROTOCOL;
                 for p in &peers {
-                    put_gateway_peer(&mut buf, p)?;
+                    put_gateway_peer(&mut buf, p, would)?;
                 }
             }
             GatewayResponse::Stage(response) => {
@@ -214,12 +219,12 @@ fn read_peer(r: &mut Reader) -> io::Result<PeerId> {
     PeerId::from_bytes(r.take(len)?).map_err(|e| invalid(format!("bad peer id: {e}")))
 }
 
-fn put_gateway_peer(buf: &mut Vec<u8>, p: &GatewayPeer) -> io::Result<()> {
+fn put_gateway_peer(buf: &mut Vec<u8>, p: &GatewayPeer, would: bool) -> io::Result<()> {
     put_peer(buf, &p.peer)?;
     let holdings = p
         .holdings
         .as_ref()
-        .map(Holdings::encode)
+        .map(|h| h.text(would))
         .unwrap_or_default();
     put_len32(buf, holdings.len(), "holdings")?;
     buf.extend_from_slice(holdings.as_bytes());
@@ -401,6 +406,31 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{res:?}");
+        }
+        // `would` reaches the client only over the protocol that knows it.
+        for (protocol, would) in [(GATEWAY_WOULD_PROTOCOL, 3), (GATEWAY_PROTOCOL, 0)] {
+            let sent = GatewayResponse::Peers(vec![GatewayPeer {
+                peer: PeerId::random(),
+                holdings: Some(Holdings {
+                    model: "m.gguf".into(),
+                    accepts: 1,
+                    would: 3,
+                    ..Default::default()
+                }),
+                addrs: vec![],
+                rtt: None,
+            }]);
+            let mut wire = futures::io::Cursor::new(Vec::new());
+            GatewayCodec
+                .write_response(&protocol, &mut wire, sent)
+                .await
+                .unwrap();
+            wire.set_position(0);
+            let back = GatewayCodec.read_response(&protocol, &mut wire).await;
+            let GatewayResponse::Peers(peers) = back.unwrap() else {
+                panic!("not peers");
+            };
+            assert_eq!(peers[0].holdings.as_ref().unwrap().would, would);
         }
         // A frame that ends early is an error too.
         let written = written_request(requests().pop().unwrap()).await;

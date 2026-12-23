@@ -4,6 +4,16 @@
 # panel, if the app is not in the archive) and an entry in "Installed apps". Models
 # are never moved or copied.
 #
+# -FirewallCommandFile (setup.exe's ticked box) writes to that file the command that adds
+# the firewall rules that let other nodes connect, for setup.exe to run elevated itself
+# (its prompt then shows in front). A normal installation writes its outcome to
+# -ResultFile too, which setup.exe shows.
+#
+# -Check installs nothing: it says whether -InstallDir and -ModelsDir can be used, `ok`,
+# or why not as a short code (`taken cuda, ggml`, `inside-program`, `not-a-folder`) with
+# status 1, also written to -ResultFile. The rules live only here; setup.exe asks this way
+# and translates the code.
+#
 # The root parameters only change where it writes; the tests use them so the real PATH,
 # Start menu and registry stay untouched. -NoLaunch keeps it from opening the app at the end.
 #
@@ -22,17 +32,25 @@ param(
     [string]$StartMenuDir = [Environment]::GetFolderPath('Programs'),
     [string]$ConfigDir = (Join-Path $env:APPDATA 'iamule'),
     [switch]$NoLaunch,
+    [string]$FirewallCommandFile = '',
+    [switch]$Check,
     [switch]$Update,
     [int]$WaitPid = 0,
     [string]$ResultFile = '',
-    [switch]$Pause
+    [switch]$Pause,
+    # setup.exe: say which operation is next, for its list of steps.
+    [switch]$Steps
 )
 $ErrorActionPreference = 'Stop'
+
+function Step([string]$name) { if ($Steps) { Write-Host "##step $name" } }
 
 function Write-Result([string]$text) {
     if (-not $ResultFile) { return }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ResultFile) | Out-Null
-    [IO.File]::WriteAllText($ResultFile, $text, (New-Object Text.UTF8Encoding($false)))
+    # With a BOM for setup.exe, so that Inno Setup never takes a path for ANSI; without
+    # it for -Update, whose result the app reads.
+    [IO.File]::WriteAllText($ResultFile, $text, (New-Object Text.UTF8Encoding(-not $Update)))
 }
 if ($Update) {
     # The program that started the update waits for `running` before it ends, so it is
@@ -45,6 +63,15 @@ if ($Update) {
     }
     Write-Result 'running'
 }
+# What stops a normal installation is told to whoever asked for the result.
+trap {
+    if (-not $Update) { Write-Result "failed: $($_.Exception.Message)" }
+    break
+}
+
+# What an installation puts in the program folder; cuda and ggml are replaced whole.
+$folders = @('cuda', 'ggml')
+$program = @('iamule.exe', 'iamule-app.exe', 'iamule-cuda12.exe', 'uninstall.ps1', 'firewall.ps1') + $folders
 
 $here = $PSScriptRoot
 $source = Join-Path $here 'iamule.exe'
@@ -63,10 +90,16 @@ function Get-NewVersion {
     ($text -replace '^\s*iamule\s*', '' -replace '\s*\(.*\)\s*$', '').Trim()
 }
 
+# The program's files under $dir, those in cuda and ggml included. Only what is
+# IAMule's: the folder may hold other things.
+function Get-ProgramFiles([string]$dir) {
+    $program | ForEach-Object { Join-Path $dir $_ } | Where-Object { Test-Path -LiteralPath $_ } |
+        ForEach-Object { Get-ChildItem -LiteralPath $_ -Recurse -File -ErrorAction SilentlyContinue }
+}
+
 # 2. A running IAMule keeps its .exe and its loaded DLLs open: stop before touching anything.
 function Test-Locked([string]$dir) {
-    $files = Get-ChildItem -LiteralPath $dir -Recurse -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -like 'iamule*.exe' -or $_.Extension -eq '.dll' }
+    $files = Get-ProgramFiles $dir | Where-Object { $_.Name -like 'iamule*.exe' -or $_.Extension -eq '.dll' }
     foreach ($file in @($files)) {
         try {
             $stream = [IO.File]::Open($file.FullName, 'Open', 'ReadWrite', 'None')
@@ -96,11 +129,10 @@ function Stop-IAMule([int]$seconds) {
 # folders, so no library of an older version stays.
 function Copy-Program {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    $folders = @('cuda', 'ggml')
     $moved = @()
     $added = @()
     try {
-        foreach ($name in @('iamule.exe', 'iamule-app.exe', 'iamule-cuda12.exe', 'uninstall.ps1') + $folders) {
+        foreach ($name in $program) {
             $from = Join-Path $here $name
             $to = Join-Path $InstallDir $name
             $has = Test-Path -LiteralPath $from
@@ -148,7 +180,8 @@ function Copy-Program {
 
 # The size in KB of the program, as "Installed apps" shows it.
 function Get-Kilobytes {
-    [int][Math]::Ceiling((Get-ChildItem -LiteralPath $InstallDir -Recurse -File | Measure-Object Length -Sum).Sum / 1KB)
+    $files = Get-ProgramFiles $InstallDir
+    [int][Math]::Ceiling(($files | Measure-Object Length -Sum).Sum / 1KB)
 }
 
 if ($Update) {
@@ -182,10 +215,53 @@ if ($Update) {
     exit 0
 }
 
+# A folder without IAMule is not taken if something in it has a name the installation
+# would replace (somebody else's cuda or ggml), nor may the models go inside the program's.
+function Test-Within([string]$path, [string]$folder) {
+    ($path.TrimEnd('\') + '\').StartsWith($folder.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+if ($ModelsDir) {
+    # Relative to the session's folder, not to the .NET process's.
+    $ModelsDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ModelsDir)
+}
+# The code of why the chosen folders cannot be used; nothing if they can.
+function Get-FolderProblem {
+    if (Test-Path -LiteralPath $InstallDir -PathType Leaf) { return 'not-a-folder' }
+    if ($ModelsDir) {
+        if (Test-Within $ModelsDir $InstallDir) { return 'inside-program' }
+        if (Test-Path -LiteralPath $ModelsDir -PathType Leaf) { return 'not-a-folder' }
+    }
+    $usual = Join-Path $env:LOCALAPPDATA 'Programs\IAMule'
+    if ($InstallDir.TrimEnd('\') -ine $usual -and -not (Test-Path -LiteralPath (Join-Path $InstallDir 'iamule.exe'))) {
+        $taken = @($program | ForEach-Object { $_; "$_.old" } |
+                Where-Object { Test-Path -LiteralPath (Join-Path $InstallDir $_) })
+        if ($taken.Count -gt 0) { return "taken $($taken -join ', ')" }
+    }
+}
+$problem = Get-FolderProblem
+if ($Check) {
+    $code = if ($problem) { $problem } else { 'ok' }
+    Write-Result $code
+    Write-Host $code
+    if ($problem) { exit 1 }
+    exit 0
+}
+if ($problem -eq 'inside-program') {
+    throw "the models folder cannot be inside the program folder ($InstallDir)"
+}
+if ($problem -like 'taken *') {
+    throw "$InstallDir already holds $($problem.Substring(6)), which installing would replace: choose another folder for the program"
+}
+if ($problem) { throw "the program and models folders cannot be files ($problem)" }
+
 $version = Get-NewVersion
+Step 'stop'
 Stop-IAMule 10
+Step 'copy'
 Copy-Program
 
+Step 'shortcuts'
 # 4. PATH: read it without expanding %VARIABLES%, add the folder once, keep the type.
 if (-not (Test-Path -LiteralPath $EnvKey)) { New-Item -Path $EnvKey -Force | Out-Null }
 $current = (Get-Item -LiteralPath $EnvKey).GetValue('Path', '', 'DoNotExpandEnvironmentNames')
@@ -256,17 +332,23 @@ function Write-Pointer([string]$folder) {
 }
 $beside = Join-Path $here 'models'
 if ($ModelsDir) {
-    # Relative to the session's folder, not to the .NET process's.
-    Write-Pointer ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ModelsDir))
+    Write-Pointer $ModelsDir
 } elseif (Test-Path -LiteralPath $beside -PathType Container) {
     # The binary decides: it adopts the folder only if it holds IAMule models.
     & (Join-Path $InstallDir 'iamule.exe') models --adopt $beside
     if ($LASTEXITCODE -ne 0) { throw "iamule models --adopt failed" }
 }
 
-# 8. What next.
+# 8. The firewall rules.
+if ($FirewallCommandFile) {
+    . (Join-Path $InstallDir 'firewall.ps1')
+    [IO.File]::WriteAllText($FirewallCommandFile, (Get-FirewallCommand $InstallDir), (New-Object Text.UTF8Encoding($true)))
+}
+
+# 9. What next.
 $modelsFolder = (& (Join-Path $InstallDir 'iamule.exe') models --dir) -join ' '
 if ($LASTEXITCODE -ne 0) { throw "iamule models --dir failed" }
+Write-Result "ok $version"
 Write-Host ''
 Write-Host "IAMule $version installed in $InstallDir"
 Write-Host "Models folder: $modelsFolder"

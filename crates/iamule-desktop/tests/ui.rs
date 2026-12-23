@@ -13,7 +13,7 @@ use iamule_desktop::downloads::Downloads;
 use iamule_desktop::library::Library;
 use iamule_desktop::session::{ChatSession, loading};
 use iamule_desktop::status::Status;
-use iamule_desktop::{AppWindow, Page, Theme};
+use iamule_desktop::{AppWindow, ChatModelState, KeyValue, Page, StartupMark, StartupRow, Theme};
 use slint::{ComponentHandle, Model};
 
 const FIXTURE: &str = include_str!("fixtures/status.json");
@@ -47,12 +47,28 @@ fn library_fixture() -> Library {
     serde_json::from_str(LIBRARY).expect("the library fixture parses")
 }
 
-/// The Models screen with the catalogue of the fixture shown.
-fn catalogue_window() -> (AppWindow, Models) {
+/// The Downloads screen with two models of the fixture on this PC's disk.
+fn disk_window() -> (AppWindow, Models) {
     let window = window();
-    window.set_page(Page::Models);
+    window
+        .window()
+        .set_size(slint::PhysicalSize::new(1100, 1400));
+    window.set_page(Page::Downloads);
     let models = attach(&window);
-    models.show_library(&window, Some(&library_fixture()));
+    let mut library = library_fixture();
+    library.download.running = false;
+    for model in &mut library.models {
+        model.disk_bytes.bytes = 0;
+        if model.id == "qwen3.5-0.8b" {
+            model.status = "listo".into();
+            model.deletable = true;
+            model.disk_bytes.bytes = 1 << 30;
+        } else if model.id == "qwen3-4b" {
+            model.selected = true;
+            model.disk_bytes.bytes = 3 << 30;
+        }
+    }
+    models.show_library(&window, Some(&library));
     (window, models)
 }
 
@@ -99,13 +115,7 @@ fn themes_applied(window: &AppWindow) -> Rc<RefCell<Vec<String>>> {
 fn the_theme_switch_is_on_every_page_and_toggles_at_once() {
     let window = window();
     let chosen = themes_applied(&window);
-    for page in [
-        Page::Home,
-        Page::Network,
-        Page::Models,
-        Page::Settings,
-        Page::About,
-    ] {
+    for page in [Page::Home, Page::Network, Page::Settings, Page::About] {
         window.set_page(page);
         find(&window, "Tema oscuro");
     }
@@ -353,7 +363,6 @@ fn every_sidebar_entry_shows_its_page() {
     for (label, page) in [
         ("Inicio", Page::Home),
         ("Red", Page::Network),
-        ("Modelos en la red", Page::Models),
         ("Descargas", Page::Downloads),
         ("Créditos", Page::Credits),
         ("Ajustes", Page::Settings),
@@ -480,6 +489,148 @@ fn the_internet_dialog_offers_connect_local_and_cancel() {
 }
 
 #[test]
+fn the_welcome_screen_answers_with_the_mode_and_the_download_box() {
+    let window = window();
+    window.set_welcome(true);
+    let answers = Rc::new(RefCell::new(Vec::new()));
+    window.on_welcome_chosen({
+        let answers = answers.clone();
+        move |internet, download| answers.borrow_mut().push((internet, download))
+    });
+    for (label, unticks) in [
+        ("Internet", false),
+        ("Solo local", false),
+        ("Internet", true),
+    ] {
+        window.set_welcome(true);
+        if unticks {
+            click(&window, "Descargar ya el modelo recomendado y compartirlo");
+        }
+        click(&window, label);
+        assert!(!window.get_welcome(), "{label} closes the screen");
+    }
+    assert_eq!(
+        *answers.borrow(),
+        [(true, true), (false, true), (true, false)]
+    );
+}
+
+#[test]
+fn the_startup_page_lists_four_steps_and_offers_to_enter_only_with_a_problem() {
+    let window = window();
+    use StartupMark::{Done, Pending, Running, Skipped};
+    let row = |label: &str, mark, note: &str| StartupRow {
+        label: label.into(),
+        mark,
+        note: note.into(),
+    };
+    window.set_startup_rows(
+        [
+            row("Arrancando", Done, ""),
+            row("Buscando nodos", Running, ""),
+            row("Cargando el modelo", Pending, "Una nota"),
+            row("Preparándolo", Skipped, ""),
+        ]
+        .as_slice()
+        .into(),
+    );
+    window.set_startup_visible(true);
+    for label in [
+        "Arrancando",
+        "Buscando nodos",
+        "Cargando el modelo",
+        "Preparándolo",
+        "Una nota",
+    ] {
+        find(&window, label);
+    }
+    let enter = "Entrar de todos modos";
+    assert!(
+        ElementHandle::find_by_accessible_label(&window, enter)
+            .next()
+            .is_none()
+    );
+    let skips = counter();
+    window.on_startup_skip({
+        let skips = skips.clone();
+        move || skips.set(skips.get() + 1)
+    });
+    window.set_startup_problem("Está tardando".into());
+    find(&window, "Está tardando");
+    click(&window, enter);
+    assert_eq!(skips.get(), 1);
+}
+
+#[test]
+fn the_keyboard_does_not_reach_what_the_startup_page_covers() {
+    let window = window();
+    window.set_can_start(true);
+    window.set_startup_visible(true);
+    let done = counter();
+    window.on_start_clicked({
+        let done = done.clone();
+        move || done.set(done.get() + 1)
+    });
+    window.on_chat_new({
+        let done = done.clone();
+        move || done.set(done.get() + 1)
+    });
+    window.on_theme_chosen({
+        let done = done.clone();
+        move |_| done.set(done.get() + 1)
+    });
+    for _ in 0..30 {
+        press(&window, slint::platform::Key::Tab);
+        press(&window, " ");
+        press(&window, "\n");
+    }
+    assert_eq!(done.get(), 0);
+}
+
+#[test]
+fn home_warns_when_nobody_can_connect_and_offers_to_retry() {
+    let window = window();
+    window.set_reach_notice("Nadie puede conectar".into());
+    let clicks = counter();
+    window.on_port_retry({
+        let clicks = clicks.clone();
+        move || clicks.set(clicks.get() + 1)
+    });
+    click(&window, "Reintentar abrir el puerto");
+    assert_eq!(clicks.get(), 1);
+    // Waiting for the verdict: the banner stays, the button does not act.
+    window.set_reach_checking(true);
+    assert_eq!(
+        find(&window, "Reintentar abrir el puerto").accessible_enabled(),
+        Some(false)
+    );
+    window.set_reach_checking(false);
+    window.set_reach_open(true);
+    window.set_reach_notice("Puerto abierto".into());
+    find(&window, "Puerto abierto");
+    assert!(missing(&window, "Reintentar abrir el puerto"));
+}
+
+#[test]
+fn home_asks_before_moving_up_to_a_bigger_model() {
+    let window = window();
+    assert!(missing(&window, "Cambiar y descargar"));
+    window.set_upgrade_model("Qwen3-14B".into());
+    let (yes, no) = (counter(), counter());
+    window.on_upgrade_answered({
+        let (yes, no) = (yes.clone(), no.clone());
+        move |accepted| {
+            let answers = if accepted { &yes } else { &no };
+            answers.set(answers.get() + 1);
+        }
+    });
+    find(&window, "La red puede con Qwen3-14B.");
+    click(&window, "Cambiar y descargar");
+    click(&window, "Ahora no");
+    assert_eq!((yes.get(), no.get()), (1, 1));
+}
+
+#[test]
 fn the_network_page_lists_the_peers_of_the_fixture() {
     let window = window();
     let models = attach(&window);
@@ -499,7 +650,7 @@ fn the_network_page_lists_the_peers_of_the_fixture() {
 #[test]
 fn opening_a_model_shows_which_node_serves_each_tramo() {
     let window = window();
-    window.set_page(Page::Models);
+    window.set_page(Page::Network);
     let models = attach(&window);
     models.apply(&window, &fixture());
     assert_eq!(window.get_selected_model(), -1);
@@ -534,11 +685,11 @@ fn an_empty_network_shows_the_empty_state() {
 fn no_models_shows_the_empty_state() {
     let window = window();
     let models = attach(&window);
-    window.set_page(Page::Models);
+    window.set_page(Page::Network);
     let mut status = fixture();
     status.network.clear();
     models.apply(&window, &status);
-    find(&window, "Aún no tienes modelos");
+    find(&window, "Ningún nodo sirve todavía ningún modelo.");
 }
 
 #[test]
@@ -603,7 +754,7 @@ fn the_fixture_hides_the_empty_states() {
     models.apply(&window, &fixture());
     window.set_page(Page::Network);
     models.show(&window, &Fetch::Ok(Box::new(fixture())));
-    window.set_page(Page::Models);
+    window.set_page(Page::Network);
     models.apply(&window, &fixture());
     for title in [
         "Todavía no hay nodos en la red",
@@ -1244,13 +1395,11 @@ fn the_person_s_own_message_is_shown_as_typed() {
 fn the_chat_shows_its_messages_the_model_and_the_context() {
     let (_dir, session) = session_answered();
     let (window, _models) = home_shown(&session);
-    for label in [
-        "Madrid",
-        "Modelo: Auto · qwen3-4b",
-        "Contexto: 23 tokens (8 ya en los nodos)",
-    ] {
+    for label in ["Madrid", "Contexto: 23 tokens (8 ya en los nodos)"] {
         find(&window, label);
     }
+    // The model the selector names answered: no line repeats it.
+    assert!(missing(&window, "Modelo: Auto · qwen3-4b"));
     let mine: Vec<bool> = window.get_chat_messages().iter().map(|m| m.mine).collect();
     assert_eq!(mine, [true, false]);
 }
@@ -1374,7 +1523,7 @@ fn the_foot_shows_peers_credits_and_gpu() {
     let (_dir, session) = session_answered();
     let (window, _models) = home_shown(&session);
     assert_eq!(window.get_node_summary().row_count(), 4);
-    for name in ["Pares", "Créditos", "GPU", "Red"] {
+    for name in ["Nodos", "Créditos", "GPU", "Red"] {
         assert!(
             window.get_node_summary().iter().any(|row| row.key == name),
             "{name}"
@@ -1405,60 +1554,23 @@ fn a_growing_answer_keeps_the_rows_before_it() {
 }
 
 #[test]
-fn the_models_page_lists_every_catalogue_row() {
-    let (window, _models) = catalogue_window();
+fn downloads_lists_what_is_on_this_pc_with_delete() {
+    let (window, _models) = disk_window();
     for label in [
+        "En este PC · ocupan 4,0 GiB",
         "Qwen3-4B",
         "Qwen3.5-0.8B",
-        "Hy3",
-        "Qwen3-0.6B",
-        "Catálogo",
-        "En la red",
+        "en uso",
     ] {
         find(&window, label);
     }
+    // The model in use has no button.
+    assert!(missing(&window, "Borrar Qwen3-4B"));
 }
 
 #[test]
-fn a_model_too_big_for_this_pc_says_it_needs_the_network() {
-    let (window, _models) = catalogue_window();
-    let hint = find(&window, "Necesita la red");
-    assert!(hint.size().width > 0.0);
-}
-
-#[test]
-fn download_asks_before_firing() {
-    let (window, _models) = catalogue_window();
-    let fired = recorder();
-    window.on_model_download({
-        let fired = fired.clone();
-        move |id| fired.borrow_mut().push(id.to_string())
-    });
-    click(&window, "Descargar Qwen3.5-0.8B");
-    assert!(
-        fired.borrow().is_empty(),
-        "nothing fires before the confirmation"
-    );
-    find(&window, "Confirmar");
-    click(&window, "Confirmar");
-    assert_eq!(*fired.borrow(), ["qwen3.5-0.8b"]);
-}
-
-#[test]
-fn cancel_fires_nothing() {
-    let window = window();
-    window.set_page(Page::Models);
-    let models = attach(&window);
-    let mut library = library_fixture();
-    // A model on disk that is not the chosen one can be deleted.
-    let small = library
-        .models
-        .iter_mut()
-        .find(|m| m.id == "qwen3.5-0.8b")
-        .unwrap();
-    small.status = "listo".into();
-    small.deletable = true;
-    models.show_library(&window, Some(&library));
+fn deleting_asks_first_and_cancel_fires_nothing() {
+    let (window, _models) = disk_window();
     let fired = recorder();
     window.on_model_delete({
         let fired = fired.clone();
@@ -1473,42 +1585,22 @@ fn cancel_fires_nothing() {
 }
 
 #[test]
-fn choosing_a_model_and_auto_fire_choose() {
-    let (window, _models) = catalogue_window();
-    let fired = recorder();
-    window.on_model_chosen({
-        let fired = fired.clone();
-        move |id| fired.borrow_mut().push(id.to_string())
-    });
-    click(&window, "Elegir Qwen3.5-0.8B");
-    click(&window, "Auto");
-    assert_eq!(*fired.borrow(), ["qwen3.5-0.8b", "auto"]);
-}
-
-#[test]
-fn the_catalogue_keeps_its_rows_when_the_api_stops_answering() {
-    let (window, models) = catalogue_window();
+fn the_disk_list_stays_but_does_nothing_when_the_api_stops_answering() {
+    let (window, models) = disk_window();
     models.show_library(&window, None);
-    assert_eq!(window.get_catalogue().row_count(), 4);
+    assert_eq!(window.get_on_disk().row_count(), 2);
     assert!(!window.get_catalogue_fresh());
     let fired = recorder();
-    window.on_model_chosen({
+    window.on_model_delete({
         let fired = fired.clone();
         move |id| fired.borrow_mut().push(id.to_string())
     });
-    window.on_model_download({
-        let fired = fired.clone();
-        move |id| fired.borrow_mut().push(id.to_string())
-    });
-    click(&window, "Elegir Qwen3.5-0.8B");
-    click(&window, "Descargar Qwen3.5-0.8B");
-    assert!(fired.borrow().is_empty(), "{:?}", fired.borrow());
+    click(&window, "Borrar Qwen3.5-0.8B");
     assert!(
-        ElementHandle::find_by_accessible_label(&window, "Confirmar")
-            .next()
-            .is_none(),
+        missing(&window, "Confirmar"),
         "a disabled button asks nothing"
     );
+    assert!(fired.borrow().is_empty());
 }
 
 #[test]
@@ -1559,7 +1651,7 @@ fn downloads_window() -> (AppWindow, Models) {
     window.set_page(Page::Downloads);
     let models = attach(&window);
     models.show_library(&window, Some(&library_fixture()));
-    models.show_downloads(&window, Some(&downloads_fixture()));
+    models.show_downloads(&window, Some(downloads_fixture()));
     (window, models)
 }
 
@@ -1587,7 +1679,7 @@ fn the_downloads_page_shows_each_transfer_with_its_purpose_origin_and_progress()
     find(&window, "Uso como cliente · Hugging Face");
     let serving = rows.row_data(2).unwrap();
     assert!(
-        serving.purpose.contains("layers 12..18"),
+        serving.purpose.contains("capas 12 a 17"),
         "{}",
         serving.purpose
     );
@@ -1617,7 +1709,7 @@ fn a_download_that_cannot_be_resumed_has_no_resume_button() {
     downloads.rows[4].resume = None;
     downloads.rows[4].by = "node".into();
     let models = attach(&window);
-    models.show_downloads(&window, Some(&downloads));
+    models.show_downloads(&window, Some(downloads));
     let stopped = window.get_transfers().row_data(4).unwrap();
     assert_eq!(stopped.resume, "");
     assert_eq!(stopped.hint, "El nodo lo reintenta al arrancar.");
@@ -1636,7 +1728,6 @@ fn the_sidebar_marks_downloads_while_one_runs_on_every_page() {
     for page in [
         Page::Home,
         Page::Network,
-        Page::Models,
         Page::Downloads,
         Page::Credits,
         Page::Settings,
@@ -1659,10 +1750,10 @@ fn the_page_lights_the_sidebar_only_while_something_runs() {
     assert!(window.get_downloads_active());
     let mut idle = downloads_fixture();
     idle.active = false;
-    models.show_downloads(&window, Some(&idle));
+    models.show_downloads(&window, Some(idle));
     assert!(!window.get_downloads_active());
     // Without an answer the dot goes out and the rows are cleared.
-    models.show_downloads(&window, Some(&downloads_fixture()));
+    models.show_downloads(&window, Some(downloads_fixture()));
     models.show_downloads(&window, None);
     assert!(!window.get_downloads_active());
     assert_eq!(window.get_transfers().row_count(), 0);
@@ -1709,30 +1800,12 @@ fn read_only_hides_the_resume_button() {
 }
 
 #[test]
-fn the_disk_summary_is_still_on_the_page() {
-    let window = window();
-    window
-        .window()
-        .set_size(slint::PhysicalSize::new(1100, 3000));
-    window.set_page(Page::Downloads);
-    let models = attach(&window);
-    models.apply(&window, &fixture());
-    models.show_downloads(&window, Some(&Downloads::default()));
-    click(&window, "En disco");
-    let first = window.get_downloads().row_data(0).unwrap();
-    find(&window, &first.key);
-    find(&window, "Aún no hay descargas.");
-}
-
-#[test]
-fn without_data_the_page_says_so_and_keeps_the_disk_summary() {
+fn without_data_the_downloads_page_says_so() {
     let window = window();
     window.set_page(Page::Downloads);
     window.set_data_state(no_data().into());
     let models = attach(&window);
     models.show_downloads(&window, None);
-    find(&window, &no_data());
-    click(&window, "En disco");
     find(&window, &no_data());
 }
 
@@ -1755,14 +1828,26 @@ fn chat_model_selector_shows_status_and_download_link() {
         .map(|o| o.to_string())
         .collect();
     let library = library_fixture();
-    assert_eq!(options.len(), library.models.len() + 1, "{options:?}");
+    // The draft is not a choice.
+    assert_eq!(options.len(), library.models.len(), "{options:?}");
     assert!(options[0].starts_with("Auto"), "{options:?}");
-    // Every catalogue model carries its state after the name.
+    // Names only: the rest is bar, icons and help.
     assert!(
-        options[1..].iter().all(|o| o.contains(" · ")),
+        options[1..].iter().all(|o| !o.contains(" · ")),
         "{options:?}"
     );
     assert_eq!(window.get_chat_model_index(), 0);
+    // Closed, Auto has the stars of the model it uses.
+    let closed = find(&window, "Modelo del chat");
+    let said = closed.accessible_description().unwrap();
+    assert!(said.starts_with("Razonamiento ★★☆☆ · "), "{said}");
+    // Regression: a fixed 300 px cut the three ratings. It takes the width of its line,
+    // without leaving the window at its minimum size.
+    window.window().set_size(slint::PhysicalSize::new(960, 600));
+    let closed = find(&window, "Modelo del chat");
+    let (left, width) = (closed.absolute_position().x, closed.size().width);
+    assert!(width > 300.0, "{width}");
+    assert!(left + width <= 960.0, "{left} + {width}");
 }
 
 #[test]
@@ -1777,7 +1862,8 @@ fn chat_model_selector_resolves_rows_by_position_and_links_to_downloads() {
     // Row 0 is Auto and every other row is the catalogue model in the same position,
     // whatever its label says about its state.
     assert_eq!(models.chat_model_id(0), "auto");
-    for (row, model) in library.models.iter().enumerate() {
+    let choices = library.models.iter().filter(|m| m.role != "draft");
+    for (row, model) in choices.enumerate() {
         assert_eq!(models.chat_model_id(row as i32 + 1), model.id);
     }
     assert_eq!(models.chat_model_id(-1), "auto");
@@ -1823,7 +1909,7 @@ fn the_chat_model_picker_filters_by_name_and_chooses_by_position() {
         .collect();
     // Closed: no list.
     assert!(missing(&window, &labels[1]));
-    // Open: Auto first and every model with its state.
+    // Open: Auto first and every model.
     click(&window, "Modelo del chat");
     assert!(labels.iter().all(|label| has(&window, label)), "{labels:?}");
     assert_eq!(window.get_chat_model_rows().row_data(0).unwrap().index, 0);
@@ -2047,4 +2133,132 @@ fn the_update_icon_is_reached_with_tab_and_opened_with_space() {
         }
     }
     panic!("Tab never reached the update icon");
+}
+
+#[test]
+fn check_now_asks_github_even_with_the_switch_off() {
+    let window = window();
+    window
+        .window()
+        .set_size(slint::PhysicalSize::new(1100, 3000));
+    window.set_page(Page::Settings);
+    window.set_check_updates(false);
+    let asked = counter();
+    window.on_update_check_clicked({
+        let asked = asked.clone();
+        move || asked.set(asked.get() + 1)
+    });
+    click(&window, "Buscar ahora");
+    assert_eq!(asked.get(), 1);
+    window.set_update_checking(true);
+    assert_eq!(
+        find(&window, "Buscar ahora").accessible_enabled(),
+        Some(false),
+        "not twice while it is asking"
+    );
+}
+
+#[test]
+fn saying_no_to_an_update_is_told_and_starts_nothing() {
+    let window = update_window("0.12.1");
+    let (declined, started) = (counter(), counter());
+    window.on_update_declined({
+        let declined = declined.clone();
+        move || declined.set(declined.get() + 1)
+    });
+    window.on_update_confirmed({
+        let started = started.clone();
+        move || started.set(started.get() + 1)
+    });
+    window.set_confirm_update(true);
+    click(&window, "Cancelar");
+    assert_eq!((declined.get(), started.get()), (1, 0));
+    assert!(!window.get_confirm_update());
+}
+
+#[test]
+fn a_failed_download_is_said_only_in_the_chat_of_its_model() {
+    let (_dir, session) = session_answered();
+    let window = window();
+    let models = attach(&window);
+    let mut library = library_fixture();
+    library.download.running = false;
+    library.download.error = Some("the download failed".into());
+    library.download.id = Some("hy3".into());
+    let mut status = fixture();
+    status.model.chosen = Some("qwen3-4b".into());
+    models.show_library(&window, Some(&library));
+    models.show_chat(&window, &session, Some(&status), Some(&library), NOW);
+    let state = window.global::<ChatModelState>();
+    assert_eq!(state.get_failed(), "");
+    assert_eq!(window.get_catalogue_notice(), "La última descarga falló.");
+    status.model.chosen = Some("hy3".into());
+    models.show_chat(&window, &session, Some(&status), Some(&library), NOW);
+    assert_eq!(state.get_failed(), "La última descarga falló.");
+}
+
+#[test]
+fn the_selector_shows_the_download_of_a_model_closed_and_in_its_row() {
+    let (_dir, session) = session_answered();
+    let window = window();
+    let models = attach(&window);
+    window.set_page(Page::Home);
+    let mut status = fixture();
+    status.model.chosen = Some("qwen3-4b".into());
+    let mut library = library_fixture();
+    library.download.running = false;
+    for model in &mut library.models {
+        model.downloading = false;
+    }
+    models.show_library(&window, Some(&library));
+    models.show_chat(&window, &session, Some(&status), Some(&library), NOW);
+    // The node fetches the layers of a model on its own: the chat is on Auto.
+    let downloads = |done: u64| -> Downloads {
+        serde_json::from_value(serde_json::json!({"rows": [{
+            "by": "node", "model": "qwen3.5-0.8b", "purpose": "serving",
+            "state": "downloading", "done": done, "total": 100,
+        }]}))
+        .unwrap()
+    };
+    // Closed, Auto says which model it is; its row is named after the model.
+    let closed = "Descarga de Auto · Qwen3.5-0.8B";
+    let row = "Descarga de Qwen3.5-0.8B";
+    assert!(missing(&window, closed));
+    models.show_downloads(&window, Some(downloads(43)));
+    let value =
+        |window: &AppWindow, bar: &str| find(window, bar).accessible_value().unwrap().to_string();
+    assert_eq!(value(&window, closed), "43 %");
+    // Open: its row has it too, and the next poll moves both.
+    click(&window, "Modelo del chat");
+    models.show_downloads(&window, Some(downloads(60)));
+    assert_eq!(value(&window, closed), "60 %");
+    assert_eq!(value(&window, row), "60 %");
+    models.show_downloads(&window, Some(Downloads::default()));
+    assert!(missing(&window, closed));
+    assert!(missing(&window, row));
+}
+
+/// Regression: a long explanation made the Credits screen scroll sideways.
+#[test]
+fn a_long_credit_explanation_wraps_inside_the_window() {
+    let window = window();
+    window.window().set_size(slint::PhysicalSize::new(960, 600));
+    window.set_page(Page::Credits);
+    let long = "who has done more work goes first ".repeat(12);
+    let rows = [
+        KeyValue {
+            key: "Prioridad".into(),
+            value: long.as_str().into(),
+        },
+        KeyValue {
+            key: "Capas servidas".into(),
+            value: "1".into(),
+        },
+    ];
+    window.set_credit_rows(slint::ModelRc::new(slint::VecModel::from(rows.to_vec())));
+    let value = find(&window, &long);
+    let (left, size) = (value.absolute_position().x, value.size());
+    assert!(left + size.width <= 960.0, "{left} + {}", size.width);
+    let one_line = find(&window, "Capas servidas").size().height;
+    assert!(size.height > one_line, "{} <= {one_line}", size.height);
 }

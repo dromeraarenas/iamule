@@ -165,7 +165,8 @@
         },
         "reserve_gib": 4.903
       }
-    ]
+    ],
+    "upgrade": null
   },
   "models": [],
   "models_dir": {

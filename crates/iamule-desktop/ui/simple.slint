@@ -34,10 +34,11 @@ export component KeyValueList inherits Rectangle {
                 alignment: start;
                 spacing: Theme.space-m;
                 for row in root.rows: Rectangle {
-                    height: 32px;
                     background: Theme.surface;
                     border-radius: Theme.radius-m;
-                    HorizontalLayout {
+                    height: line.preferred-height;
+                    line := HorizontalLayout {
+                        padding: Theme.space-s;
                         padding-left: Theme.space-m;
                         padding-right: Theme.space-m;
                         spacing: Theme.space-m;
@@ -45,11 +46,13 @@ export component KeyValueList inherits Rectangle {
                             text: row.key;
                             color: Theme.muted;
                             vertical-alignment: center;
-                            horizontal-stretch: 1;
                         }
+                        // A long explanation wraps and the row grows: no sideways scroll.
                         Text {
                             text: row.value;
                             color: Theme.text;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
                             vertical-alignment: center;
                             horizontal-alignment: right;
                         }

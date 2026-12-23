@@ -58,6 +58,8 @@ impl Status {
 #[serde(default)]
 pub struct ModelState {
     pub chosen: Option<String>,
+    /// A more capable model the network could serve, waiting for a yes.
+    pub upgrade: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

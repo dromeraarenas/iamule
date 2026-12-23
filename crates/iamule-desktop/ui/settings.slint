@@ -133,6 +133,7 @@ export component SettingsPage inherits Rectangle {
     in property <string> update-version;
     in property <string> update-status;
     in property <bool> update-busy;
+    in property <bool> update-checking;
     // llama.cpp's CUDA libraries: the line that says how they stand ("" hides the section),
     // the label of its button ("" for none), and whether they are being downloaded.
     in property <string> cuda-status;
@@ -158,6 +159,7 @@ export component SettingsPage inherits Rectangle {
     callback memory-shares-chosen(int, int);
     callback updates-toggled(bool);
     callback update-clicked();
+    callback update-check-clicked();
     callback cuda-clicked();
 
     in-out property <string> folder-text;
@@ -371,7 +373,7 @@ export component SettingsPage inherits Rectangle {
                     // Performance and GPU: downloading pieces of the network's models
                     SettingRow {
                         title: @tr("Download model pieces");
-                        hint: @tr("On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it never downloads.");
+                        hint: @tr("On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it only downloads if you turned it on yourself.");
                         Toggle {
                             label: @tr("Download model pieces");
                             show-label: false;
@@ -464,7 +466,7 @@ export component SettingsPage inherits Rectangle {
                     // Updates: whether the app asks GitHub
                     SettingRow {
                         title: @tr("Check for updates");
-                        hint: @tr("Once a day the app asks GitHub for the latest release, so GitHub sees this computer's IP address. Off: no request is made.");
+                        hint: @tr("Once a day the app asks GitHub for the latest release, so GitHub sees this computer's IP address. Off: it only asks when you press Check now.");
                         Toggle {
                             label: @tr("Check for updates");
                             show-label: false;
@@ -475,8 +477,8 @@ export component SettingsPage inherits Rectangle {
                         }
                     }
 
-                    // Updates: how it stands, and the button when a release is offered
-                    if root.update-status != "" || root.update-version != "": HorizontalLayout {
+                    // Updates: how it stands, asking now, and the button when a release is offered
+                    HorizontalLayout {
                         spacing: Theme.space-m;
                         Text {
                             horizontal-stretch: 1;
@@ -485,6 +487,13 @@ export component SettingsPage inherits Rectangle {
                             color: Theme.muted;
                             wrap: word-wrap;
                             vertical-alignment: center;
+                        }
+                        Button {
+                            text: @tr("Check now");
+                            enabled: !root.update-checking && !root.update-busy;
+                            clicked => {
+                                root.update-check-clicked();
+                            }
                         }
                         if root.update-version != "": Button {
                             text: @tr("Update to {}", root.update-version);

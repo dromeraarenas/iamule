@@ -63,9 +63,11 @@ After changing a text in a `.slint` file or in a `tr("…")` call, update the `.
 - **Windows** is built on a Windows machine with the MSVC build tools and the CUDA Toolkit 12.8, because its GPU build (`iamule-cuda12.exe`) needs `nvcc`, which the CI runners lack:
   ```bat
   release.bat
-  gh release upload vX.Y.Z dist\iamule-X.Y.Z-windows-x64.zip
+  gh release upload vX.Y.Z dist\iamule-X.Y.Z-windows-x64.zip dist\iamule-X.Y.Z-windows-x64-setup.exe
   ```
-  then add the zip's line from `dist\SHA256SUMS` to the release's `SHA256SUMS` (`gh release download vX.Y.Z -p SHA256SUMS`, append, `gh release upload vX.Y.Z SHA256SUMS --clobber`). The archive carries `iamule.exe` (CPU, relays to the GPU build), `iamule-cuda12.exe`, `iamule-app.exe`, the `cuda\` and `ggml\` libraries and the installer.
+  then add the two lines from `dist\SHA256SUMS` to the release's `SHA256SUMS` (`gh release download vX.Y.Z -p SHA256SUMS`, append, `gh release upload vX.Y.Z SHA256SUMS --clobber`). The archive carries `iamule.exe` (CPU, relays to the GPU build), `iamule-cuda12.exe`, `iamule-app.exe`, the `cuda\` and `ggml\` libraries and the installer.
+- **setup.exe** (the "Next, Next" installer) is built by `release.bat` and `release-arm64.bat` through `packaging\windows\build-setup.ps1`, from the same files as the zip; it needs [Inno Setup](https://jrsoftware.org/isinfo.php) 6.7 or later (`winget install JRSoftware.InnoSetup`), and without it only the zip is built, with a warning. To rebuild it alone once `dist` is there: `powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1 -Version X.Y.Z -Require`. It only asks questions and runs `install.ps1`, so updates keep using the zip. It is not code-signed: Windows warns of an unknown publisher.
+- **Installer tests** use throwaway folders and registry keys and only record the firewall commands: `packaging\windows\test-install.ps1 -Binary <iamule.exe>` and `sh packaging/unix/test-install.sh <iamule>`.
 - **Sign the release** last, once `SHA256SUMS` lists every archive: the app and `iamule update` install nothing whose `SHA256SUMS.sig` does not validate with the release key compiled into them (`PUBLIC_KEY_REAL` in `crates/iamule-update/src/lib.rs`). The secret key lives only on the maintainer's PC, never in the repository, Gitea or GitHub secrets. With [minisign](https://jedisct1.github.io/minisign/) 2 installed (`winget install jedisct1.minisign`) and `gh` logged in:
   ```bat
   powershell -NoProfile -ExecutionPolicy Bypass -File sign-release.ps1 -Tag vX.Y.Z -SecretKey <path to the secret key>

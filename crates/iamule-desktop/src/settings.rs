@@ -15,6 +15,36 @@ use iamule_control::{
 use crate::control::Switch;
 use crate::i18n::{self, fill, tr};
 
+/// The bigger model the person last said "not now" to, and when: `<id> <unix secs>`.
+pub const UPGRADE_ASKED_FILE: &str = "iamule-ui-upgrade-asked.txt";
+/// After a "not now", the same model is asked about again after this long.
+const ASK_AGAIN: u64 = 7 * 24 * 60 * 60;
+
+pub fn read_declined(file: &Path) -> Option<(String, u64)> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let (id, at) = text.trim().split_once(' ')?;
+    Some((id.to_string(), at.parse().ok()?))
+}
+
+pub fn write_declined(file: &Path, id: &str, now: u64) -> Result<()> {
+    write_atomic(file, &format!("{id} {now}"))
+}
+
+/// The bigger model to ask about at `now`: the `upgrade` the node reports, unless it
+/// may not download, it was just `accepted` (the node takes a moment to hear it) or
+/// it was `declined` less than [`ASK_AGAIN`] ago.
+pub fn upgrade_question<'a>(
+    upgrade: Option<&'a str>,
+    accepted: &str,
+    declined: Option<&(String, u64)>,
+    downloads: bool,
+    now: u64,
+) -> Option<&'a str> {
+    let id = upgrade.filter(|&id| downloads && id != accepted)?;
+    let put_off = declined.is_some_and(|(no, at)| no == id && now.saturating_sub(*at) < ASK_AGAIN);
+    (!put_off).then_some(id)
+}
+
 /// The themes the window knows, in the order of the selector.
 pub const THEMES: [&str; 3] = ["dark", "light", "system"];
 
@@ -335,6 +365,33 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn a_bigger_model_is_asked_about_until_answered() {
+        let ask = |declined: Option<(&str, u64)>, accepted, downloads, now| {
+            let declined = declined.map(|(id, at)| (id.to_string(), at));
+            upgrade_question(Some("big"), accepted, declined.as_ref(), downloads, now)
+        };
+        assert_eq!(ask(None, "", true, 0), Some("big"));
+        assert_eq!(ask(None, "", false, 0), None, "no downloads");
+        assert_eq!(ask(None, "big", true, 0), None, "already said yes");
+        assert_eq!(ask(Some(("big", 100)), "", true, 100 + ASK_AGAIN - 1), None);
+        assert_eq!(
+            ask(Some(("big", 100)), "", true, 100 + ASK_AGAIN),
+            Some("big")
+        );
+        assert_eq!(ask(Some(("other", 100)), "", true, 101), Some("big"));
+        assert_eq!(upgrade_question(None, "", None, true, 0), None);
+    }
+
+    #[test]
+    fn a_not_now_is_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(UPGRADE_ASKED_FILE);
+        assert_eq!(read_declined(&file), None);
+        write_declined(&file, "qwen3-14b", 42).unwrap();
+        assert_eq!(read_declined(&file), Some(("qwen3-14b".to_string(), 42)));
+    }
+
+    #[test]
     fn a_searxng_address_is_cleaned_or_refused() {
         assert_eq!(clean_searxng("  "), Ok(None));
         assert_eq!(
@@ -594,8 +651,9 @@ mod tests {
     #[test]
     fn turning_downloads_off_is_saved_and_refused_read_only() {
         let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(iamule_control::MODE_FILE), "internet").unwrap();
         let mut s = offline_supervisor(dir.path());
-        assert!(s.download(), "downloading is on by default");
+        assert!(s.download(), "downloading is on by default on Internet");
         assert_eq!(
             switch_download(&mut s, false, true, None),
             Ok(Switch::Ignored)

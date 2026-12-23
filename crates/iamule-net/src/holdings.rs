@@ -34,6 +34,10 @@
 //! whether or not it offers memory to the ladder. Like the offer, it may travel
 //! under no model (`:r37`).
 //!
+//! A `w31` says which rungs it would serve if its owner said yes, when they are more
+//! than the `a` ones. It goes only over [`HOLDINGS_WOULD_PROTOCOL`]: a 0.12.x node
+//! takes a part it does not know for garbage and drops the whole announcement.
+//!
 //! A capital letter marks a tramo the node is still downloading or loading. It
 //! serves none of it yet; saying so lets nodes that choose at the same time
 //! pick different pieces.
@@ -46,6 +50,9 @@ use libp2p::StreamProtocol;
 use libp2p::request_response;
 
 pub const HOLDINGS_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/holdings/0.11.0");
+/// [`HOLDINGS_PROTOCOL`] with [`Holdings::would`]. Nodes offer both, and talk this one
+/// between those that know it.
+pub const HOLDINGS_WOULD_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/holdings/0.13.0");
 
 /// Holdings are a short line of text; anything bigger is garbage.
 const MAX_HOLDINGS_BYTES: usize = 64 * 1024;
@@ -104,6 +111,9 @@ pub struct Holdings {
     pub ram: u32,
     /// Rungs of the model ladder the node accepts (bit i = rung i); 0 = only `model`.
     pub accepts: u8,
+    /// Rungs it would serve once its owner said yes, if more than `accepts`; 0 = no
+    /// more, or it does not say (a 0.12.x node).
+    pub would: u8,
 }
 
 impl Holdings {
@@ -123,7 +133,13 @@ impl Holdings {
             offer: self.offer,
             ram: self.ram,
             accepts: self.accepts,
+            would: self.would,
         }
+    }
+
+    /// The rungs it accepts, those it would take a yes for included.
+    pub fn after_yes(&self) -> u8 {
+        self.accepts | self.would
     }
 
     /// Whether this node says it cannot run any layer from disk. The mark only means
@@ -140,7 +156,13 @@ impl Holdings {
         self.disk_micros = NO_DISK_MICROS;
     }
 
+    /// The text of [`HOLDINGS_PROTOCOL`], which every node reads.
     pub fn encode(&self) -> String {
+        self.text(false)
+    }
+
+    /// The text of the protocol in use, with [`Holdings::would`] only where `would`.
+    pub(crate) fn text(&self, would: bool) -> String {
         let served = self.tramos.iter().map(|t| (t, false));
         let taking = self.taking.iter().map(|t| (t, true));
         let mut tramos: Vec<String> = served
@@ -182,10 +204,13 @@ impl Holdings {
         if self.accepts > 0 {
             tramos.push(format!("a{}", self.accepts));
         }
+        if would && self.would > 0 {
+            tramos.push(format!("w{}", self.would));
+        }
         format!("{}:{}", self.model, tramos.join(";"))
     }
 
-    /// `None` for anything that is not the output of [`Holdings::encode`].
+    /// `None` for anything that is not the text of either holdings protocol.
     pub fn decode(s: &str) -> Option<Self> {
         // The model name may hold ':'; the tramos never do.
         let (model, tramos) = s.rsplit_once(':')?;
@@ -200,6 +225,7 @@ impl Holdings {
             offer: 0,
             ram: 0,
             accepts: 0,
+            would: 0,
         };
         if !tramos.is_empty() {
             for part in tramos.split(';') {
@@ -221,6 +247,10 @@ impl Holdings {
                 }
                 if let Some(mask) = part.strip_prefix('a') {
                     holdings.accepts = mask.parse().ok().filter(|m| *m > 0)?;
+                    continue;
+                }
+                if let Some(mask) = part.strip_prefix('w') {
+                    holdings.would = mask.parse().ok().filter(|m| *m > 0)?;
                     continue;
                 }
                 if let Some(layers) = part.strip_prefix('d') {
@@ -365,14 +395,15 @@ impl request_response::Codec for HoldingsCodec {
 
     async fn write_request<T>(
         &mut self,
-        _: &StreamProtocol,
+        protocol: &StreamProtocol,
         io: &mut T,
         req: HoldingsMessage,
     ) -> io::Result<()>
     where
         T: AsyncWrite + Unpin + Send,
     {
-        let text = req.holdings.map(|h| h.encode()).unwrap_or_default();
+        let would = *protocol == HOLDINGS_WOULD_PROTOCOL;
+        let text = req.holdings.map(|h| h.text(would)).unwrap_or_default();
         if text.len() > MAX_HOLDINGS_BYTES {
             return Err(invalid("holdings exceed the message limit"));
         }
@@ -695,6 +726,52 @@ mod tests {
         assert_eq!((h.with_taking().offer, h.with_taking().accepts), (85, 5));
         // Zero is unknown, never written; written, it is garbage.
         for s in ["M:o0", "M:a0", "M:o", "M:a256", "M:o-1", "M:ox"] {
+            assert_eq!(Holdings::decode(s), None, "{s:?}");
+        }
+    }
+
+    /// What `protocol` puts on the wire for `holdings`, and what is read back from it.
+    async fn sent(protocol: StreamProtocol, holdings: &Holdings) -> (String, Holdings) {
+        let mut wire = futures::io::Cursor::new(Vec::new());
+        let message = HoldingsMessage {
+            seq: 1,
+            holdings: Some(holdings.clone()),
+        };
+        let mut codec = HoldingsCodec;
+        codec
+            .write_request(&protocol, &mut wire, message)
+            .await
+            .unwrap();
+        let bytes = wire.into_inner();
+        let text = String::from_utf8(bytes[SEQ_BYTES..].to_vec()).unwrap();
+        let mut wire = futures::io::Cursor::new(bytes);
+        let read = codec.read_request(&protocol, &mut wire).await.unwrap();
+        (text, read.holdings.unwrap())
+    }
+
+    /// With a 0.12.x node only the old protocol is spoken: it gets the text it knows,
+    /// and what it says is read as accepting no more than it serves now.
+    #[tokio::test]
+    async fn the_rungs_after_a_yes_stay_off_the_wire_of_old_nodes() {
+        let held_back = Holdings {
+            model: "M".into(),
+            offer: 40,
+            accepts: 0b100,
+            would: 0b111,
+            ..Default::default()
+        };
+        // To an old node: exactly what 0.12.x writes and reads.
+        let (text, read) = sent(HOLDINGS_PROTOCOL, &held_back).await;
+        assert_eq!(text, "M:o40;a4");
+        // From an old node: no `w`.
+        assert_eq!((read.would, read.after_yes()), (0, 0b100));
+        // Between new nodes it travels.
+        let (text, read) = sent(HOLDINGS_WOULD_PROTOCOL, &held_back).await;
+        assert_eq!(text, "M:o40;a4;w7");
+        assert_eq!(read, held_back);
+        assert_eq!(read.after_yes(), 0b111);
+        assert_eq!(read.with_taking().would, 0b111);
+        for s in ["M:w0", "M:w256", "M:wx"] {
             assert_eq!(Holdings::decode(s), None, "{s:?}");
         }
     }

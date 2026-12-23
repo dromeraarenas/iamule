@@ -59,7 +59,7 @@ try {
     New-Item -ItemType Directory -Force $zip, "$home_\Local", "$home_\Roaming" | Out-Null
     New-Item -Path $envKey -Force | Out-Null
     Copy-Item $Binary (Join-Path $zip 'iamule.exe')
-    foreach ($f in 'install.ps1', 'uninstall.ps1') { Copy-Item (Join-Path $scripts $f) $zip }
+    foreach ($f in 'install.ps1', 'uninstall.ps1', 'firewall.ps1') { Copy-Item (Join-Path $scripts $f) $zip }
     $env:LOCALAPPDATA = "$home_\Local"; $env:APPDATA = "$home_\Roaming"; $env:USERPROFILE = $home_
     Set-Location $root
 
@@ -68,6 +68,17 @@ try {
     Check 'installs_the_binary_the_uninstaller_and_the_shortcut' {
         $first.Code -eq 0 -and (Test-Path "$installDir\iamule.exe") -and
         (Test-Path "$installDir\uninstall.ps1") -and (Test-Path "$startMenu\IAMule.lnk")
+    }
+    # -Steps (setup.exe) says which operation it is on, for its list of steps.
+    Check 'steps_are_said_in_order_only_when_asked' {
+        $said = [regex]::Matches((Install @('-Steps')).Text, '##step (\w+)') | ForEach-Object { $_.Groups[1].Value }
+        (($said -join ' ') -eq 'stop copy shortcuts') -and ($first.Text -notmatch '##step')
+    }
+    # A step install.ps1 says and setup.exe does not know would freeze its list.
+    Check 'setup_exe_follows_every_step' {
+        $iss = Get-Content -Raw (Join-Path $scripts 'iamule.iss')
+        $names = [regex]::Matches((Get-Content -Raw (Join-Path $scripts 'install.ps1')), "(?m)^Step '(\w+)'")
+        $names.Count -gt 0 -and -not ($names | Where-Object { -not $iss.Contains("'##step $($_.Groups[1].Value)'") })
     }
     Check 'the_path_keeps_its_unexpanded_variables_and_type' {
         (Raw-Path) -eq "%USERPROFILE%\bin;C:\x;$installDir" -and
@@ -348,6 +359,120 @@ try {
         $purged.Code -eq 0 -and -not (Test-Path "$defaultModels\Qwen3-0.6B-Q8_0.gguf") -and
         -not (Test-Path $installDir)
     }
+    # The firewall rules: only when asked, for the programs that listen, and taken out
+    # with the program. The installer only writes the command, which setup.exe runs
+    # elevated before it leaves the marker; -FirewallLog makes the uninstaller record its
+    # commands, so the real firewall is never touched.
+    $fwLog = Join-Path $root 'firewall.log'
+    $fwResult = Join-Path $root 'setup result.txt'
+    $commandFile = Join-Path $root 'firewall command.txt'
+    $marker = "$installDir\firewall.txt"
+    function Fw-Lines { @(if (Test-Path -LiteralPath $fwLog) { [IO.File]::ReadAllLines($fwLog) }) }
+    $plain = Install
+    Check 'without_the_firewall_switch_no_rule_is_asked_for' {
+        $plain.Code -eq 0 -and -not (Test-Path $commandFile) -and -not (Test-Path $marker)
+    }
+    $asked = Install @('-FirewallCommandFile', $commandFile, '-ResultFile', $fwResult)
+    Check 'setup_is_given_the_firewall_command_to_elevate_itself' {
+        $text = [IO.File]::ReadAllText($commandFile)
+        $netsh = Join-Path ([Environment]::GetFolderPath('System')) 'netsh.exe'
+        $asked.Code -eq 0 -and -not (Test-Path $marker) -and $text.StartsWith("$netsh ")
+    }
+    Check 'the_firewall_rules_cover_the_programs_that_listen' {
+        $text = [IO.File]::ReadAllText($commandFile)
+        $text.Contains("add rule name=`"IAMule`" dir=in action=allow program=`"$installDir\iamule.exe`" enable=yes profile=domain,private,public") -and
+        $text.Contains("add rule name=`"IAMule`" dir=in action=allow program=`"$installDir\iamule-cuda12.exe`"") -and
+        $text.Contains("delete rule name=all program=`"$installDir\iamule.exe`"")
+    }
+    Check 'an_installation_writes_its_outcome_to_the_result_file' { [IO.File]::ReadAllText($fwResult) -like 'ok *' }
+    # What setup.exe leaves once the rules are in.
+    Set-Content -LiteralPath $marker -Value 'IAMule'
+    $null = Install
+    Check 'a_reinstall_keeps_the_record_of_the_rules' { Test-Path $marker }
+    $unruled = Uninstall @('-FirewallLog', $fwLog)
+    Check 'uninstall_removes_the_firewall_rules' {
+        $text = (Fw-Lines) -join "`n"
+        $unruled.Code -eq 0 -and -not (Test-Path $installDir) -and
+        $text.Contains("delete rule name=all program=`"$installDir\iamule.exe`"") -and -not $text.Contains('add rule')
+    }
+    Remove-Item -LiteralPath $fwLog
+    $null = Install
+    $null = Uninstall @('-FirewallLog', $fwLog)
+    Check 'uninstall_without_rules_asks_for_nothing' { -not (Test-Path $fwLog) -and -not (Test-Path $installDir) }
+
+    # cmd would expand %NAME% even inside quotes: no rule for such a folder.
+    $percent = Join-Path $root '100% IAMule'
+    Remove-Item -LiteralPath $commandFile
+    $odd = Install @('-InstallDir', $percent, '-FirewallCommandFile', $commandFile)
+    Check 'a_folder_with_a_percent_sign_gets_no_firewall_rule' {
+        $odd.Code -eq 0 -and [IO.File]::ReadAllText($commandFile) -eq ''
+    }
+    Remove-Item -LiteralPath $percent -Recurse -Force
+
+    # setup.exe reads the command: the BOM keeps a path with accents from being read as ANSI.
+    $accented = Join-Path $root "Jos$([char]0xE9) IAMule"
+    $tilde = Install @('-InstallDir', $accented, '-FirewallCommandFile', $commandFile)
+    Check 'a_folder_with_an_accent_reaches_the_firewall_command_intact' {
+        $bytes = [IO.File]::ReadAllBytes($commandFile)
+        $tilde.Code -eq 0 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF -and
+        [IO.File]::ReadAllText($commandFile).Contains("program=`"$accented\iamule.exe`"")
+    }
+    Remove-Item -LiteralPath $accented -Recurse -Force
+    $null = Install
+
+    # What is not IAMule's stays, in any program folder.
+    New-Item -ItemType Directory -Force "$installDir\models" | Out-Null
+    Set-Content "$installDir\models\mine.gguf" 'model'
+    Set-Content "$installDir\notes.txt" 'mine'
+    Set-Content "$installDir\iamule-cuda12.exe.part" 'half'
+    $careful = Uninstall
+    Check 'uninstall_removes_only_what_iamule_put_in_the_program_folder' {
+        $careful.Code -eq 0 -and (Test-Path "$installDir\notes.txt") -and (Test-Path "$installDir\models\mine.gguf") -and
+        @(Get-ChildItem -LiteralPath $installDir).Count -eq 2 -and -not (Test-Path $uninstallKey)
+    }
+    Remove-Item -LiteralPath $installDir -Recurse -Force
+
+    $shared = Join-Path $root 'my tools'
+    New-Item -ItemType Directory -Force $shared | Out-Null
+    Set-Content "$shared\thesis.txt" 'mine'
+    $beside_ = Install @('-InstallDir', $shared)
+    $left = Run-Script "$shared\uninstall.ps1"
+    Check 'a_folder_with_unrelated_files_is_taken_and_given_back' {
+        $beside_.Code -eq 0 -and $left.Code -eq 0 -and (Test-Path "$shared\thesis.txt") -and
+        @(Get-ChildItem -LiteralPath $shared).Count -eq 1
+    }
+
+    # Installing replaces cuda and ggml whole: never somebody else's.
+    $foreign = Join-Path $root 'my documents'
+    New-Item -ItemType Directory -Force "$foreign\ggml" | Out-Null
+    Set-Content "$foreign\ggml\thesis.txt" 'mine'
+    $refused = Install @('-InstallDir', $foreign, '-ResultFile', $fwResult)
+    Check 'a_folder_with_another_ggml_is_refused_as_program_folder' {
+        $refused.Code -ne 0 -and [IO.File]::ReadAllText($fwResult) -like 'failed: *ggml*' -and
+        -not (Test-Path "$foreign\iamule.exe") -and (Test-Path "$foreign\ggml\thesis.txt")
+    }
+    $inside = Install @('-ModelsDir', "$installDir\models")
+    Check 'a_models_folder_inside_the_program_folder_is_refused' {
+        $inside.Code -ne 0 -and -not (Test-Path "$installDir\iamule.exe")
+    }
+
+    # What setup.exe asks: a code, and nothing installed.
+    function Checked([string]$code, [string[]]$more) {
+        $result = Join-Path $root 'check result.txt'
+        $run = Install (@('-Check', '-ResultFile', $result) + $more)
+        $status = if ($code -eq 'ok') { 0 } else { 1 }
+        $run.Code -eq $status -and [IO.File]::ReadAllText($result) -eq $code -and $run.Text.Trim() -eq $code
+    }
+    $new = Join-Path $root 'checked'
+    Check 'check_says_ok_and_installs_nothing' {
+        (Checked 'ok' @('-InstallDir', $new, '-ModelsDir', "$new models")) -and -not (Test-Path -LiteralPath $new)
+    }
+    Check 'check_says_taken' { Checked 'taken ggml' @('-InstallDir', $foreign) }
+    Check 'check_says_inside_program' {
+        Checked 'inside-program' @('-InstallDir', $new, '-ModelsDir', "$new\models")
+    }
+    Check 'check_says_not_a_folder' { Checked 'not-a-folder' @('-InstallDir', "$foreign\ggml\thesis.txt") }
+
     Write-Host "PASS: $checks checks"
 } catch {
     if (-not $failed) { Write-Host "FAIL: unexpected error: $($_.Exception.Message)"; $failed = $true }

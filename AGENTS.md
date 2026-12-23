@@ -12,7 +12,7 @@ Guía común y pública para cualquier agente de IA que trabaje en este reposito
 ## Idiomas
 
 - `README.md`, `ARCHITECTURE.md`, `CONTRIBUTING.md`, `NOTICE`, `CLA.md`, workflows y comentarios de scripts: **inglés**.
-- Comentarios del código, nombres de test y mensajes de error en `crates/**/*.rs`: **inglés** (los únicos textos en español en Rust son etiquetas de la interfaz de escritorio y datos de prueba/vocabulario).
+- Comentarios del código, nombres de test y mensajes de error en `crates/**/*.rs`: **inglés** (los únicos textos en español en Rust son etiquetas de la interfaz de escritorio y del asistente de instalación, y datos de prueba/vocabulario).
 - `AGENTS.md`, `docs/` y actas: **español**.
 - `README.es.md` es la traducción al español de `README.md`: cualquier cambio en uno se hace también en el otro.
 
@@ -59,6 +59,7 @@ Guía común y pública para cualquier agente de IA que trabaje en este reposito
 5. **`crates/iamule-model/src/stage.rs`** (y, solo si la arquitectura lo requiere, módulos existentes como `moe.rs`, `rope.rs`, `kda.rs`, `mla.rs` o un bloque nuevo) y **`crates/iamule-model/src/testing.rs`** (modelo sintético si los tests lo necesitan).
 6. **No editar `crates/iamule/src/catalogue.rs`**: deriva el catálogo automáticamente desde `ModelId`.
 7. **`crates/iamule/src/ladder.rs`**: se toca solo si el modelo debe entrar en la escalera automática (los modelos de catálogo que se eligen a mano con `--model-id`, como `GptOss20b` o `Raon1Mini`, no la tocan).
+8. **Estrellas:** un modelo nuevo entra como «sin datos» en razonamiento, código y agentes (su brazo en `ModelId::stars`, en `models.rs`) hasta que el usuario dé sus estrellas; entonces se apuntan ahí y en [docs/2026-12-22-capacidades-modelos.md](docs/2026-12-22-capacidades-modelos.md).
 
 Se valida con:
 - Tests rápidos: `manifest::tests::model_ids_have_cli_names`, `manifest::tests::builtin_manifests_parse_and_cover_every_piece`, `manifest::tests::builtin_manifests_have_real_piece_hashes`, `models::tests::every_pinned_file_has_a_modelscope_mirror`.

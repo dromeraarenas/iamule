@@ -113,6 +113,22 @@ mod tests {
     }
 
     #[test]
+    fn stars_go_from_1_to_4_and_agents_need_a_tool_format() {
+        for model in ModelId::value_variants() {
+            let stars = model.stars();
+            let all = [stars.reasoning, stars.code, stars.agents];
+            assert!(all.iter().flatten().all(|n| (1..=4).contains(n)), "{model}");
+            if crate::tools::dialect(*model).is_none() {
+                assert_eq!(stars.agents, None, "{model}");
+            }
+        }
+        // Rated for agents, but IAMule does not speak its tool format.
+        let gemma = ModelId::Gemma4_26bA4b.stars();
+        assert_eq!((gemma.code, gemma.agents), (Some(3), None));
+        assert_eq!(ModelId::Qwen38_27b.stars().agents, Some(4));
+    }
+
+    #[test]
     fn the_ladder_comes_first_then_the_draft() {
         let ids: Vec<&str> = entries().iter().take(6).map(|e| e.id.as_str()).collect();
         assert_eq!(

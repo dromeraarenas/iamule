@@ -1,18 +1,24 @@
-# Removes IAMule for the current user: the program, its PATH entry, the Start menu
+# Removes IAMule for the current user: the program (only what the installer and IAMule put
+# in its folder, which goes if nothing else is in it), its PATH entry, the Start menu
 # shortcuts and the "Installed apps" entry. The models and the configuration (identity,
 # models-dir.txt) stay unless -PurgeModels is given, which deletes only the files IAMule
-# downloaded into the models folder.
+# downloaded into the models folder. The firewall rules setup.exe added are removed too
+# (an administrator is asked for that alone); -FirewallLog is for the tests.
 param(
     [switch]$PurgeModels,
     [string]$EnvKey = 'HKCU:\Environment',
     [string]$UninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\IAMule',
     [string]$StartMenuDir = [Environment]::GetFolderPath('Programs'),
-    [string]$ConfigDir = (Join-Path $env:APPDATA 'iamule')
+    [string]$ConfigDir = (Join-Path $env:APPDATA 'iamule'),
+    [string]$FirewallLog = ''
 )
 $ErrorActionPreference = 'Stop'
 $installDir = $PSScriptRoot
+# What IAMule puts there; iamule.exe first, so that one that cannot go stops all the rest.
+$program = @('iamule.exe', 'iamule-app.exe', 'iamule-cuda12.exe', 'iamule-cuda12.exe.part',
+    'iamule-cuda12.exe.verified', 'uninstall.ps1', 'firewall.ps1', 'firewall.txt', 'cuda', 'ggml')
 
-# This script deletes its own folder: only run it from the folder the installer recorded
+# This script deletes files beside it: only run it from the folder the installer recorded
 # (a copy of it in Downloads or in the unzipped release must never delete that folder).
 $recorded = ''
 if (Test-Path -LiteralPath $UninstallKey) {
@@ -29,7 +35,8 @@ Set-Location $env:TEMP
 # A running IAMule keeps its .exe and its loaded DLLs open: it has to be stopped before
 # deleting anything.
 function Test-Locked([string]$dir) {
-    $files = Get-ChildItem -LiteralPath $dir -Recurse -File -ErrorAction SilentlyContinue |
+    $files = $program | ForEach-Object { Join-Path $dir $_ } | Where-Object { Test-Path -LiteralPath $_ } |
+        ForEach-Object { Get-ChildItem -LiteralPath $_ -Recurse -File -ErrorAction SilentlyContinue } |
         Where-Object { $_.Name -like 'iamule*.exe' -or $_.Extension -eq '.dll' }
     foreach ($file in @($files)) {
         try {
@@ -67,18 +74,47 @@ if ($PurgeModels) {
     }
 }
 
-# The program first. Remove-Item empties the folder before it fails on the folder itself
-# (a terminal whose working directory is inside it): if iamule.exe is gone, finish the
-# cleanup and report the empty folder; if it is still there, nothing else has changed.
-$leftover = $false
-try {
-    Remove-Item -LiteralPath $installDir -Recurse -Force
-} catch {
-    if (Test-Path -LiteralPath $exe) {
-        Write-Host "Could not delete $installDir ($($_.Exception.Message)). Close what is using it and run the uninstaller again."
-        exit 1
+# The firewall rules first, while their script is still here; the marker says there are any.
+$firewall = Join-Path $installDir 'firewall.ps1'
+if (Test-Path -LiteralPath $firewall) {
+    . $firewall
+    $marker = Join-Path $installDir $FirewallMarker
+    if (Test-Path -LiteralPath $marker) {
+        if (Invoke-Firewall (Get-FirewallCommand $installDir -Remove) $FirewallLog) {
+            Remove-Item -LiteralPath $marker -Force
+        } else {
+            Write-Host 'The firewall rules of IAMule could not be removed: delete them in Windows Defender Firewall, inbound rules.'
+        }
     }
-    $leftover = $true
+}
+
+# Then the program. If iamule.exe cannot be deleted, nothing else is.
+$failed = @()
+foreach ($name in $program | ForEach-Object { $_; "$_.old" }) {
+    $path = Join-Path $installDir $name
+    if (-not (Test-Path -LiteralPath $path)) { continue }
+    try {
+        Remove-Item -LiteralPath $path -Recurse -Force
+    } catch {
+        if ($name -eq 'iamule.exe') {
+            Write-Host "Could not delete $path ($($_.Exception.Message)). Close what is using it and run the uninstaller again."
+            exit 1
+        }
+        $failed += $name
+    }
+}
+# The folder only if nothing is left in it. It may be in use (a terminal whose working
+# directory it is): the cleanup goes on and says so.
+$leftover = ''
+if (Get-ChildItem -LiteralPath $installDir -Force | Select-Object -First 1) {
+    $leftover = "$installDir holds other files and is kept."
+    if ($failed) { $leftover = "Could not delete $($failed -join ', ') in ${installDir}: delete them by hand." }
+} else {
+    try {
+        Remove-Item -LiteralPath $installDir -Force
+    } catch {
+        $leftover = "The empty folder $installDir is still in use by another program: delete it once that is closed."
+    }
 }
 
 # Our PATH entry only: same care as the installer (unexpanded, type kept).
@@ -99,9 +135,7 @@ foreach ($name in 'IAMule.lnk', 'IAMule (panel web).lnk') {
 Remove-Item -LiteralPath $UninstallKey -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host "IAMule removed from $installDir."
-if ($leftover) {
-    Write-Host "The empty folder $installDir is still in use by another program: delete it once that is closed."
-}
+if ($leftover) { Write-Host $leftover }
 Write-Host "Kept: your configuration in $ConfigDir"
 if (-not $PurgeModels) {
     Write-Host 'Kept: the downloaded models (run uninstall.ps1 -PurgeModels to delete them).'

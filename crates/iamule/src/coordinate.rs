@@ -1041,7 +1041,7 @@ impl Drop for Narrator {
 }
 
 /// The model of IAMule nodes announce as `name`.
-fn model_named(name: &str) -> Option<ModelId> {
+pub(crate) fn model_named(name: &str) -> Option<ModelId> {
     (ModelId::value_variants().iter())
         .find(|m| Manifest::builtin(**m).model == name)
         .copied()

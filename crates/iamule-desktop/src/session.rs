@@ -30,8 +30,8 @@ pub fn no_answer_after_search() -> String {
 }
 
 /// What the API says while it waits, and its failures, in the person's language.
-/// Anything else goes as it came.
-fn say(text: &str) -> String {
+/// Anything else goes as it came. `code` is the one the API gave its error, if any.
+fn say(text: &str, code: Option<&str>) -> String {
     // Refusals that carry numbers are told by their start.
     let [starting, no_memory, no_pc, no_node] = chat::STARTING;
     if text.starts_with(starting) {
@@ -42,6 +42,15 @@ fn say(text: &str) -> String {
     }
     if text.starts_with(no_node) {
         return tr("No node that serves the model is connected yet");
+    }
+    // The API's refusal speaks of its terminal: said for the person at the window.
+    if code == Some(iamule_control::NOT_DOWNLOADED_CODE) {
+        return tr(
+            "This PC is missing a part of the model that it needs to ask. Choose the model in the selector to download it.",
+        );
+    }
+    if text.starts_with("no node runs layers") {
+        return tr("The network does not have all the layers of the model right now");
     }
     match text {
         "writing on this machine" => tr("Writing on this machine…"),
@@ -325,6 +334,11 @@ impl ChatSession {
         sent
     }
 
+    /// The person will not wait: the queued message goes back to them, the model stays.
+    pub fn cancel_waiting(&mut self) {
+        self.drop_waiting();
+    }
+
     /// Forgets the wait notice; the queued message is kept to give back (`take_discarded`).
     fn drop_waiting(&mut self) {
         if let Some(text) = self.pending_send.take() {
@@ -400,7 +414,7 @@ impl ChatSession {
                     };
                 }
             }
-            Event::Notice(text) if self.raw.is_empty() => self.notice = say(&text),
+            Event::Notice(text) if self.raw.is_empty() => self.notice = say(&text, None),
             Event::Notice(_) => {}
             Event::Usage(usage) => self.open.usage = Some(usage),
             Event::Failed(why) => self.fail(&why, now),
@@ -478,8 +492,8 @@ impl ChatSession {
 
     /// The answer failed: waits and asks again if the node is only loading, else the
     /// reason stays on the question, saved with it.
-    fn fail(&mut self, why: &str, now: u64) {
-        if self.warming && self.raw.is_empty() && chat::loading(why) {
+    fn fail(&mut self, why: &chat::Failure, now: u64) {
+        if self.warming && self.raw.is_empty() && chat::loading(&why.message) {
             let since = *self.waiting_since.get_or_insert(now);
             if now < since + LOADING_PATIENCE {
                 self.retry_at = Some(now + RETRY_EVERY);
@@ -489,7 +503,7 @@ impl ChatSession {
         }
         self.halt(now);
         if let Some(question) = self.open.messages.iter_mut().rfind(|m| m.role == "user") {
-            question.failed = say(why);
+            question.failed = say(&why.message, why.code.as_deref());
             self.save();
         }
     }
@@ -603,6 +617,15 @@ mod tests {
             url: "https://example.org/a".into(),
             snippet: "s".into(),
         }]
+    }
+
+    #[test]
+    fn the_refusals_of_the_api_are_said_without_terminal_advice() {
+        let refusal = "the network serves qwen3-4b, and this machine lacks its first and last \
+             step (9 MB to download): start the API again with -y, or answer yes when it asks";
+        let said = say(refusal, Some(iamule_control::NOT_DOWNLOADED_CODE));
+        assert!(said.contains("selector") && !said.contains("-y"), "{said}");
+        assert!(say("no node runs layers 13..36", None).contains("capas"));
     }
 
     #[test]
@@ -1149,6 +1172,17 @@ mod tests {
         assert!(session.queue_send("hola"));
         session.stop(1);
         assert!(!session.is_waiting());
+    }
+
+    #[test]
+    fn cancelling_the_wait_keeps_the_model_of_the_chat() {
+        let (_dir, mut session) = session();
+        session.set_model(Some("qwen3-4b".into()));
+        assert!(session.queue_send("hola"));
+        session.cancel_waiting();
+        assert_eq!(session.open().model.as_deref(), Some("qwen3-4b"));
+        assert!(!session.is_waiting());
+        assert_eq!(session.take_discarded().as_deref(), Some("hola"));
     }
 
     #[test]

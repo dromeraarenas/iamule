@@ -24,10 +24,13 @@ use futures::{
     SinkExt, StreamExt,
     channel::{mpsc, oneshot},
 };
-use igd_next::SearchOptions;
+use igd_next::{SearchError, SearchOptions, aio::tokio::Tokio};
 
 pub use crate::behaviour::Behaviour;
-use crate::behaviour::{GatewayEvent, GatewayRequest};
+use crate::{
+    behaviour::{GatewayEvent, GatewayRequest},
+    search_binds, source_towards,
+};
 
 // TODO: remove when `IpAddr::is_global` stabilizes.
 pub(crate) fn is_addr_global(addr: IpAddr) -> bool {
@@ -90,6 +93,23 @@ pub(crate) struct Gateway {
     pub(crate) external_addr: IpAddr,
 }
 
+/// IAMule patch: searches from each of [`search_binds`] until a router answers.
+async fn find_router() -> Result<igd_next::aio::Gateway<Tokio>, SearchError> {
+    // Any public address does: it only asks for the default route.
+    let default_route = source_towards(([192, 0, 2, 1], 9).into());
+    let mut result = Err(SearchError::NoResponseWithinTimeout);
+    for bind in search_binds(default_route) {
+        let mut options = SearchOptions::default();
+        options.bind_addr = bind;
+        result = igd_next::aio::tokio::search_gateway(options).await;
+        match &result {
+            Ok(_) => break,
+            Err(error) => tracing::debug!(%bind, %error, "no router found"),
+        }
+    }
+    result
+}
+
 pub(crate) fn search_gateway() -> oneshot::Receiver<Result<Gateway, Box<dyn Error + Send + Sync>>> {
     let (search_result_sender, search_result_receiver) = oneshot::channel();
 
@@ -97,7 +117,7 @@ pub(crate) fn search_gateway() -> oneshot::Receiver<Result<Gateway, Box<dyn Erro
     let (mut task_sender, events_queue) = mpsc::channel(0);
 
     tokio::spawn(async move {
-        let gateway = match igd_next::aio::tokio::search_gateway(SearchOptions::default()).await {
+        let gateway = match find_router().await {
             Ok(gateway) => gateway,
             Err(err) => {
                 let _ = search_result_sender.send(Err(err.into()));
@@ -140,7 +160,7 @@ pub(crate) fn search_gateway() -> oneshot::Receiver<Result<Gateway, Box<dyn Erro
                             // IAMule patch: see `internal_client`.
                             crate::internal_client(gateway.addr, mapping.internal_addr),
                             duration,
-                            "rust-libp2p mapping",
+                            "IAMule",
                         )
                         .await
                     {

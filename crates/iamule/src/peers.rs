@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::{Context, Result, bail};
 use iamule_net::{
     Account, Holdings, Ledger, Link, Multiaddr, NetEvent, PeerId, Protocol, Reachability, Tramo,
+    UpnpFailure,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -28,7 +29,7 @@ use crate::node::CacheStatus;
 use crate::remembered::Remembered;
 use crate::ui_status::Counters;
 
-use iamule_control::{STALE_AFTER, human_age, status_age};
+use iamule_control::{STALE_AFTER, Startup, human_age, status_age, write_startup};
 pub use iamule_control::{read_status_json, status_json_file};
 
 /// The token of whoever started this node (the panel or the desktop app). It
@@ -81,6 +82,8 @@ pub struct PeerTable {
     peers: HashMap<PeerId, PeerEntry>,
     /// How others can reach this node, as the network last said.
     reach: Option<Reachability>,
+    /// The port this node listens on, once it has said.
+    port: Option<u16>,
     /// What came of hole punching with each peer.
     links: HashMap<PeerId, Link>,
     /// How this node's KV caches stand, once its work loop has said.
@@ -110,6 +113,8 @@ pub struct PeerTable {
     ledger: Ledger,
     /// The same for model pieces, in bytes.
     piece_ledger: Ledger,
+    /// The last startup phase said, for the app's startup screen.
+    startup: Option<Startup>,
 }
 
 struct Published {
@@ -125,6 +130,7 @@ impl PeerTable {
         Self {
             peers: HashMap::new(),
             reach: None,
+            port: None,
             links: HashMap::new(),
             caches: None,
             newer_network: None,
@@ -137,7 +143,26 @@ impl PeerTable {
             counters: Arc::new(Counters::default()),
             ledger: Ledger::default(),
             piece_ledger: Ledger::default(),
+            startup: None,
         }
+    }
+
+    /// Says what the node is doing while it starts, beside the status file if the
+    /// table is published.
+    pub fn set_startup(&mut self, phase: Startup) {
+        if self.startup.as_ref() == Some(&phase) {
+            return;
+        }
+        if let Some(publish) = &self.publish {
+            write_startup(&publish.file, &phase);
+        }
+        self.startup = Some(phase);
+    }
+
+    /// The last phase said.
+    #[cfg(test)]
+    pub(crate) fn startup(&self) -> Option<&Startup> {
+        self.startup.as_ref()
     }
 
     /// The counters the node shares with this table (tests read them).
@@ -281,6 +306,18 @@ impl PeerTable {
         self.announced()
             .filter(|(_, h)| h.offer > 0)
             .map(|(peer, h)| offer_of(ladder, peer, h))
+            .collect()
+    }
+
+    /// [`PeerTable::offers`] as if every owner had said yes to what their node asks
+    /// about; a node that does not say counts for what it accepts now.
+    pub fn offers_after_yes(&self, ladder: &Ladder) -> Vec<Offer> {
+        self.announced()
+            .filter(|(_, h)| h.offer > 0)
+            .map(|(peer, h)| Offer {
+                accepts: h.after_yes(),
+                ..offer_of(ladder, peer, h)
+            })
             .collect()
     }
 
@@ -509,6 +546,18 @@ impl PeerTable {
             NetEvent::Link { peer, link } => {
                 self.links.insert(*peer, link.clone());
             }
+            // Not loopback's, and not the relay's of a circuit address.
+            NetEvent::Listening(addr) if !is_loopback(addr) => {
+                if addr.iter().any(|p| p == Protocol::P2pCircuit) {
+                    return;
+                }
+                self.port = self.port.or_else(|| {
+                    addr.iter().find_map(|p| match p {
+                        Protocol::Tcp(port) | Protocol::Udp(port) => Some(port),
+                        _ => None,
+                    })
+                });
+            }
             NetEvent::Listening(_)
             | NetEvent::StageRequest { .. }
             | NetEvent::ExpertRequest { .. }
@@ -615,12 +664,20 @@ impl PeerTable {
             "control": control_token(),
             "node": self.own.as_ref().map(|(peer, _)| peer.to_string()),
             "reach": self.reach.as_ref().and_then(|reach| reach.public),
+            "upnp": self.reach.as_ref().and_then(upnp_outcome),
             "public_dht": self.reach.as_ref().and_then(|reach| reach.amino.as_ref()).map(|amino| {
                 json!({ "connected": amino.connected, "found": amino.found, "searches": amino.searches })
             }),
             "relays": self.reach.as_ref().map_or_else(Vec::new, |reach| {
                 reach.relays.iter().map(ToString::to_string).collect::<Vec<_>>()
             }),
+            "port": self.port,
+            // Nodes of IAMule seen through a relay that could not be connected to.
+            "unreached": (self.links.iter())
+                .filter(|(peer, link)| {
+                    matches!(link, Link::RelayOnly { .. }) && !self.peers.contains_key(peer)
+                })
+                .count(),
             "model": network.lines().next().unwrap_or_default(),
             "network": network,
             "serving": describe_with_gpu(holdings, &self.own_gpu, &self.own_gpu_trunk),
@@ -846,6 +903,16 @@ fn short_addr(addr: &Multiaddr) -> String {
         (Some(h), Some(n)) => format!("{h}:{n}"),
         (Some(h), None) => h,
         _ => addr.to_string(),
+    }
+}
+
+/// What became of asking the router to open the port; `None` while nothing is known.
+fn upnp_outcome(reach: &Reachability) -> Option<&'static str> {
+    match reach.upnp_failed {
+        _ if reach.upnp.is_some() => Some("opened"),
+        Some(UpnpFailure::NoRouter) => Some("no_router"),
+        Some(UpnpFailure::NotOnInternet) => Some("not_on_internet"),
+        None => None,
     }
 }
 
@@ -1154,6 +1221,7 @@ fn same_pieces(a: &Option<Holdings>, b: &Option<Holdings>) -> bool {
                 offer: _,
                 ram: _,
                 accepts: _,
+                would: _,
             } = a;
             *model == b.model
                 && *tramos == b.tramos
@@ -1184,6 +1252,39 @@ fn newer_version(version: &str, ours: &str, seen: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_status_says_what_the_router_did() {
+        let none = Reachability::default();
+        assert_eq!(upnp_outcome(&none), None);
+        for (failed, said) in [
+            (UpnpFailure::NoRouter, "no_router"),
+            (UpnpFailure::NotOnInternet, "not_on_internet"),
+        ] {
+            let reach = Reachability {
+                upnp_failed: Some(failed),
+                ..Reachability::default()
+            };
+            assert_eq!(upnp_outcome(&reach), Some(said));
+        }
+        let opened = Reachability {
+            upnp: Some("/ip4/81.2.3.4/udp/4664/quic-v1".parse().unwrap()),
+            ..Reachability::default()
+        };
+        assert_eq!(upnp_outcome(&opened), Some("opened"));
+    }
+
+    #[test]
+    fn a_published_table_writes_the_startup_phase_beside_its_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("identity.status");
+        let mut table = PeerTable::published(file.clone(), PeerId::random(), None);
+        table.set_startup(iamule_control::Startup::Ready);
+        assert_eq!(
+            iamule_control::read_startup(&file),
+            Some(iamule_control::Startup::Ready)
+        );
+    }
+
     #[test]
     fn only_a_newer_network_is_news() {
         use super::newer_version;
@@ -2202,11 +2303,38 @@ mod tests {
     }
 
     #[test]
+    fn status_json_says_the_port_and_the_nodes_seen_but_not_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("identity.status");
+        let mut table = PeerTable::published(file.clone(), PeerId::random(), None);
+        let relay = format!(
+            "/ip4/81.2.3.4/tcp/4001/p2p/{}/p2p-circuit",
+            PeerId::random()
+        );
+        table.apply(&NetEvent::Listening(relay.parse().unwrap()));
+        table.apply(&NetEvent::Listening(
+            "/ip4/127.0.0.1/tcp/5555".parse().unwrap(),
+        ));
+        table.apply(&NetEvent::Listening(
+            "/ip4/192.168.1.5/tcp/4670".parse().unwrap(),
+        ));
+        let link = Link::RelayOnly { error: None };
+        table.apply(&NetEvent::Link {
+            peer: PeerId::random(),
+            link,
+        });
+        let json = read_status_json(&status_json_file(&file)).unwrap();
+        assert_eq!(json["port"], 4670, "not the relay's, nor loopback's");
+        assert_eq!(json["unreached"], 1);
+    }
+
+    #[test]
     fn status_says_how_the_node_is_reached() {
         let relay = PeerId::random();
         let upnp: Multiaddr = "/ip4/81.2.3.4/udp/4664/quic-v1".parse().unwrap();
         let out = rendered(
             Reachability {
+                upnp_failed: None,
                 upnp: Some(upnp.clone()),
                 public: Some(true),
                 confirmed: vec![upnp.clone()],

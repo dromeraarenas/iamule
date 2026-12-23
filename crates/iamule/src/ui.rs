@@ -1065,6 +1065,8 @@ mod tests {
             Json(ConfirmedRequest {
                 id: "qwen3-4b".into(),
                 confirm,
+                client_only: false,
+                resume: false,
             })
         };
 
@@ -1192,6 +1194,8 @@ mod tests {
                 Json(ConfirmedRequest {
                     id: "qwen3-4b".into(),
                     confirm: true,
+                    client_only: false,
+                    resume: false,
                 }),
             )
             .await;

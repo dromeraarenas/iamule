@@ -1,7 +1,8 @@
-import { ListView, Spinner } from "std-widgets.slint";
+import { ListView, ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { KeyValue } from "simple.slint";
 import { EmptyState } from "empty.slint";
+import { NetworkModels, ModelRow, NodeRow, SegmentRow, VoteRow } from "models.slint";
 
 export struct PeerRow {
     peer: string,
@@ -50,6 +51,11 @@ export component NetworkPage inherits Rectangle {
     in property <[KeyValue]> traffic;
     in property <string> credits;
     in property <string> credits-note;
+    in property <[ModelRow]> models;
+    in property <[NodeRow]> nodes;
+    in property <[SegmentRow]> segments;
+    in property <[VoteRow]> votes;
+    in-out property <int> selected-model: -1;
 
     VerticalLayout {
         padding: Theme.space-xl;
@@ -74,89 +80,105 @@ export component NetworkPage inherits Rectangle {
                 vertical-alignment: center;
             }
         }
-        if root.peers.length == 0: Rectangle {
+        ScrollView {
             vertical-stretch: 1;
-            if root.data-state == @tr("Starting…"): VerticalLayout {
-                alignment: center;
-                spacing: Theme.space-m;
-                Rectangle {
-                    opacity: Theme.loading-opacity;
-                    Spinner {
-                        width: 32px;
-                        height: 32px;
-                    }
-                }
-                Text {
-                    text: @tr("Loading the network…");
-                    color: Theme.muted;
-                    horizontal-alignment: center;
-                }
-            }
-            if root.data-state != "" && root.data-state != @tr("Starting…"): EmptyState {
-                title: @tr("There are no nodes on the network yet");
-                body: root.data-state;
-            }
-            if root.data-state == "": EmptyState {
-                title: @tr("There are no nodes on the network yet");
-                body: @tr("Connect a node to see peers, latency and coverage.");
-            }
-        }
-        if root.peers.length > 0: Rectangle {
-            vertical-stretch: 1;
-            background: Theme.surface;
-            border-radius: Theme.radius-m;
             VerticalLayout {
-                Rectangle {
-                    height: 30px;
-                    HorizontalLayout {
-                        padding-left: Theme.space-m;
-                        padding-right: Theme.space-m;
+                // Room for the scrollbar, so it never covers the content.
+                padding-right: Theme.scrollbar;
+                spacing: Theme.space-m;
+                alignment: start;
+                if root.peers.length == 0: Rectangle {
+                    height: 220px;
+                    if root.data-state == @tr("Starting…"): VerticalLayout {
+                        alignment: center;
                         spacing: Theme.space-m;
-                        Text { text: @tr("Peer"); color: Theme.muted; width: 110px; vertical-alignment: center; }
-                        Text { text: "Hardware"; color: Theme.muted; horizontal-stretch: 2; vertical-alignment: center; }
-                        Text { text: @tr("Serves"); color: Theme.muted; horizontal-stretch: 2; vertical-alignment: center; }
-                        Text { text: @tr("Latency"); color: Theme.muted; width: 70px; vertical-alignment: center; }
-                        Text { text: @tr("Connection"); color: Theme.muted; width: 140px; vertical-alignment: center; }
+                        Rectangle {
+                            opacity: Theme.loading-opacity;
+                            Spinner {
+                                width: 32px;
+                                height: 32px;
+                            }
+                        }
+                        Text {
+                            text: @tr("Loading the network…");
+                            color: Theme.muted;
+                            horizontal-alignment: center;
+                        }
+                    }
+                    if root.data-state != "" && root.data-state != @tr("Starting…"): EmptyState {
+                        title: @tr("There are no nodes on the network yet");
+                        body: root.data-state;
+                    }
+                    if root.data-state == "": EmptyState {
+                        title: @tr("There are no nodes on the network yet");
+                        body: @tr("Connect a node to see peers, latency and coverage.");
                     }
                 }
-                ListView {
-                    for peer in root.peers: Rectangle {
-                        height: 34px;
-                        HorizontalLayout {
-                            padding-left: Theme.space-m;
-                            padding-right: Theme.space-m + Theme.scrollbar;
-                            spacing: Theme.space-m;
-                            Cell { text: peer.local ? @tr("This PC") : peer.short; width: 110px; font-weight: peer.local ? 700 : 400; }
-                            Cell { text: peer.hardware; horizontal-stretch: 2; }
-                            Cell { text: peer.serving; horizontal-stretch: 2; }
-                            Cell { text: peer.latency; width: 70px; }
-                            Cell { text: peer.link; width: 140px; }
+                if root.peers.length > 0: Rectangle {
+                    height: min(320px, 30px + root.peers.length * 34px);
+                    background: Theme.surface;
+                    border-radius: Theme.radius-m;
+                    VerticalLayout {
+                        Rectangle {
+                            height: 30px;
+                            HorizontalLayout {
+                                padding-left: Theme.space-m;
+                                padding-right: Theme.space-m;
+                                spacing: Theme.space-m;
+                                Text { text: @tr("Peer"); color: Theme.muted; width: 110px; vertical-alignment: center; }
+                                Text { text: "Hardware"; color: Theme.muted; horizontal-stretch: 2; vertical-alignment: center; }
+                                Text { text: @tr("Serves"); color: Theme.muted; horizontal-stretch: 2; vertical-alignment: center; }
+                                Text { text: @tr("Latency"); color: Theme.muted; width: 70px; vertical-alignment: center; }
+                                Text { text: @tr("Connection"); color: Theme.muted; width: 140px; vertical-alignment: center; }
+                            }
+                        }
+                        ListView {
+                            for peer in root.peers: Rectangle {
+                                height: 34px;
+                                HorizontalLayout {
+                                    padding-left: Theme.space-m;
+                                    padding-right: Theme.space-m + Theme.scrollbar;
+                                    spacing: Theme.space-m;
+                                    Cell { text: peer.local ? @tr("This PC") : peer.short; width: 110px; font-weight: peer.local ? 700 : 400; }
+                                    Cell { text: peer.hardware; horizontal-stretch: 2; }
+                                    Cell { text: peer.serving; horizontal-stretch: 2; }
+                                    Cell { text: peer.latency; width: 70px; }
+                                    Cell { text: peer.link; width: 140px; }
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-        HorizontalLayout {
-            spacing: Theme.space-m;
-            height: 150px;
-            Card {
-                title: @tr("Traffic");
-                for row in root.traffic: HorizontalLayout {
-                    Text { text: row.key; color: Theme.text; horizontal-stretch: 1; }
-                    Text { text: row.value; color: Theme.text; horizontal-alignment: right; }
+                HorizontalLayout {
+                    spacing: Theme.space-m;
+                    height: 150px;
+                    Card {
+                        title: @tr("Traffic");
+                        for row in root.traffic: HorizontalLayout {
+                            Text { text: row.key; color: Theme.text; horizontal-stretch: 1; }
+                            Text { text: row.value; color: Theme.text; horizontal-alignment: right; }
+                        }
+                    }
+                    Card {
+                        title: @tr("Credits");
+                        Text {
+                            text: root.credits;
+                            color: Theme.text;
+                            font-size: Theme.font-hero;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: root.credits-note;
+                            color: Theme.muted;
+                        }
+                    }
                 }
-            }
-            Card {
-                title: @tr("Credits");
-                Text {
-                    text: root.credits;
-                    color: Theme.text;
-                    font-size: Theme.font-hero;
-                    font-weight: 700;
-                }
-                Text {
-                    text: root.credits-note;
-                    color: Theme.muted;
+                NetworkModels {
+                    models: root.models;
+                    nodes: root.nodes;
+                    segments: root.segments;
+                    votes: root.votes;
+                    selected-model <=> root.selected-model;
                 }
             }
         }
