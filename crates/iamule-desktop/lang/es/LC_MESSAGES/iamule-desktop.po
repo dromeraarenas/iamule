@@ -28,6 +28,15 @@ msgstr "Copiar"
 msgid "Copy {}"
 msgstr "Copiar {}"
 
+msgid "The network can run {}."
+msgstr "La red puede con {}."
+
+msgid "Switch and download"
+msgstr "Cambiar y descargar"
+
+msgid "Not now"
+msgstr "Ahora no"
+
 msgid "Cancel"
 msgstr "Cancelar"
 
@@ -234,50 +243,17 @@ msgstr "Conectar a internet"
 msgid "Node connection"
 msgstr "Conexión del nodo"
 
-msgid "Models"
-msgstr "Modelos"
-
 msgid "Starting…"
 msgstr "Arrancando…"
-
-msgid "Catalogue"
-msgstr "Catálogo"
-
-msgid "No catalogue data: the node is not running."
-msgstr "Sin datos del catálogo: el nodo no está en marcha."
-
-msgid "IAMule picks the model according to what the network serves."
-msgstr "IAMule elige el modelo según lo que sirva la red."
-
-msgid "Pick a model by hand or go back to Auto."
-msgstr "Elige un modelo a mano o vuelve a Auto."
 
 msgid "in use"
 msgstr "en uso"
 
-msgid "Choose"
-msgstr "Elegir"
-
-msgid "Choose {}"
-msgstr "Elegir {}"
-
 msgid "Download"
 msgstr "Descargar"
 
-msgid "Download {}"
-msgstr "Descargar {}"
-
 msgid "Delete {}"
 msgstr "Borrar {}"
-
-msgid "Takes {} · needs {} of memory"
-msgstr "Ocupa {} · pide {} de memoria"
-
-msgid "Needs the network"
-msgstr "Necesita la red"
-
-msgid "Download {}? It takes {}."
-msgstr "¿Descargar {}? Ocupa {}."
 
 msgid "Delete {} from this PC? It frees up to {}."
 msgstr "¿Borrar {} de este PC? Libera hasta {}."
@@ -287,15 +263,6 @@ msgstr "Confirmar"
 
 msgid "On the network"
 msgstr "En la red"
-
-msgid "Loading models…"
-msgstr "Cargando modelos…"
-
-msgid "You have no models yet"
-msgstr "Aún no tienes modelos"
-
-msgid "They will show up here when the network serves them."
-msgstr "Cuando la red los sirva aparecerán aquí."
 
 msgid "This PC"
 msgstr "Este PC"
@@ -325,10 +292,10 @@ msgid "There are no nodes on the network yet"
 msgstr "Todavía no hay nodos en la red"
 
 msgid "Connect a node to see peers, latency and coverage."
-msgstr "Conecta un nodo para ver pares, latencia y cobertura."
+msgstr "Conecta un nodo para ver nodos, latencia y cobertura."
 
 msgid "Peer"
-msgstr "Par"
+msgstr "Nodo"
 
 msgid "Serves"
 msgstr "Sirve"
@@ -408,8 +375,8 @@ msgstr "Apagado: este equipo usa la red sin servir modelos."
 msgid "Download model pieces"
 msgstr "Descargar trozos de modelos"
 
-msgid "On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it never downloads."
-msgstr "Activado: este nodo puede descargar los trozos de los modelos de la red que elige servir, hasta el 70 % del espacio libre en disco, y las librerías de GPU que necesite. Apagado: sirve solo lo que ya hay en este equipo. En modo Local nunca descarga."
+msgid "On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it only downloads if you turned it on yourself."
+msgstr "Activado: este nodo puede descargar los trozos de los modelos de la red que elige servir, hasta el 70 % del espacio libre en disco, y las librerías de GPU que necesite. Apagado: sirve solo lo que ya hay en este equipo. En modo Local solo descarga si lo has activado tú."
 
 msgid "Memory"
 msgstr "Memoria"
@@ -434,9 +401,6 @@ msgstr "Actualizaciones"
 
 msgid "Check for updates"
 msgstr "Buscar actualizaciones"
-
-msgid "Once a day the app asks GitHub for the latest release, so GitHub sees this computer's IP address. Off: no request is made."
-msgstr "Una vez al día la app pregunta a GitHub por la última versión, así que GitHub ve la dirección IP de este ordenador. Apagado: no se hace ninguna petición."
 
 msgid "Update to {}"
 msgstr "Actualizar a {}"
@@ -521,9 +485,6 @@ msgstr "Iniciar nodo"
 
 msgid "Home"
 msgstr "Inicio"
-
-msgid "Models on the network"
-msgstr "Modelos en la red"
 
 msgid "About"
 msgstr "Acerca de"
@@ -679,48 +640,8 @@ msgid "Not downloaded"
 msgstr "No descargado"
 
 msgctxt "rust"
-msgid "draft only: it does not change the network's model"
-msgstr "solo borrador: no cambia el modelo de la red"
-
-msgctxt "rust"
-msgid "outside the Auto ladder: pick it by hand"
-msgstr "fuera de la escalera de Auto: se elige a mano"
-
-msgctxt "rust"
-msgid "Needs the network"
-msgstr "Necesita la red"
-
-msgctxt "rust"
-msgid "Fits on this PC"
-msgstr "Cabe en este PC"
-
-msgctxt "rust"
 msgid "The last download failed."
 msgstr "La última descarga falló."
-
-msgctxt "rust"
-msgid "Left to download"
-msgstr "Pendiente de bajar"
-
-msgctxt "rust"
-msgid "could not be read"
-msgstr "no se pudo leer"
-
-msgctxt "rust"
-msgid "{}/{} pieces · {} on disk · {} pending ({} %)"
-msgstr "{}/{} piezas · {} en disco · {} pendiente ({} %)"
-
-msgctxt "rust"
-msgid "{} of {} ({} %)"
-msgstr "{} de {} ({} %)"
-
-msgctxt "rust"
-msgid "Download queue"
-msgstr "Cola de descarga"
-
-msgctxt "rust"
-msgid "{}/{} files · {} on disk · {} pending"
-msgstr "{}/{} ficheros · {} en disco · {} pendiente"
 
 msgctxt "rust"
 msgid "Credits given"
@@ -816,23 +737,15 @@ msgstr "{}: {} saturado, atendido por {}"
 
 msgctxt "rust"
 msgid "Peers"
-msgstr "Pares"
+msgstr "Nodos"
 
 msgctxt "rust"
 msgid "Credits"
 msgstr "Créditos"
 
 msgctxt "rust"
-msgid "Model: Auto"
-msgstr "Modelo: Auto"
-
-msgctxt "rust"
 msgid "Model: Auto · {}"
 msgstr "Modelo: Auto · {}"
-
-msgctxt "rust"
-msgid "Model: {}"
-msgstr "Modelo: {}"
 
 msgctxt "rust"
 msgid "Model: {} · served by {}"
@@ -872,7 +785,7 @@ msgstr "Buscando en internet (DHT)…"
 
 msgctxt "rust"
 msgid "No peers connected"
-msgstr "Sin pares conectados"
+msgstr "Ningún nodo conectado"
 
 msgctxt "rust"
 msgid "There is an IAMule node open outside the app: read only."
@@ -1051,10 +964,6 @@ msgid "Key created for {}."
 msgstr "Clave creada para {}."
 
 msgctxt "rust"
-msgid "Total on disk"
-msgstr "En el disco"
-
-msgctxt "rust"
 msgid "System"
 msgstr "Del sistema"
 
@@ -1067,8 +976,8 @@ msgstr[1] "{} peticiones"
 msgctxt "rust"
 msgid "{} peer connected"
 msgid_plural "{} peers connected"
-msgstr[0] "{} par conectado"
-msgstr[1] "{} pares conectados"
+msgstr[0] "{} nodo conectado"
+msgstr[1] "{} nodos conectados"
 
 msgctxt "rust"
 msgid "Connected to {} node (none serves layers)"
@@ -1215,9 +1124,6 @@ msgstr "Reanudar {}"
 msgid "No downloads yet."
 msgstr "Aún no hay descargas."
 
-msgid "On disk"
-msgstr "En disco"
-
 msgid "Nothing sent yet."
 msgstr "Aún no se ha enviado nada."
 
@@ -1235,6 +1141,14 @@ msgstr "Capas que sirve este nodo"
 msgctxt "rust"
 msgid "Layers this node serves ({})"
 msgstr "Capas que sirve este nodo ({})"
+
+msgctxt "rust"
+msgid "Layers this node serves (layers {})"
+msgstr "Capas que sirve este nodo (capas {})"
+
+msgctxt "rust"
+msgid "Layers this node serves (layers {}, from disk)"
+msgstr "Capas que sirve este nodo (capas {}, desde disco)"
 
 msgctxt "rust"
 msgid "Draft model"
@@ -1395,10 +1309,6 @@ msgid "Auto"
 msgstr "Auto"
 
 msgctxt "rust"
-msgid "Auto (picks: {})"
-msgstr "Auto (elige: {})"
-
-msgctxt "rust"
 msgid "Does not fit and the network does not serve it"
 msgstr "No cabe y la red no lo sirve"
 
@@ -1428,18 +1338,6 @@ msgid "Search models"
 msgstr "Buscar modelos"
 
 msgctxt "rust"
-msgid "The network can serve it (offers {} of {})"
-msgstr "La red puede servirlo (ofrece {} de {})"
-
-msgctxt "rust"
-msgid "The network falls short (offers {} of {}): it waits for more nodes"
-msgstr "La red no llega (ofrece {} de {}): la pregunta espera a que se unan más nodos"
-
-msgctxt "rust"
-msgid "The network falls short (offers {} of {}): it runs only here"
-msgstr "La red no llega (ofrece {} de {}): solo funcionará aquí"
-
-msgctxt "rust"
 msgid "{} connected, {} serve layers"
 msgstr "{} conectados, {} sirven capas"
 
@@ -1466,3 +1364,212 @@ msgstr "Clientes de este PC"
 msgctxt "rust"
 msgid "Credits received include what the clients on this PC asked for through this node."
 msgstr "Los créditos recibidos incluyen lo que los clientes de este PC pidieron a través de este nodo."
+
+msgid "Try opening the port again"
+msgstr "Reintentar abrir el puerto"
+
+msgid "How do you want to use IAMule?"
+msgstr "¿Cómo quieres usar IAMule?"
+
+msgid "You can change it later, whenever you want."
+msgstr "Puedes cambiarlo después, cuando quieras."
+
+msgid "Connects to nodes all over the world. Other nodes will see your IP address and the app will try to open a port on your router."
+msgstr "Conecta con nodos de todo el mundo. Otros nodos verán tu dirección IP y la app intentará abrir un puerto en tu router."
+
+msgid "Only talks to the computers on your network. You will need a model downloaded here or on another computer of yours."
+msgstr "Solo habla con los equipos de tu red. Necesitarás un modelo descargado aquí o en otro equipo tuyo."
+
+msgid "Download the recommended model now and share it"
+msgstr "Descargar ya el modelo recomendado y compartirlo"
+
+msgctxt "rust"
+msgid "If it stays like this, open port {} (TCP and UDP) on your router to this PC."
+msgstr "Si sigue igual, abre el puerto {} (TCP y UDP) en tu router hacia este PC."
+
+msgctxt "rust"
+msgid "There is {} IAMule node in sight that cannot be connected to."
+msgid_plural "There are {} IAMule nodes in sight that cannot be connected to."
+msgstr[0] "Hay {} nodo de IAMule a la vista, pero no se puede conectar con él."
+msgstr[1] "Hay {} nodos de IAMule a la vista, pero no se puede conectar con ellos."
+
+msgid "No node serves any model yet."
+msgstr "Ningún nodo sirve todavía ningún modelo."
+
+msgid "On this PC · {}"
+msgstr "En este PC · ocupan {}"
+
+msgid "Only ask over the network"
+msgstr "Solo preguntar por la red"
+
+msgctxt "rust"
+msgid "Downloading it takes {}."
+msgstr "Descargarlo ocupa {}."
+
+msgctxt "rust"
+msgid "Downloading {} · {} % · {} of {}"
+msgstr "Descargando {} · {} % · {} de {}"
+
+msgctxt "rust"
+msgid "IAMule picks the model according to what the network serves."
+msgstr "IAMule elige el modelo según lo que sirva la red."
+
+msgctxt "rust"
+msgid "Neither this PC nor the network can run it"
+msgstr "Ni este PC ni la red pueden"
+
+msgctxt "rust"
+msgid "Nobody is serving it now"
+msgstr "Ahora no lo sirve nadie"
+
+msgctxt "rust"
+msgid "Only the network can run it"
+msgstr "Solo entre la red"
+
+msgctxt "rust"
+msgid "Only this PC can run it"
+msgstr "Solo este PC puede"
+
+msgctxt "rust"
+msgid "Served now by the network"
+msgstr "Ahora lo sirve la red"
+
+msgctxt "rust"
+msgid "Served now by this PC"
+msgstr "Ahora lo sirve este PC"
+
+msgctxt "rust"
+msgid "Served now by this PC and the network"
+msgstr "Ahora lo sirven este PC y la red"
+
+msgctxt "rust"
+msgid "The network covers it all. Asking over the network needs only {}. Downloading it whole takes {} and you help serve it."
+msgstr "La red lo cubre entero. Para preguntarle por la red solo hacen falta {}. Descargarlo entero ocupa {} y ayudas a servirlo."
+
+msgctxt "rust"
+msgid "The network serves {} of {} layers of {}: the rest are still missing."
+msgstr "La red sirve {} de {} capas de {}: faltan las demás."
+
+msgctxt "rust"
+msgid "This PC and the network can run it"
+msgstr "Lo puede este PC y la red"
+
+msgctxt "rust"
+msgid "This PC cannot run it, but the network covers it all. Asking over the network needs {}."
+msgstr "Este PC no puede con él, pero la red lo cubre entero. Para preguntarle por la red hacen falta {}."
+
+msgctxt "rust"
+msgid "in use"
+msgstr "en uso"
+
+msgctxt "rust"
+msgid "Reasoning {}"
+msgstr "Razonamiento {}"
+
+msgctxt "rust"
+msgid "Code {}"
+msgstr "Código {}"
+
+msgctxt "rust"
+msgid "Agents {}"
+msgstr "Agentes {}"
+
+msgctxt "rust"
+msgid "no data"
+msgstr "sin datos"
+
+msgctxt "rust"
+msgid "only a part"
+msgstr "solo una parte"
+
+msgctxt "rust"
+msgid "only a part: layers {}"
+msgstr "solo una parte: capas {}"
+
+msgctxt "rust"
+msgid "{} is not on this PC"
+msgstr "{} no está en este PC"
+
+msgid "Check now"
+msgstr "Buscar ahora"
+
+msgid "Once a day the app asks GitHub for the latest release, so GitHub sees this computer's IP address. Off: it only asks when you press Check now."
+msgstr "Una vez al día la app pregunta a GitHub por la última versión, así que GitHub ve la dirección IP de este equipo. Apagado: solo pregunta cuando pulsas Buscar ahora."
+
+msgctxt "rust"
+msgid "Could not check for updates: GitHub did not answer."
+msgstr "No se ha podido buscar actualizaciones: GitHub no ha respondido."
+
+msgid "Which one depends on this PC's memory and on the network; it can take many GB, up to 70 % of the free disk space. It also allows downloading the GPU libraries. You can follow it in Downloads."
+msgstr "Cuál depende de la memoria de este PC y de la red; puede ocupar muchos GB, hasta el 70 % del espacio libre en disco. También permite descargar las librerías de GPU. Puedes seguirlo en Descargas."
+
+msgctxt "rust"
+msgid "The network does not have all the layers of the model right now"
+msgstr "Ahora la red no tiene todas las capas del modelo"
+
+msgctxt "rust"
+msgid "This PC is missing a part of the model that it needs to ask. Choose the model in the selector to download it."
+msgstr "A este PC le falta una parte del modelo para poder preguntar. Elige el modelo en el selector para descargarla."
+
+msgctxt "rust"
+msgid "a download is running"
+msgstr "hay una descarga en curso"
+
+msgid "Download of {}"
+msgstr "Descarga de {}"
+
+msgctxt "rust"
+msgid "A firewall may be blocking IAMule."
+msgstr "Puede que un cortafuegos esté bloqueando IAMule."
+
+msgctxt "rust"
+msgid "Checking whether others can connect to you now…"
+msgstr "Comprobando si ya se puede conectar contigo…"
+
+msgctxt "rust"
+msgid "Port open: others can connect to you now."
+msgstr "Puerto abierto: ya pueden conectar contigo."
+
+msgctxt "rust"
+msgid "The port could not be opened."
+msgstr "No se ha podido abrir el puerto."
+
+msgctxt "rust"
+msgid "The router did not answer: it may have UPnP off, or the firewall may be blocking IAMule."
+msgstr "El router no ha contestado: puede tener UPnP apagado o el cortafuegos estar bloqueando IAMule."
+
+msgctxt "rust"
+msgid "The router is not on the internet itself (another router or your provider is in between), so it cannot open the port."
+msgstr "El router no está en internet (hay otro router o tu proveedor en medio), así que no puede abrir el puerto."
+
+msgctxt "rust"
+msgid "The router opened the port, but connections still do not get in: the firewall may be blocking IAMule."
+msgstr "El router ha abierto el puerto, pero las conexiones siguen sin entrar: puede que el cortafuegos esté bloqueando IAMule."
+
+msgctxt "rust"
+msgid "This PC does not accept connections from the internet: it only connects with nodes that do."
+msgstr "Este PC no acepta conexiones desde internet: solo conecta con los nodos que sí."
+
+msgctxt "rust"
+msgid "Windows Firewall may be blocking IAMule."
+msgstr "Puede que el Firewall de Windows esté bloqueando IAMule."
+
+msgctxt "rust"
+msgid "{} to {}"
+msgstr "{} a {}"
+
+msgctxt "rust"
+msgid "{}: {} of {}"
+msgstr "{}: {} de {}"
+
+msgctxt "rust"
+msgid "{}: {} of {} · downloading layers {}"
+msgstr "{}: {} de {} · bajando las capas {}"
+
+msgctxt "rust"
+msgid "{} of {} · downloading layers {}"
+msgstr "{} de {} · bajando las capas {}"
+
+msgctxt "rust"
+msgid "Ready: you have layers {}"
+msgstr "Listo: tienes las capas {}"

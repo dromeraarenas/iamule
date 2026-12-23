@@ -93,6 +93,9 @@ pub enum By {
 pub struct Why {
     pub purpose: Purpose,
     pub detail: String,
+    /// A download of the client part only: kept in the row, so that resuming it after a
+    /// restart does not fetch the whole model.
+    pub client_only: bool,
 }
 
 impl Why {
@@ -100,6 +103,7 @@ impl Why {
         Self {
             purpose,
             detail: detail.into(),
+            client_only: false,
         }
     }
 
@@ -210,6 +214,9 @@ pub struct Row {
     pub peer_fallbacks: u32,
     /// Filled by the API only.
     pub resume: Option<String>,
+    /// See [`Why::client_only`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_only: bool,
     /// Unix seconds.
     pub started: u64,
     pub updated: u64,
@@ -422,6 +429,7 @@ impl Inner {
             peers: Vec::new(),
             peer_fallbacks: 0,
             resume: None,
+            client_only: why.client_only,
             started: now,
             updated: now,
         }

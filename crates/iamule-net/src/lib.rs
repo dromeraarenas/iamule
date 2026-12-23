@@ -39,16 +39,19 @@ pub use chat::{
     CHAT_PROTOCOL, ChatChunk, ChatErrorKind, ChatMessage, ChatReply, ChatRequest, FinishReason,
 };
 pub use experts::{EXPERTS_PROTOCOL, ExpertRequest, ExpertResponse};
-pub use gateway::{GATEWAY_PROTOCOL, GatewayPeer, GatewayRequest, GatewayResponse};
+pub use gateway::{
+    GATEWAY_PROTOCOL, GATEWAY_WOULD_PROTOCOL, GatewayPeer, GatewayRequest, GatewayResponse,
+};
 pub use holdings::{
-    HOLDINGS_PROTOCOL, Holdings, MAX_DISK_TRAMOS, NO_DISK_MICROS, OFFER_UNIT, Tramo,
+    HOLDINGS_PROTOCOL, HOLDINGS_WOULD_PROTOCOL, Holdings, MAX_DISK_TRAMOS, NO_DISK_MICROS,
+    OFFER_UNIT, Tramo,
 };
 pub use identity::load_or_create as load_or_create_identity;
 pub use ledger::{Account, Ledger, Refused};
 pub use libp2p::identity::Keypair;
 pub use libp2p::multiaddr::Protocol;
 pub use libp2p::{Multiaddr, PeerId};
-pub use nat::{AminoState, Reachability};
+pub use nat::{AminoState, Reachability, UpnpFailure};
 pub use pieces::{
     MAX_PIECE_CHUNK, PIECE_NOT_STORED, PIECES_BUSY, PIECES_PROTOCOL, PieceRequest, PieceResponse,
     is_pieces_busy,
@@ -644,7 +647,11 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
                         .with_max_concurrent_streams(MAX_PIECES_STREAMS),
                 )),
                 holdings: DirectOnly::new(request_response::Behaviour::new(
-                    [(HOLDINGS_PROTOCOL, ProtocolSupport::Full)],
+                    // The first both ends know is the one spoken.
+                    [
+                        (HOLDINGS_WOULD_PROTOCOL, ProtocolSupport::Full),
+                        (HOLDINGS_PROTOCOL, ProtocolSupport::Full),
+                    ],
                     request_response::Config::default()
                         .with_request_timeout(HOLDINGS_REQUEST_TIMEOUT)
                         .with_max_concurrent_streams(MAX_HOLDINGS_STREAMS),
@@ -653,14 +660,15 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
                 // A node that does not serve it does not offer it: a client
                 // only asks a node that does.
                 gateway: DirectOnly::new(request_response::Behaviour::new(
-                    [(
-                        GATEWAY_PROTOCOL,
-                        if config.gateway == Gateway::Serve {
+                    // The first both ends know is the one spoken.
+                    [GATEWAY_WOULD_PROTOCOL, GATEWAY_PROTOCOL].map(|protocol| {
+                        let support = if config.gateway == Gateway::Serve {
                             ProtocolSupport::Full
                         } else {
                             ProtocolSupport::Outbound
-                        },
-                    )],
+                        };
+                        (protocol, support)
+                    }),
                     request_response::Config::default()
                         .with_request_timeout(STAGE_REQUEST_TIMEOUT)
                         .with_max_concurrent_streams(MAX_GATEWAY_STREAMS),
@@ -1831,9 +1839,10 @@ impl EventLoop {
 
     fn on_upnp_event(&mut self, event: upnp::Event) {
         match event {
-            upnp::Event::NewExternalAddr { external_addr, .. } => {
-                self.update_reachability(|r| r.upnp = Some(external_addr))
-            }
+            upnp::Event::NewExternalAddr { external_addr, .. } => self.update_reachability(|r| {
+                r.upnp = Some(external_addr);
+                r.upnp_failed = None;
+            }),
             upnp::Event::ExpiredExternalAddr { external_addr, .. } => {
                 self.update_reachability(|r| {
                     if r.upnp.as_ref() == Some(&external_addr) {
@@ -1841,9 +1850,13 @@ impl EventLoop {
                     }
                 })
             }
-            upnp::Event::GatewayNotFound => tracing::info!("UPnP: no router answered"),
+            upnp::Event::GatewayNotFound => {
+                tracing::info!("UPnP: no router answered");
+                self.update_reachability(|r| r.upnp_failed = Some(UpnpFailure::NoRouter));
+            }
             upnp::Event::NonRoutableGateway => {
-                tracing::info!("UPnP: the router is not on the internet itself")
+                tracing::info!("UPnP: the router is not on the internet itself");
+                self.update_reachability(|r| r.upnp_failed = Some(UpnpFailure::NotOnInternet));
             }
         }
     }

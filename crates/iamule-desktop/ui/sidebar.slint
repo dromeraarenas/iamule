@@ -1,7 +1,7 @@
 import { Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
-export enum Page { home, network, models, downloads, credits, settings, about }
+export enum Page { home, network, downloads, credits, settings, about }
 
 // The label that appears beside a sidebar element while the pointer is over it; the user
 // places it (x: parent.width + 6px). It is drawn by whoever declares it, so the Sidebar
@@ -485,14 +485,6 @@ export component Sidebar inherits Rectangle {
             active: root.page == Page.network;
             clicked => {
                 root.page = Page.network;
-            }
-        }
-        NavButton {
-            icon: @image-url("icons/models.svg");
-            label: @tr("Models on the network");
-            active: root.page == Page.models;
-            clicked => {
-                root.page = Page.models;
             }
         }
         NavButton {

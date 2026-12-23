@@ -254,6 +254,11 @@ impl Ladder {
         }
     }
 
+    /// The rung of `id`, if it is on the ladder.
+    pub fn rung_of_id(&self, id: ModelId) -> Option<usize> {
+        self.rungs.iter().position(|r| r.id == id)
+    }
+
     /// The rung announced by the model `name`, if it is on the ladder.
     pub fn rung_of(&self, name: &str) -> Option<usize> {
         self.rungs.iter().position(|r| r.name == name)

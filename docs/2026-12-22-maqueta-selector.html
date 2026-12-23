@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><title>IAMule · maqueta del selector y Descargas</title>
+<style>
+body{margin:0;background:#0c0e12;color:#e6e8ee;font:14px system-ui,sans-serif;padding:24px}
+h1{font-size:20px}h2{font-size:15px;margin:32px 0 8px;color:#cfe0ff}
+.note{color:#8b90a0;max-width:760px;margin:0 0 10px}
+.win{background:#111318;border:1px solid #2a2e38;border-radius:12px;padding:20px;max-width:760px}
+.pick{background:#1a1d24;border:1px solid #2a2e38;border-radius:8px;padding:8px;max-width:480px}
+.row{display:flex;align-items:center;gap:12px;padding:8px 10px;border-radius:6px}
+.row:hover{background:#1f232c}.row.sel{outline:1px solid #4f8cff}.row.no{opacity:.55}
+.bar{width:5px;height:28px;border-radius:3px;background:#4ade80}.no .bar{background:#fb7185}
+.name{flex:1}.sub{color:#8b90a0;font-size:12px}
+.ic{display:flex;gap:6px;min-width:52px;justify-content:flex-end}
+.ic svg{width:20px;height:20px;fill:none;stroke:#cfe0ff;stroke-width:1.7}
+.no .ic svg{stroke:#fb7185}
+.btn{background:#1a1d24;border:1px solid #2a2e38;border-radius:6px;color:#e6e8ee;padding:8px 14px}
+.btn.p{background:#4f8cff;color:#0b1220;border-color:#4f8cff;font-weight:700}
+.track{height:6px;background:#2a2e38;border-radius:3px;overflow:hidden;margin-top:6px}
+.track i{display:block;height:100%;background:#4f8cff}
+.dlg{max-width:440px;background:#1a1d24;border:1px solid #2a2e38;border-radius:12px;padding:18px}
+.legend{display:flex;gap:20px;color:#8b90a0;font-size:12px;margin-top:8px;flex-wrap:wrap}
+.legend span{display:flex;align-items:center;gap:6px}.legend svg{width:16px;height:16px;fill:none;stroke:#cfe0ff;stroke-width:1.7}
+</style></head><body>
+<svg style="display:none">
+<symbol id="pc" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8 20h8M12 16v4"/></symbol>
+<symbol id="net" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></symbol>
+<symbol id="x" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M6 6l12 12"/></symbol>
+</svg>
+<h1>Maqueta: datos inventados, solo para ver la forma</h1>
+
+<h2>1. Selector de modelo en el chat</h2>
+<div class="win">
+<b style="font-size:22px">Chat</b>
+<p class="sub">Cerrado: lo elegido, con dónde se está sirviendo ahora</p>
+<div class="pick" style="margin-bottom:14px"><div class="row"><div class="bar"></div><div class="name">Auto · Qwen3 4B</div><div class="ic" title="Ahora lo sirve la red"><svg><use href="#net"/></svg></div><span class="sub">▾</span></div></div>
+<p class="sub">Abierto: las opciones</p>
+<div class="pick">
+<div class="row sel"><div class="bar"></div><div class="name">Auto<div class="sub">ahora: Qwen3 4B</div></div><div class="ic"></div></div>
+<div class="row" title="Lo puede este PC y la red"><div class="bar"></div><div class="name">Qwen3 4B</div><div class="ic"><svg><use href="#pc"/></svg><svg><use href="#net"/></svg></div></div>
+<div class="row" title="Solo este PC"><div class="bar"></div><div class="name">Qwen3.5 2B</div><div class="ic"><svg><use href="#pc"/></svg></div></div>
+<div class="row" title="Solo entre la red"><div class="bar"></div><div class="name">Qwen3 30B</div><div class="ic"><svg><use href="#net"/></svg></div></div>
+<div class="row no" title="Ni este PC ni la red pueden"><div class="bar"></div><div class="name">GLM 4.5 Air</div><div class="ic"><svg><use href="#x"/></svg></div></div>
+</div>
+<div class="legend"><span><svg><use href="#pc"/></svg>este PC</span><span><svg><use href="#net"/></svg>la red</span><span><svg><use href="#x"/></svg>ninguno</span></div>
+</div>
+
+<h2>2. Eliges uno que no tienes descargado</h2>
+<div class="dlg"><b>Qwen3 30B no está en este PC</b><p class="sub">La red lo cubre entero. Para preguntarle por la red solo hace falta una parte pequeña (0,9 GB). Descargarlo entero ocupa 18,6 GB y ayudas a servirlo.</p>
+<div style="display:flex;gap:8px;flex-wrap:wrap"><span class="btn p">Descargar</span><span class="btn">Solo preguntar por la red</span><span class="btn">Cancelar</span></div></div>
+
+<h2>3. Mientras baja, en el propio chat</h2>
+<div class="win"><div class="sub">Descargando Qwen3 4B · 43 % · 1,1 de 2,5 GB</div><div class="track"><i style="width:43%"></i></div></div>
+
+<h2>4. Una sola pantalla: Descargas</h2>
+<p class="note">Desaparece «Modelos en la red». Los votos y el reparto pasan a «Red».</p>
+<div class="win"><b style="font-size:22px">Descargas</b>
+<p class="sub">Bajando</p>
+<div class="row" style="background:#1a1d24"><div class="name">Qwen3 4B<div class="track"><i style="width:43%"></i></div></div><div class="sub">43 %</div><span class="btn">Parar</span></div>
+<p class="sub">En este PC · ocupan 4,1 GB</p>
+<div class="row" style="background:#1a1d24;margin-bottom:6px"><div class="name">Qwen3.5 2B</div><div class="sub">1,6 GB</div><span class="btn">Borrar</span></div>
+<div class="row" style="background:#1a1d24"><div class="name">Qwen3 4B<div class="sub">una parte: capas 1 a 12</div></div><div class="sub">2,5 GB</div><span class="btn">Borrar</span></div>
+</div>
+</body></html>

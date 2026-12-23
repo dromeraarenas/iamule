@@ -55,6 +55,8 @@ copy /y packaging\windows\install.ps1 dist\install.ps1 >nul
 if errorlevel 1 exit /b 1
 copy /y packaging\windows\uninstall.ps1 dist\uninstall.ps1 >nul
 if errorlevel 1 exit /b 1
+copy /y packaging\windows\firewall.ps1 dist\firewall.ps1 >nul
+if errorlevel 1 exit /b 1
 
 for /f %%v in ('powershell -NoProfile -Command "(Select-String -Path Cargo.toml -Pattern '^version = ')[0].Line -replace '[^0-9.]',''"') do set "VERSION=%%v"
 if not defined VERSION (
@@ -63,10 +65,13 @@ if not defined VERSION (
 )
 set "ZIP=dist\iamule-%VERSION%-windows-x64.zip"
 rem bsdtar: Compress-Archive is far too slow with ~900 MB of DLLs.
-tar.exe -a -c -f "%ZIP%" -C dist iamule.exe iamule-app.exe iamule-cuda12.exe install.cmd install.ps1 uninstall.ps1 cuda ggml
+tar.exe -a -c -f "%ZIP%" -C dist iamule.exe iamule-app.exe iamule-cuda12.exe install.cmd install.ps1 uninstall.ps1 firewall.ps1 cuda ggml
 if errorlevel 1 exit /b 1
-rem SHA256SUMS: one line per zip, as sha256sum prints it ("<hash>  <name>"), in LF.
-powershell -NoProfile -Command "$lines = Get-ChildItem dist\*.zip | ForEach-Object { '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name }; [IO.File]::WriteAllText('dist\SHA256SUMS', (($lines -join [char]10) + [char]10), [Text.UTF8Encoding]::new($false))"
+rem The "Next, Next" installer of the same files (skipped, with a warning, without Inno Setup).
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1 -Version %VERSION% -Arch x64
+if errorlevel 1 exit /b 1
+rem SHA256SUMS: one line per zip and setup.exe, as sha256sum prints it ("<hash>  <name>"), in LF.
+powershell -NoProfile -Command "$lines = Get-ChildItem dist\*.zip, dist\*-setup.exe | ForEach-Object { '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name }; [IO.File]::WriteAllText('dist\SHA256SUMS', (($lines -join [char]10) + [char]10), [Text.UTF8Encoding]::new($false))"
 if errorlevel 1 exit /b 1
 for /f %%i in ('powershell -NoProfile -Command "(Get-Item '%ZIP%').Length"') do echo Size: %%i bytes
 echo Ready: %ZIP%

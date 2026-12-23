@@ -11,21 +11,21 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iamule_control::{
-    ControlError, Governance, MODEL_FILE, Mode, Owner, PANEL_ORIGIN, Supervisor, api_addr, beside,
-    config_dir, default_identity, read_selected, read_status_json, status_json_file, write_atomic,
-    write_switch,
+    ControlError, DOWNLOAD_FILE, Governance, MODEL_FILE, Mode, Owner, PANEL_ORIGIN, Supervisor,
+    UPGRADE_FILE, api_addr, beside, config_dir, default_identity, read_saved_download,
+    read_selected, read_status_json, status_json_file, write_atomic, write_switch,
 };
 use iamule_desktop::agent_config;
 use iamule_desktop::agents::{Agent, AgentsReply, Entry};
-use iamule_desktop::bridge::Models;
+use iamule_desktop::bridge::{Models, set_order_notice};
 use iamule_desktop::chat::{self, Event, Request};
 use iamule_desktop::chats::{ChatStore, Source};
 use iamule_desktop::client::{self, Fetch, Order};
-use iamule_desktop::connection::{Connection, NodeFacts, connection};
+use iamule_desktop::connection::{Connection, NodeFacts, Reach, connection, reach_notice};
 use iamule_desktop::control::{
     HARDWARE_FILE, LANGUAGE_FILE, SEARCH_FILE, SEARXNG_FILE, Switch, THEME_FILE, TRAY_FILE,
     control_view, node_exe, page_named, parse_args, read_on, read_searxng, read_theme, read_tray,
-    starts_on_open, switch_internet,
+    shows_welcome, starts_on_open, switch_internet,
 };
 use iamule_desktop::cuda::{self, Cuda};
 use iamule_desktop::downloads::Downloads;
@@ -36,18 +36,20 @@ use iamule_desktop::library::Library;
 use iamule_desktop::search::{self, Engine};
 use iamule_desktop::session::ChatSession;
 use iamule_desktop::settings::{
-    FolderError, clean_searxng, folder_locked, folder_notice, language_options, left_behind_notice,
-    memory_notice, models_folders, read_language, read_memory_shares, restart_notice,
-    save_memory_shares, save_models_folders, shares_fixed, switch_download, switch_share,
-    with_folder_added, with_folder_raised, with_folder_removed, write_language, write_theme,
+    FolderError, UPGRADE_ASKED_FILE, clean_searxng, folder_locked, folder_notice, language_options,
+    left_behind_notice, memory_notice, models_folders, read_declined, read_language,
+    read_memory_shares, restart_notice, save_memory_shares, save_models_folders, shares_fixed,
+    switch_download, switch_share, upgrade_question, with_folder_added, with_folder_raised,
+    with_folder_removed, write_declined, write_language, write_theme,
 };
 use iamule_desktop::status::Status;
 use iamule_desktop::update::{
-    CHECKED_FILE, Checked, UPDATES_FILE, due, failure_text, notes_summary, offered, open_page,
-    read_checked, result_text, status_text, step_text, write_checked,
+    ASKED_FILE, CHECKED_FILE, Checked, UPDATES_FILE, check_failed_text, due, failure_text,
+    notes_summary, offered, open_page, read_asked, read_checked, result_text, status_text,
+    step_text, to_ask, write_asked, write_checked,
 };
 use iamule_desktop::view;
-use iamule_desktop::{AppWindow, Page, Tray};
+use iamule_desktop::{AppWindow, ChatModelState, Page, Tray};
 use iamule_update::{InstallerOptions, Release, Step, Version, release_page};
 use slint::{
     CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
@@ -276,6 +278,10 @@ fn read_agents(agent: &ureq::Agent, api_http: &str) -> Option<(AgentsReply, Vec<
     ))
 }
 
+/// The model asked about, and what the chat had before it was picked in the selector;
+/// `None` if the question came up on its own.
+type Asking = (String, Option<Option<String>>);
+
 /// What the interface thread shares between its callbacks.
 struct State {
     supervisor: RefCell<Supervisor>,
@@ -297,6 +303,12 @@ struct State {
     /// The model the chat last ordered what it needs for (see `prepare_chat_model`), so a
     /// reopened or restarted chat, which never went through the selector, does it once.
     chat_picked: RefCell<Option<String>>,
+    /// The model whose download is being asked about, and what the chat had before it.
+    asking: RefCell<Option<Asking>>,
+    /// What the last poll said is being transferred.
+    downloads: RefCell<Option<Downloads>>,
+    /// The model whose question the person answered: not asked again on its own.
+    answered: RefCell<Option<String>>,
     /// An agent just created: selected as soon as the list has it.
     wanted: RefCell<Option<String>>,
     /// The open chat and the answer being written into it.
@@ -307,6 +319,12 @@ struct State {
     switch_pending: Cell<bool>,
     /// When the node's status file was first seen fresh; `None` while there is none.
     node_seen: Cell<Option<Instant>>,
+    /// What the node's status file said of its links, the last time it was read.
+    node_facts: Cell<Option<NodeFacts>>,
+    /// The person asked to try opening the port again, with this node.
+    port_tried: Cell<bool>,
+    /// Since when the banner says the try worked.
+    port_open_since: Cell<Option<Instant>>,
     /// The tray icon, if any.
     tray: RefCell<Option<Tray>>,
     /// Whether the chat tells the model about this PC, and what this PC is.
@@ -319,6 +337,12 @@ struct State {
     /// Whether the app may ask GitHub for updates, and what it said last.
     updates: Cell<bool>,
     checked: Cell<Option<Checked>>,
+    /// The check running was asked for by hand, and one was at some point in this run
+    /// (what it found is offered even with the switch off).
+    check_by_hand: Cell<bool>,
+    checked_by_hand: Cell<bool>,
+    /// The version already answered about, not to ask again on its own.
+    update_answered: Cell<Option<Version>>,
     /// A question to GitHub in flight.
     checking: Cell<bool>,
     /// The release being downloaded and verified, if any.
@@ -339,6 +363,8 @@ struct State {
     update_failed: Cell<bool>,
     /// The summary of the notes of the release GitHub gave last (kept in memory only).
     release_notes: RefCell<String>,
+    /// The bigger model the window is asking about, by id.
+    upgrade_asked: RefCell<Option<String>>,
 }
 
 fn unix_now() -> Duration {
@@ -360,11 +386,17 @@ impl State {
             library: RefCell::new(None),
             choose_when_ready: RefCell::new(None),
             chat_picked: RefCell::new(None),
+            asking: RefCell::new(None),
+            downloads: RefCell::default(),
+            answered: RefCell::default(),
             wanted: RefCell::new(None),
             session: RefCell::new(session),
             cancel: RefCell::default(),
             switch_pending: Cell::new(false),
             node_seen: Cell::new(None),
+            node_facts: Cell::new(None),
+            port_tried: Cell::new(false),
+            port_open_since: Cell::default(),
             tray: RefCell::new(None),
             tell_hardware: Cell::new(false),
             search: Cell::new(false),
@@ -372,6 +404,9 @@ impl State {
             this_pc: OnceCell::new(),
             updates: Cell::new(false),
             checked: Cell::new(None),
+            check_by_hand: Cell::new(false),
+            checked_by_hand: Cell::new(false),
+            update_answered: Cell::new(None),
             checking: Cell::new(false),
             updating: Cell::new(None),
             hint_asked: Cell::new(None),
@@ -381,6 +416,7 @@ impl State {
             cuda_resume: Cell::new(false),
             update_failed: Cell::new(false),
             release_notes: RefCell::default(),
+            upgrade_asked: RefCell::default(),
         }
     }
 
@@ -400,6 +436,25 @@ impl State {
         if hint.is_some() {
             self.hint_asked.set(hint);
         }
+        self.ask_github(tx);
+    }
+
+    /// The person pressed "Check now": no daily limit, whatever the switch says. A check
+    /// already running answers for it.
+    fn check_now(&self, tx: &mpsc::Sender<FromApi>) {
+        if self.updating.get().is_some() {
+            return;
+        }
+        self.check_by_hand.set(true);
+        self.checked_by_hand.set(true);
+        self.update_notice.borrow_mut().clear();
+        self.update_failed.set(false);
+        if !self.checking.get() {
+            self.ask_github(tx);
+        }
+    }
+
+    fn ask_github(&self, tx: &mpsc::Sender<FromApi>) {
         self.checking.set(true);
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -408,10 +463,21 @@ impl State {
         });
     }
 
+    /// The person answered the offer of `version`: it is not asked again by itself.
+    fn remember_update_answer(&self, version: Version, file: &Path) {
+        self.update_answered.set(Some(version));
+        let _ = write_asked(file, version);
+    }
+
     /// GitHub answered (or not). With no answer nothing is saved: it is asked again at
     /// the next start, a day later, or sooner if a node announces a newer version.
     fn on_latest(&self, release: Option<Release>, file: &Path) {
         self.checking.set(false);
+        // With a release found, the usual line says it.
+        if self.check_by_hand.get() && release.is_none() {
+            *self.update_notice.borrow_mut() = check_failed_text();
+            self.update_failed.set(true);
+        }
         let now = unix_now().as_secs();
         let checked = match release {
             Some(release) => {
@@ -431,17 +497,24 @@ impl State {
         self.checked.set(Some(checked));
     }
 
+    /// The release to offer: what GitHub last said, unless updates are off and nobody
+    /// asked by hand.
+    fn offer(&self) -> Option<Version> {
+        offered(self.checked.get()).filter(|_| self.updates.get() || self.checked_by_hand.get())
+    }
+
     /// Writes into the window the update switch, the release offered and its line.
     fn show_update(&self, window: &AppWindow) {
         let enabled = self.updates.get();
         window.set_check_updates(enabled);
-        let offered = offered(self.checked.get()).filter(|_| enabled);
+        let offered = self.offer();
+        window.set_update_checking(self.checking.get());
         let shown = self.updating.get().or(offered);
         window.set_update_version(shown.map(|v| v.to_string()).unwrap_or_default().into());
         window.set_update_busy(self.updating.get().is_some());
         let notice = self.update_notice.borrow();
         let line = if notice.is_empty() {
-            status_text(enabled, self.checked.get())
+            status_text(enabled || self.checked_by_hand.get(), self.checked.get())
         } else {
             notice.clone()
         };
@@ -608,25 +681,83 @@ impl State {
         restart_notice(&result)
     }
 
-    /// The id of the open chat's fixed model while it is not ready to answer.
+    /// The person answered the question about a model that is not on this PC: 1 download it,
+    /// 2 only ask it over the network, anything else leave the chat as it was.
+    fn answer_download(&self, answer: i32, orders: &mpsc::Sender<Order>) {
+        let Some((id, previous)) = self.asking.borrow_mut().take() else {
+            return;
+        };
+        *self.answered.borrow_mut() = matches!(answer, 1 | 2).then(|| id.clone());
+        match answer {
+            1 => {
+                *self.choose_when_ready.borrow_mut() = Some(id.clone());
+                let _ = orders.send(Order::Download(id));
+            }
+            2 => {
+                // Asked over the network as it is: the node is not told to choose it.
+                *self.choose_when_ready.borrow_mut() = None;
+                let _ = orders.send(Order::DownloadClient(id));
+            }
+            _ => match previous {
+                Some(previous) => {
+                    // The system message names the model: that of the one the chat goes back to.
+                    let system = self.system_for(previous.as_deref());
+                    let mut session = self.session.borrow_mut();
+                    session.set_system(system);
+                    session.set_model(previous);
+                    drop(session);
+                    self.forget_chat_orders();
+                }
+                // Asked on its own (sending, the poll): the chat keeps its model.
+                None => {
+                    self.session.borrow_mut().cancel_waiting();
+                    *self.choose_when_ready.borrow_mut() = None;
+                }
+            },
+        }
+    }
+
+    /// The model the open chat has to wait for: its fixed one while it is not ready, or
+    /// what Auto picks while this PC lacks what asking it takes.
     fn chat_waits(&self) -> Option<String> {
         let session = self.session.borrow();
-        let id = session.open().model.as_deref()?;
-        (!view::chat_model_ready(self.library.borrow().as_ref(), id)).then(|| id.to_string())
+        let library = self.library.borrow();
+        match session.open().model.as_deref() {
+            Some(id) => (!view::chat_model_ready(library.as_ref(), id)).then(|| id.to_string()),
+            None => view::auto_wait(library.as_ref(), self.status.borrow().as_ref(), || {
+                self.supervisor.borrow().download()
+            }),
+        }
     }
 
     /// Orders what the chat needs of `id` (see `view::chat_model_step`): the download, the
     /// node's choice now or once it is downloaded, or a warning for a model that cannot be had.
     fn prepare_chat_model(&self, id: &str, orders: &mpsc::Sender<Order>) {
+        // Auto does not ask about a model the node is bringing: looked at again next poll.
+        if self.session.borrow().open().model.is_none()
+            && view::chat_model_step(self.library.borrow().as_ref(), id) == view::ChatModelStep::Ask
+            && view::node_fetching(
+                self.status.borrow().as_ref(),
+                self.downloads.borrow().as_ref(),
+                id,
+            )
+        {
+            *self.chat_picked.borrow_mut() = None;
+            return;
+        }
         *self.chat_picked.borrow_mut() = Some(id.to_string());
         let library = self.library.borrow();
         let step = view::chat_model_step(library.as_ref(), id);
         let waits = !view::chat_model_ready(library.as_ref(), id);
         drop(library);
         let later = match step {
-            view::ChatModelStep::Download => {
-                let _ = orders.send(Order::Download(id.to_string()));
-                true
+            view::ChatModelStep::Ask if self.answered.borrow().as_deref() == Some(id) => false,
+            view::ChatModelStep::Ask => {
+                let mut asking = self.asking.borrow_mut();
+                if asking.as_ref().is_none_or(|(asked, _)| asked != id) {
+                    *asking = Some((id.to_string(), None));
+                }
+                false
             }
             view::ChatModelStep::Choose => {
                 let _ = orders.send(Order::Choose(id.to_string()));
@@ -644,6 +775,8 @@ impl State {
 
     /// Another chat is open: what the last one ordered for its model is not this one's to do.
     fn forget_chat_orders(&self) {
+        *self.asking.borrow_mut() = None;
+        *self.answered.borrow_mut() = None;
         *self.choose_when_ready.borrow_mut() = None;
         *self.chat_picked.borrow_mut() = None;
     }
@@ -655,13 +788,25 @@ impl State {
         let restore = self.session.borrow_mut().take_discarded();
         window.set_chat_restore(restore.unwrap_or_default().into());
         let session = self.session.borrow();
+        let library = self.library.borrow();
         models.show_chat(
             window,
             &session,
             self.status.borrow().as_ref(),
-            self.library.borrow().as_ref(),
+            library.as_ref(),
             now,
         );
+        // The question stands while its chat is open and the model still needs it.
+        let question = (self.asking.borrow().as_ref())
+            .filter(|(id, _)| {
+                session
+                    .open()
+                    .model
+                    .as_ref()
+                    .is_none_or(|fixed| fixed == id)
+            })
+            .and_then(|(id, _)| view::download_question(library.as_ref(), id));
+        models.show_question(window, question);
     }
 
     /// The session changed: if no answer counts any more the thread that may still be
@@ -800,6 +945,23 @@ impl State {
         self.record(result);
     }
 
+    /// The first run's answers: saved, and the node started in the mode chosen. `false`
+    /// if they could not be saved, and the question stays.
+    fn first_choice(&self, internet: bool, download: bool, no_start: bool) -> bool {
+        let mode = if internet {
+            Mode::Internet
+        } else {
+            Mode::Local
+        };
+        let saved = self.supervisor.borrow_mut().first_choice(mode, download);
+        let ok = saved.is_ok();
+        self.record(saved);
+        if ok && !no_start {
+            self.start(false);
+        }
+        ok
+    }
+
     /// The step of the connection, from the node's status file.
     fn connection_step(&self, governance: Governance) -> Connection {
         // A stopped node leaves its file behind (with our token): it must not count, nor
@@ -815,7 +977,7 @@ impl State {
                     .map(|status| NodeFacts::from_json(&status))
             })
             .flatten()
-            // The same figure as the "Pares" row, not the file's list of links.
+            // The same figure as the "Nodos" row, not the file's list of links.
             .map(|facts| {
                 let api = self.status.borrow();
                 facts.counting(
@@ -823,6 +985,7 @@ impl State {
                         .map(|status| (status.nodes.connected_count(), status.nodes.peers.len())),
                 )
             });
+        self.node_facts.set(facts);
         if facts.is_none() {
             self.node_seen.set(None);
         } else if self.node_seen.get().is_none() {
@@ -850,9 +1013,83 @@ impl State {
         let step = self.connection_step(governance);
         window.set_connection(step.text().into());
         window.set_connecting(step.in_progress());
+        // A stopped node or Local mode ends the try.
+        if governance == Governance::Stopped || !window.get_internet() {
+            self.port_tried.set(false);
+        }
+        let reach = reach_notice(
+            window.get_internet(),
+            self.node_facts.get(),
+            self.port_tried.get(),
+        );
+        let mut since = self.port_open_since.get();
+        let reach = reach.fade(&mut since, Instant::now());
+        self.port_open_since.set(since);
+        // Said long enough: the try is over.
+        if reach == Reach::Quiet && since.is_some() {
+            self.port_tried.set(false);
+        }
+        window.set_reach_notice(reach.text().into());
+        window.set_reach_checking(reach == Reach::Checking);
+        window.set_reach_open(reach == Reach::Open);
+        self.show_upgrade(window, governance);
         if !self.api_up.get() || self.agents.borrow().is_none() {
             window.set_require_key_known(false);
         }
+    }
+
+    /// The bigger model to ask about now: only of a node this app started, which is
+    /// the one that waits for the answer.
+    fn upgrade_to_ask(&self, governance: Governance) -> Option<String> {
+        if governance != Governance::Running(Owner::App) || !self.api_up.get() {
+            return None;
+        }
+        let supervisor = self.supervisor.borrow();
+        let identity = supervisor.identity();
+        let status = self.status.borrow();
+        // Nothing to ask about: no file is read.
+        let upgrade = status.as_ref()?.model.upgrade.as_deref()?;
+        upgrade_question(
+            Some(upgrade),
+            &read_selected(&beside(identity, UPGRADE_FILE)),
+            read_declined(&beside(identity, UPGRADE_ASKED_FILE)).as_ref(),
+            supervisor.download(),
+            unix_now().as_secs(),
+        )
+        .map(str::to_string)
+    }
+
+    /// Shows the question about a bigger model, by the name the library gives it.
+    fn show_upgrade(&self, window: &AppWindow, governance: Governance) {
+        let asked = self.upgrade_to_ask(governance);
+        let library = self.library.borrow();
+        let label = asked
+            .as_deref()
+            .map(|id| view::library_model(library.as_ref(), id).map_or(id, |m| m.label.as_str()));
+        window.set_upgrade_model(label.unwrap_or_default().into());
+        *self.upgrade_asked.borrow_mut() = asked;
+    }
+
+    /// The person answered the question about a bigger model: a yes is read by the
+    /// node, a "not now" only by this app.
+    fn answer_upgrade(&self, window: &AppWindow, yes: bool, log: &Path) {
+        let Some(id) = self.upgrade_asked.borrow().clone() else {
+            return;
+        };
+        let identity = self.supervisor.borrow().identity().to_path_buf();
+        let saved = if yes {
+            write_atomic(&beside(&identity, UPGRADE_FILE), &id)
+        } else {
+            write_declined(
+                &beside(&identity, UPGRADE_ASKED_FILE),
+                &id,
+                unix_now().as_secs(),
+            )
+        };
+        if let Err(e) = saved {
+            append_log(log, &format!("the answer was not saved: {e:#}"));
+        }
+        self.refresh(window);
     }
 
     /// The language changed: shows again, in the new one, what the window got from
@@ -971,7 +1208,12 @@ fn run(
         while let Ok(order) = orders.recv() {
             let done = client::send(&agent, api_http, &order, &local_token());
             let for_the_models = order.is_for_the_models();
-            if done.is_ok() && matches!(order, Order::Download(_)) {
+            if done.is_ok()
+                && matches!(
+                    order,
+                    Order::Download(_) | Order::DownloadClient(_) | Order::Resume(_)
+                )
+            {
                 downloading.store(true, Ordering::Release);
             }
             let sent = orders_feedback.send(FromApi::Ordered(done, order));
@@ -1026,6 +1268,9 @@ fn run(
     state
         .checked
         .set(read_checked(&beside(identity, CHECKED_FILE)));
+    state
+        .update_answered
+        .set(read_asked(&beside(identity, ASKED_FILE)));
     if let Some(result) = iamule_update::take_result() {
         if let Err(why) = &result {
             append_log(&log, &format!("the update failed: {why}"));
@@ -1050,12 +1295,43 @@ fn run(
     poll_folder(node_exe_path.clone(), from_api_tx.clone());
     poll_cuda(node_exe_path.clone(), from_api_tx.clone());
 
+    // Asked before anything starts, and only while nothing was ever chosen.
+    let governance = state.supervisor.borrow_mut().governance();
+    window.set_welcome(shows_welcome(
+        state.supervisor.borrow().mode_saved(),
+        governance,
+    ));
+    let downloads = read_saved_download(&beside(identity, DOWNLOAD_FILE));
+    window.set_welcome_download(downloads != Some(false));
+
     let weak = window.as_weak();
     // The icon in the tray, if the person wants one and the system has one: with no
     // icon, closing the window must quit, not hide it where nobody can bring it back.
     if read_tray(&beside(identity, TRAY_FILE)) {
         show_tray(&state, &weak, &log);
     }
+    window.on_welcome_chosen({
+        let (state, weak) = (state.clone(), weak.clone());
+        move |internet, download| {
+            let Some(window) = weak.upgrade() else { return };
+            if !state.first_choice(internet, download, no_start) {
+                window.set_welcome(true);
+            }
+            state.refresh(&window);
+        }
+    });
+    window.on_port_retry({
+        let (state, weak) = (state.clone(), weak.clone());
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            // Restarting the node asks the router for the port again.
+            let restarted = state.restart();
+            // The banner stays until the new node has its verdict.
+            state.port_tried.set(matches!(restarted, Ok(true)));
+            state.record(restarted.map(drop));
+            state.refresh(&window);
+        }
+    });
     window.on_start_clicked({
         let (state, weak) = (state.clone(), weak.clone());
         move || {
@@ -1248,6 +1524,7 @@ fn run(
             // The selector shows labels with the state; the model is its id.
             let id = models.chat_model_id(index);
             let fixed = (id != "auto").then(|| id.clone());
+            let previous = state.session.borrow().open().model.clone();
             let system = state.system_for(fixed.as_deref());
             {
                 let mut session = state.session.borrow_mut();
@@ -1256,10 +1533,16 @@ fn run(
             }
             // After `set_model`, which drops the wait: the warning of a model that cannot be had
             // stays.
-            *state.choose_when_ready.borrow_mut() = None;
-            *state.chat_picked.borrow_mut() = None;
+            state.forget_chat_orders();
             if let Some(id) = &fixed {
                 state.prepare_chat_model(id, &orders);
+                // Cancelling the question goes back to what the chat had.
+                if let Some(asking) = state.asking.borrow_mut().as_mut() {
+                    asking.1 = Some(previous);
+                }
+            } else if (state.library.borrow().as_ref()).is_some_and(|l| !l.selected.is_empty()) {
+                // Back to Auto: the node stops holding the model chosen by hand.
+                let _ = orders.send(Order::Choose("auto".into()));
             }
             if let Some(window) = weak.upgrade() {
                 state.chat_changed(&window, &models);
@@ -1307,17 +1590,28 @@ fn run(
             let _ = orders.send(Order::DeleteAgent(id.to_string()));
         }
     });
-    let model_order = |make: fn(String) -> Order| {
+    window.on_download_resume({
         let orders = orders_tx.clone();
-        move |id: slint::SharedString| {
-            let _ = orders.send(make(id.to_string()));
+        move |id| {
+            let _ = orders.send(Order::Resume(id.to_string()));
         }
-    };
-    window.on_model_chosen(model_order(Order::Choose));
-    window.on_model_download(model_order(Order::Download));
-    // Resuming a stopped download is ordering it again: what is on disk is kept.
-    window.on_download_resume(model_order(Order::Download));
-    window.on_model_delete(model_order(Order::Delete));
+    });
+    window.on_model_delete({
+        let orders = orders_tx.clone();
+        move |id| {
+            let _ = orders.send(Order::Delete(id.to_string()));
+        }
+    });
+    window.global::<ChatModelState>().on_answer({
+        let (state, weak, models) = (state.clone(), weak.clone(), models.clone());
+        let orders = orders_tx.clone();
+        move |answer| {
+            state.answer_download(answer, &orders);
+            if let Some(window) = weak.upgrade() {
+                state.chat_changed(&window, &models);
+            }
+        }
+    });
     window.on_opencode_configure({
         let weak = weak.clone();
         move || {
@@ -1420,6 +1714,7 @@ fn run(
                 return;
             }
             state.updates.set(on);
+            state.checked_by_hand.set(false);
             state.update_notice.borrow_mut().clear();
             state.update_failed.set(false);
             state.show_update(&window);
@@ -1429,17 +1724,48 @@ fn run(
 
     window.on_update_page_opened(|url| open_page(&url));
 
+    window.on_update_check_clicked({
+        let (state, weak) = (state.clone(), weak.clone());
+        let tx = from_api_tx.clone();
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            state.check_now(&tx);
+            state.show_update(&window);
+        }
+    });
+
+    window.on_upgrade_answered({
+        let (state, weak, log) = (state.clone(), weak.clone(), log.clone());
+        move |yes| {
+            if let Some(window) = weak.upgrade() {
+                state.answer_upgrade(&window, yes, &log);
+            }
+        }
+    });
+
+    window.on_update_declined({
+        let state = state.clone();
+        let file = beside(identity, ASKED_FILE);
+        move || {
+            if let Some(version) = state.offer() {
+                state.remember_update_answer(version, &file);
+            }
+        }
+    });
+
     window.on_update_confirmed({
         let (state, weak) = (state.clone(), weak.clone());
         let tx = from_api_tx.clone();
         // The installer of an update replaces the program in this folder.
+        let asked_file = beside(identity, ASKED_FILE);
         let app_dir = app_exe.parent().map(Path::to_path_buf).unwrap_or_default();
         move || {
             let Some(window) = weak.upgrade() else { return };
-            let offered = offered(state.checked.get()).filter(|_| state.updates.get());
+            let offered = state.offer();
             let Some(version) = offered.filter(|_| state.updating.get().is_none()) else {
                 return;
             };
+            state.remember_update_answer(version, &asked_file);
             state.updating.set(Some(version));
             state.update_failed.set(false);
             *state.update_notice.borrow_mut() = step_text(version, Step::Downloading(0, None));
@@ -1716,10 +2042,12 @@ fn run(
     });
 
     window.window().on_close_requested({
-        let state = state.clone();
+        let (state, weak) = (state.clone(), weak.clone());
         move || {
-            // With no tray icon, closing the window quits the app.
-            if !state.hides_on_close() {
+            // With no tray icon, closing the window quits the app. So does closing it
+            // without answering the first question: nothing is running to keep.
+            let unanswered = weak.upgrade().is_some_and(|w| w.get_welcome());
+            if unanswered || !state.hides_on_close() {
                 state.quit();
             }
             CloseRequestResponse::HideWindow
@@ -1775,7 +2103,8 @@ fn run(
                         }
                     }
                     FromApi::Downloads(downloads) => {
-                        models.show_downloads(&window, downloads.as_ref());
+                        state.downloads.borrow_mut().clone_from(&downloads);
+                        models.show_downloads(&window, downloads);
                     }
                     FromApi::Chat(generation, event) => {
                         let now = unix_now().as_secs();
@@ -1796,7 +2125,7 @@ fn run(
                                 Ok(_) => String::new(),
                                 Err(why) => failure(&why),
                             };
-                            window.set_catalogue_notice(notice.into());
+                            set_order_notice(&window, &notice);
                         }
                         Order::RequireKey(_) => {
                             let notice = match done {
@@ -1879,8 +2208,14 @@ fn run(
                         window.set_settings_notice(notice.into());
                     }
                     FromApi::Latest(release) => {
+                        let answered = release.is_some();
                         state.on_latest(release, &beside(&identity, CHECKED_FILE));
+                        // By hand it asks again, even if "not now" was said before.
+                        let by_hand = state.check_by_hand.replace(false);
                         state.show_update(&window);
+                        if by_hand && answered && state.offer().is_some() {
+                            window.set_confirm_update(true);
+                        }
                     }
                     FromApi::Updating(version, step) => {
                         // A tick of progress can arrive after the update failed.
@@ -1927,12 +2262,16 @@ fn run(
             // to this chat (the node may serve another model by then) gives them again.
             let question = !state.session.borrow().pending().is_empty();
             let on_screen = window.get_page() == Page::Home;
-            let pending = fixed.as_deref().filter(|id| {
-                on_screen && view::chat_orders_due(state.library.borrow().as_ref(), id, question)
-            });
-            match pending {
+            let pending = match fixed.as_deref() {
+                Some(id) => on_screen.then(|| id.to_string()).filter(|id| {
+                    view::chat_orders_due(state.library.borrow().as_ref(), id, question)
+                }),
+                None => waiting.clone().filter(|_| on_screen && question),
+            };
+            match pending.as_deref() {
                 Some(id) if state.chat_picked.borrow().as_deref() != Some(id) => {
                     state.prepare_chat_model(id, &orders_tx);
+                    chat_changed = true;
                 }
                 Some(_) => {}
                 None => *state.chat_picked.borrow_mut() = None,
@@ -1943,11 +2282,19 @@ fn run(
             if let Some(id) = choose {
                 let step = view::chat_model_step(state.library.borrow().as_ref(), &id);
                 let same_chat = fixed.as_deref() == Some(id.as_str());
-                if same_chat && step == view::ChatModelStep::Choose {
-                    *state.choose_when_ready.borrow_mut() = None;
-                    let _ = orders_tx.send(Order::Choose(id));
-                } else if !same_chat || step == view::ChatModelStep::Unavailable {
-                    *state.choose_when_ready.borrow_mut() = None;
+                let answered = state.answered.borrow().as_deref() == Some(id.as_str());
+                match view::follow_up(step, same_chat, answered) {
+                    view::FollowUp::Choose => {
+                        *state.choose_when_ready.borrow_mut() = None;
+                        let _ = orders_tx.send(Order::Choose(id));
+                    }
+                    view::FollowUp::Ask => {
+                        // The layers it waited for are there now.
+                        state.asking.borrow_mut().get_or_insert((id, None));
+                        chat_changed = true;
+                    }
+                    view::FollowUp::Drop => *state.choose_when_ready.borrow_mut() = None,
+                    view::FollowUp::Wait => {}
                 }
             }
             let sent = {
@@ -1976,8 +2323,15 @@ fn run(
             }
             if changed || last_refresh.elapsed() >= Duration::from_secs(1) {
                 state.refresh(&window);
-                state.check_updates(&update_tx);
+                // Nothing goes to the internet before the person answers.
+                if !window.get_welcome() {
+                    state.check_updates(&update_tx);
+                }
                 state.show_update(&window);
+                let idle = !window.get_welcome() && state.updating.get().is_none();
+                if idle && to_ask(state.offer(), state.update_answered.get()).is_some() {
+                    window.set_confirm_update(true);
+                }
                 state.show_cuda(&window);
                 last_refresh = Instant::now();
             }
@@ -1988,7 +2342,7 @@ fn run(
     window.show()?;
     // Internet saved by the switch is the person's consent: no dialog on opening.
     let governance = state.supervisor.borrow_mut().governance();
-    if starts_on_open(no_start, governance) {
+    if !window.get_welcome() && starts_on_open(no_start, governance) {
         state.start(true);
         state.refresh(&window);
     }
@@ -2200,6 +2554,20 @@ mod tests {
             failure("the answer was cut off"),
             "No se pudo: the answer was cut off"
         );
+    }
+
+    #[test]
+    fn the_first_choice_is_saved_and_starts_unless_told_not_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(&dir);
+        assert!(state.first_choice(true, true, true));
+        assert!(state.error.borrow().is_none(), "--no-start starts nothing");
+        assert_eq!(state.supervisor.borrow().mode(), Mode::Internet);
+        assert!(state.first_choice(false, false, false));
+        assert_eq!(state.supervisor.borrow().mode(), Mode::Local);
+        assert!(!state.supervisor.borrow().download());
+        // It tried to start: there is no node binary here.
+        assert!(state.error.borrow().is_some());
     }
 
     #[test]

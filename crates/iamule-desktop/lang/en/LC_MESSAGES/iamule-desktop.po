@@ -28,6 +28,15 @@ msgstr "Copy"
 msgid "Copy {}"
 msgstr "Copy {}"
 
+msgid "The network can run {}."
+msgstr "The network can run {}."
+
+msgid "Switch and download"
+msgstr "Switch and download"
+
+msgid "Not now"
+msgstr "Not now"
+
 msgid "Cancel"
 msgstr "Cancel"
 
@@ -234,50 +243,17 @@ msgstr "Connect to the internet"
 msgid "Node connection"
 msgstr "Node connection"
 
-msgid "Models"
-msgstr "Models"
-
 msgid "Starting…"
 msgstr "Starting…"
-
-msgid "Catalogue"
-msgstr "Catalogue"
-
-msgid "No catalogue data: the node is not running."
-msgstr "No catalogue data: the node is not running."
-
-msgid "IAMule picks the model according to what the network serves."
-msgstr "IAMule picks the model according to what the network serves."
-
-msgid "Pick a model by hand or go back to Auto."
-msgstr "Pick a model by hand or go back to Auto."
 
 msgid "in use"
 msgstr "in use"
 
-msgid "Choose"
-msgstr "Choose"
-
-msgid "Choose {}"
-msgstr "Choose {}"
-
 msgid "Download"
 msgstr "Download"
 
-msgid "Download {}"
-msgstr "Download {}"
-
 msgid "Delete {}"
 msgstr "Delete {}"
-
-msgid "Takes {} · needs {} of memory"
-msgstr "Takes {} · needs {} of memory"
-
-msgid "Needs the network"
-msgstr "Needs the network"
-
-msgid "Download {}? It takes {}."
-msgstr "Download {}? It takes {}."
 
 msgid "Delete {} from this PC? It frees up to {}."
 msgstr "Delete {} from this PC? It frees up to {}."
@@ -287,15 +263,6 @@ msgstr "Confirm"
 
 msgid "On the network"
 msgstr "On the network"
-
-msgid "Loading models…"
-msgstr "Loading models…"
-
-msgid "You have no models yet"
-msgstr "You have no models yet"
-
-msgid "They will show up here when the network serves them."
-msgstr "They will show up here when the network serves them."
 
 msgid "This PC"
 msgstr "This PC"
@@ -408,8 +375,8 @@ msgstr "Off: this computer uses the network without serving models."
 msgid "Download model pieces"
 msgstr "Download model pieces"
 
-msgid "On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it never downloads."
-msgstr "On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it never downloads."
+msgid "On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it only downloads if you turned it on yourself."
+msgstr "On: this node may download the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Off: it serves only what is already on this computer. In Local mode it only downloads if you turned it on yourself."
 
 msgid "Memory"
 msgstr "Memory"
@@ -434,9 +401,6 @@ msgstr "Updates"
 
 msgid "Check for updates"
 msgstr "Check for updates"
-
-msgid "Once a day the app asks GitHub for the latest release, so GitHub sees this computer's IP address. Off: no request is made."
-msgstr "Once a day the app asks GitHub for the latest release, so GitHub sees this computer's IP address. Off: no request is made."
 
 msgid "Update to {}"
 msgstr "Update to {}"
@@ -521,9 +485,6 @@ msgstr "Start node"
 
 msgid "Home"
 msgstr "Home"
-
-msgid "Models on the network"
-msgstr "Models on the network"
 
 msgid "About"
 msgstr "About"
@@ -679,48 +640,8 @@ msgid "Not downloaded"
 msgstr "Not downloaded"
 
 msgctxt "rust"
-msgid "draft only: it does not change the network's model"
-msgstr "draft only: it does not change the network's model"
-
-msgctxt "rust"
-msgid "outside the Auto ladder: pick it by hand"
-msgstr "outside the Auto ladder: pick it by hand"
-
-msgctxt "rust"
-msgid "Needs the network"
-msgstr "Needs the network"
-
-msgctxt "rust"
-msgid "Fits on this PC"
-msgstr "Fits on this PC"
-
-msgctxt "rust"
 msgid "The last download failed."
 msgstr "The last download failed."
-
-msgctxt "rust"
-msgid "Left to download"
-msgstr "Left to download"
-
-msgctxt "rust"
-msgid "could not be read"
-msgstr "could not be read"
-
-msgctxt "rust"
-msgid "{}/{} pieces · {} on disk · {} pending ({} %)"
-msgstr "{}/{} pieces · {} on disk · {} pending ({} %)"
-
-msgctxt "rust"
-msgid "{} of {} ({} %)"
-msgstr "{} of {} ({} %)"
-
-msgctxt "rust"
-msgid "Download queue"
-msgstr "Download queue"
-
-msgctxt "rust"
-msgid "{}/{} files · {} on disk · {} pending"
-msgstr "{}/{} files · {} on disk · {} pending"
 
 msgctxt "rust"
 msgid "Credits given"
@@ -823,16 +744,8 @@ msgid "Credits"
 msgstr "Credits"
 
 msgctxt "rust"
-msgid "Model: Auto"
-msgstr "Model: Auto"
-
-msgctxt "rust"
 msgid "Model: Auto · {}"
 msgstr "Model: Auto · {}"
-
-msgctxt "rust"
-msgid "Model: {}"
-msgstr "Model: {}"
 
 msgctxt "rust"
 msgid "Model: {} · served by {}"
@@ -1051,10 +964,6 @@ msgid "Key created for {}."
 msgstr "Key created for {}."
 
 msgctxt "rust"
-msgid "Total on disk"
-msgstr "Total on disk"
-
-msgctxt "rust"
 msgid "System"
 msgstr "System"
 
@@ -1215,9 +1124,6 @@ msgstr "Resume {}"
 msgid "No downloads yet."
 msgstr "No downloads yet."
 
-msgid "On disk"
-msgstr "On disk"
-
 msgid "Nothing sent yet."
 msgstr "Nothing sent yet."
 
@@ -1235,6 +1141,14 @@ msgstr "Layers this node serves"
 msgctxt "rust"
 msgid "Layers this node serves ({})"
 msgstr "Layers this node serves ({})"
+
+msgctxt "rust"
+msgid "Layers this node serves (layers {})"
+msgstr "Layers this node serves (layers {})"
+
+msgctxt "rust"
+msgid "Layers this node serves (layers {}, from disk)"
+msgstr "Layers this node serves (layers {}, from disk)"
 
 msgctxt "rust"
 msgid "Draft model"
@@ -1395,10 +1309,6 @@ msgid "Auto"
 msgstr "Auto"
 
 msgctxt "rust"
-msgid "Auto (picks: {})"
-msgstr "Auto (picks: {})"
-
-msgctxt "rust"
 msgid "Does not fit and the network does not serve it"
 msgstr "Does not fit and the network does not serve it"
 
@@ -1428,18 +1338,6 @@ msgid "Search models"
 msgstr "Search models"
 
 msgctxt "rust"
-msgid "The network can serve it (offers {} of {})"
-msgstr "The network can serve it (offers {} of {})"
-
-msgctxt "rust"
-msgid "The network falls short (offers {} of {}): it waits for more nodes"
-msgstr "The network falls short (offers {} of {}): it waits for more nodes"
-
-msgctxt "rust"
-msgid "The network falls short (offers {} of {}): it runs only here"
-msgstr "The network falls short (offers {} of {}): it runs only here"
-
-msgctxt "rust"
 msgid "{} connected, {} serve layers"
 msgstr "{} connected, {} serve layers"
 
@@ -1466,3 +1364,212 @@ msgstr "Clients of this PC"
 msgctxt "rust"
 msgid "Credits received include what the clients on this PC asked for through this node."
 msgstr "Credits received include what the clients on this PC asked for through this node."
+
+msgid "Try opening the port again"
+msgstr "Try opening the port again"
+
+msgid "How do you want to use IAMule?"
+msgstr "How do you want to use IAMule?"
+
+msgid "You can change it later, whenever you want."
+msgstr "You can change it later, whenever you want."
+
+msgid "Connects to nodes all over the world. Other nodes will see your IP address and the app will try to open a port on your router."
+msgstr "Connects to nodes all over the world. Other nodes will see your IP address and the app will try to open a port on your router."
+
+msgid "Only talks to the computers on your network. You will need a model downloaded here or on another computer of yours."
+msgstr "Only talks to the computers on your network. You will need a model downloaded here or on another computer of yours."
+
+msgid "Download the recommended model now and share it"
+msgstr "Download the recommended model now and share it"
+
+msgctxt "rust"
+msgid "If it stays like this, open port {} (TCP and UDP) on your router to this PC."
+msgstr "If it stays like this, open port {} (TCP and UDP) on your router to this PC."
+
+msgctxt "rust"
+msgid "There is {} IAMule node in sight that cannot be connected to."
+msgid_plural "There are {} IAMule nodes in sight that cannot be connected to."
+msgstr[0] "There is {} IAMule node in sight that cannot be connected to."
+msgstr[1] "There are {} IAMule nodes in sight that cannot be connected to."
+
+msgid "No node serves any model yet."
+msgstr "No node serves any model yet."
+
+msgid "On this PC · {}"
+msgstr "On this PC · {}"
+
+msgid "Only ask over the network"
+msgstr "Only ask over the network"
+
+msgctxt "rust"
+msgid "Downloading it takes {}."
+msgstr "Downloading it takes {}."
+
+msgctxt "rust"
+msgid "Downloading {} · {} % · {} of {}"
+msgstr "Downloading {} · {} % · {} of {}"
+
+msgctxt "rust"
+msgid "IAMule picks the model according to what the network serves."
+msgstr "IAMule picks the model according to what the network serves."
+
+msgctxt "rust"
+msgid "Neither this PC nor the network can run it"
+msgstr "Neither this PC nor the network can run it"
+
+msgctxt "rust"
+msgid "Nobody is serving it now"
+msgstr "Nobody is serving it now"
+
+msgctxt "rust"
+msgid "Only the network can run it"
+msgstr "Only the network can run it"
+
+msgctxt "rust"
+msgid "Only this PC can run it"
+msgstr "Only this PC can run it"
+
+msgctxt "rust"
+msgid "Served now by the network"
+msgstr "Served now by the network"
+
+msgctxt "rust"
+msgid "Served now by this PC"
+msgstr "Served now by this PC"
+
+msgctxt "rust"
+msgid "Served now by this PC and the network"
+msgstr "Served now by this PC and the network"
+
+msgctxt "rust"
+msgid "The network covers it all. Asking over the network needs only {}. Downloading it whole takes {} and you help serve it."
+msgstr "The network covers it all. Asking over the network needs only {}. Downloading it whole takes {} and you help serve it."
+
+msgctxt "rust"
+msgid "The network serves {} of {} layers of {}: the rest are still missing."
+msgstr "The network serves {} of {} layers of {}: the rest are still missing."
+
+msgctxt "rust"
+msgid "This PC and the network can run it"
+msgstr "This PC and the network can run it"
+
+msgctxt "rust"
+msgid "This PC cannot run it, but the network covers it all. Asking over the network needs {}."
+msgstr "This PC cannot run it, but the network covers it all. Asking over the network needs {}."
+
+msgctxt "rust"
+msgid "in use"
+msgstr "in use"
+
+msgctxt "rust"
+msgid "Reasoning {}"
+msgstr "Reasoning {}"
+
+msgctxt "rust"
+msgid "Code {}"
+msgstr "Code {}"
+
+msgctxt "rust"
+msgid "Agents {}"
+msgstr "Agents {}"
+
+msgctxt "rust"
+msgid "no data"
+msgstr "no data"
+
+msgctxt "rust"
+msgid "only a part"
+msgstr "only a part"
+
+msgctxt "rust"
+msgid "only a part: layers {}"
+msgstr "only a part: layers {}"
+
+msgctxt "rust"
+msgid "{} is not on this PC"
+msgstr "{} is not on this PC"
+
+msgid "Check now"
+msgstr "Check now"
+
+msgid "Once a day the app asks GitHub for the latest release, so GitHub sees this computer's IP address. Off: it only asks when you press Check now."
+msgstr "Once a day the app asks GitHub for the latest release, so GitHub sees this computer's IP address. Off: it only asks when you press Check now."
+
+msgctxt "rust"
+msgid "Could not check for updates: GitHub did not answer."
+msgstr "Could not check for updates: GitHub did not answer."
+
+msgid "Which one depends on this PC's memory and on the network; it can take many GB, up to 70 % of the free disk space. It also allows downloading the GPU libraries. You can follow it in Downloads."
+msgstr "Which one depends on this PC's memory and on the network; it can take many GB, up to 70 % of the free disk space. It also allows downloading the GPU libraries. You can follow it in Downloads."
+
+msgctxt "rust"
+msgid "The network does not have all the layers of the model right now"
+msgstr "The network does not have all the layers of the model right now"
+
+msgctxt "rust"
+msgid "This PC is missing a part of the model that it needs to ask. Choose the model in the selector to download it."
+msgstr "This PC is missing a part of the model that it needs to ask. Choose the model in the selector to download it."
+
+msgctxt "rust"
+msgid "a download is running"
+msgstr "a download is running"
+
+msgid "Download of {}"
+msgstr "Download of {}"
+
+msgctxt "rust"
+msgid "A firewall may be blocking IAMule."
+msgstr "A firewall may be blocking IAMule."
+
+msgctxt "rust"
+msgid "Checking whether others can connect to you now…"
+msgstr "Checking whether others can connect to you now…"
+
+msgctxt "rust"
+msgid "Port open: others can connect to you now."
+msgstr "Port open: others can connect to you now."
+
+msgctxt "rust"
+msgid "The port could not be opened."
+msgstr "The port could not be opened."
+
+msgctxt "rust"
+msgid "The router did not answer: it may have UPnP off, or the firewall may be blocking IAMule."
+msgstr "The router did not answer: it may have UPnP off, or the firewall may be blocking IAMule."
+
+msgctxt "rust"
+msgid "The router is not on the internet itself (another router or your provider is in between), so it cannot open the port."
+msgstr "The router is not on the internet itself (another router or your provider is in between), so it cannot open the port."
+
+msgctxt "rust"
+msgid "The router opened the port, but connections still do not get in: the firewall may be blocking IAMule."
+msgstr "The router opened the port, but connections still do not get in: the firewall may be blocking IAMule."
+
+msgctxt "rust"
+msgid "This PC does not accept connections from the internet: it only connects with nodes that do."
+msgstr "This PC does not accept connections from the internet: it only connects with nodes that do."
+
+msgctxt "rust"
+msgid "Windows Firewall may be blocking IAMule."
+msgstr "Windows Firewall may be blocking IAMule."
+
+msgctxt "rust"
+msgid "{} to {}"
+msgstr "{} to {}"
+
+msgctxt "rust"
+msgid "{}: {} of {}"
+msgstr "{}: {} of {}"
+
+msgctxt "rust"
+msgid "{}: {} of {} · downloading layers {}"
+msgstr "{}: {} of {} · downloading layers {}"
+
+msgctxt "rust"
+msgid "{} of {} · downloading layers {}"
+msgstr "{} of {} · downloading layers {}"
+
+msgctxt "rust"
+msgid "Ready: you have layers {}"
+msgstr "Ready: you have layers {}"

@@ -1065,6 +1065,12 @@ async fn a_keepalive_is_the_same_announcement_and_gets_no_echo() {
         |e| matches!(e, NetEvent::PeerInfo { peer, .. } if *peer == t_id),
     )
     .await;
+    // A's announcement first: it is still agreeing on a protocol with T, and the
+    // burst below could take every stream of the connection before it is written.
+    let first = tokio::time::timeout(Duration::from_secs(30), announced.recv())
+        .await
+        .expect("A never announced itself")
+        .unwrap();
     // T's own keepalives: A must not answer them with announcements.
     for _ in 0..5 {
         resend.send(()).unwrap();
@@ -1075,7 +1081,7 @@ async fn a_keepalive_is_the_same_announcement_and_gets_no_echo() {
         .await,
         "A told its consumer about T again, or lost it"
     );
-    let mut got = Vec::new();
+    let mut got = vec![first];
     while let Ok(message) = announced.try_recv() {
         got.push(message);
     }

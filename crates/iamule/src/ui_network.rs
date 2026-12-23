@@ -143,7 +143,7 @@ fn serving(n: &NodeShare) -> impl Iterator<Item = (u32, u32)> + '_ {
 ///
 /// Merges the ranges instead of expanding them: a peer can announce any range, and
 /// a huge one must not cost time or memory.
-fn union_len(ranges: impl Iterator<Item = (u32, u32)>, cap: u32) -> u32 {
+pub(crate) fn union_len(ranges: impl Iterator<Item = (u32, u32)>, cap: u32) -> u32 {
     let mut sorted: Vec<(u32, u32)> = ranges
         .map(|(start, end)| (start, end.min(cap)))
         .filter(|(start, end)| start < end)

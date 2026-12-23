@@ -903,8 +903,21 @@ async fn library(State(state): State<Shared>) -> Response {
     };
     let last = lock(&api.last_download);
     let running = api.downloading.load(Ordering::Acquire);
+    // Only the model the API downloads now takes anything from them.
+    let rows = if running {
+        transfers::global().rows()
+    } else {
+        Vec::new()
+    };
     for view in &mut views {
         view.downloading = running && last.id.as_deref() == Some(view.id.as_str());
+        // The view only counts whole files: the one arriving adds what it has so far.
+        if view.downloading {
+            let (bytes, percent) =
+                with_in_flight(view.downloaded.bytes, view.total.bytes, &rows, &view.id);
+            view.downloaded.bytes = bytes;
+            view.percent = percent;
+        }
     }
     Json(json!({
         "models": views,
@@ -916,6 +929,17 @@ async fn library(State(state): State<Shared>) -> Response {
         },
     }))
     .into_response()
+}
+
+/// The bytes and percent of `model` with the files still downloading in `rows` added to
+/// the `have` bytes of the complete ones.
+fn with_in_flight(have: u64, total: u64, rows: &[Row], model: &str) -> (u64, f64) {
+    let arriving: u64 = (rows.iter())
+        .filter(|r| r.kind == Kind::File && r.model == model && r.state.running())
+        .map(|r| r.done)
+        .sum();
+    let bytes = have.saturating_add(arriving).min(total);
+    (bytes, ui_status::percent(bytes, total))
 }
 
 /// The library model named `id` (`None` inside is the draft), or the 404 to answer.
@@ -932,7 +956,7 @@ pub(crate) fn rung_offers(
     model: ModelId,
 ) -> (Cow<'static, Ladder>, usize, Vec<Offer>) {
     let built = Ladder::builtin();
-    if let Some(i) = built.rungs.iter().position(|r| r.id == model) {
+    if let Some(i) = built.rung_of_id(model) {
         // `Ladder::offered` and `lacks_coordinator` already keep only what counts for `i`.
         return (Cow::Borrowed(built), i, table.offers(built));
     }
@@ -1332,6 +1356,7 @@ async fn agents_activity(State(state): State<Shared>, headers: HeaderMap) -> Res
 
 /// What a download of one library model fetches and costs on disk.
 struct Plan {
+    client_only: bool,
     dir: PathBuf,
     files: Vec<models::ModelFile<'static>>,
     pieces: Vec<PieceId>,
@@ -1345,9 +1370,13 @@ struct Plan {
 
 /// Reads the disk to plan the download of `model` (`None` is the draft). It
 /// only reads (`inspect` creates nothing), and it blocks: call it off the runtime.
-fn plan(model: Option<ModelId>) -> Result<Plan> {
+fn plan(model: Option<ModelId>, client_only: bool) -> Result<Plan> {
     let dir = models::default_dir();
-    let files = models::model_files(model);
+    // A client keeps its tokenizer and draft, never the whole GGUF.
+    let files = match model {
+        Some(id) if client_only => client::client_parts(id)?.0,
+        _ => models::model_files(model),
+    };
     let mut bytes: u64 = models::missing_in(crate::models_dir::folders(), &files)
         .iter()
         .map(|f| f.size)
@@ -1372,6 +1401,7 @@ fn plan(model: Option<ModelId>) -> Result<Plan> {
     }
     let free = memory::free_disk(&dir);
     Ok(Plan {
+        client_only,
         dir,
         files,
         pieces,
@@ -1394,14 +1424,20 @@ fn not_enough_disk(free: u64, needed: u64) -> Option<String> {
 
 /// The refusal when the disk cannot hold the download of `id`; it also leaves a stopped
 /// row for the Downloads screen, so the person sees why nothing is moving.
-fn refuse_for_disk(id: &str, model: Option<ModelId>, free: u64, needed: u64) -> Option<String> {
+fn refuse_for_disk(
+    id: &str,
+    model: Option<ModelId>,
+    client_only: bool,
+    free: u64,
+    needed: u64,
+) -> Option<String> {
     let why = not_enough_disk(free, needed)?;
     transfers::global().refused(
         Kind::File,
         id,
         id,
         needed,
-        &why_for(model),
+        &why_for(model, client_only),
         StopReason::NoSpace,
     );
     Some(why)
@@ -1410,7 +1446,7 @@ fn refuse_for_disk(id: &str, model: Option<ModelId>, free: u64, needed: u64) -> 
 /// Fetches what `plan` lists. Blocking; `cancel` is checked before each file
 /// and stops the pieces: the file being downloaded when it is set finishes first.
 fn fetch(plan: Plan, model: Option<ModelId>, cancel: &Arc<AtomicBool>) -> Result<()> {
-    let (id, why) = (model_id_text(model), why_for(model));
+    let (id, why) = (model_id_text(model), why_for(model, plan.client_only));
     ensure!(
         !cancel.load(Ordering::Acquire),
         "the download was cancelled"
@@ -1433,13 +1469,16 @@ fn model_id_text(model: Option<ModelId>) -> String {
 }
 
 /// Why the app downloads `model`: to be a client of it, or the draft.
-fn why_for(model: Option<ModelId>) -> Why {
+fn why_for(model: Option<ModelId>, client_only: bool) -> Why {
     let purpose = if model.is_some() {
         Purpose::Client
     } else {
         Purpose::Draft
     };
-    Why::new(purpose, "")
+    Why {
+        client_only,
+        ..Why::new(purpose, "")
+    }
 }
 
 /// Whether every piece of `model` the GGUF holds is on disk (the draft is a whole GGUF).
@@ -1469,7 +1508,12 @@ async fn downloads(State(state): State<Shared>) -> Response {
             iamule_control::DOWNLOADS_NODE_FILE,
         ));
         let running = ui_status::node_running(&api.status_file);
-        let (rows, uploads) = merged(transfers::global().rows(), node, running);
+        let (mut rows, uploads) = merged(transfers::global().rows(), node, running);
+        rows.retain(|row| {
+            !left_nothing(row, |model| {
+                PieceStore::inspect(store::pieces_dir(model), Manifest::builtin(model))
+            })
+        });
         let last = last_json(
             &lock(&api.last_download),
             api.downloading.load(Ordering::Acquire),
@@ -1491,6 +1535,45 @@ async fn downloads(State(state): State<Shared>) -> Response {
     }
 }
 
+/// A row of pieces or of an import names the model as its manifest does: it is given
+/// the catalogue id, which is what the app knows it by and orders it with.
+fn name_by_id(row: &mut Row) {
+    if let Some(model) = crate::coordinate::model_named(&row.model) {
+        row.model = model.to_string();
+    }
+}
+
+/// Whether `row` is a stopped download of pieces that are all on disk by now (fetched
+/// since, or held by a local GGUF): nothing is left to try again, so it is not shown.
+fn left_nothing(row: &Row, inspect: impl Fn(ModelId) -> PieceStore) -> bool {
+    if row.state != TransferState::Stopped || row.kind != Kind::Pieces {
+        return false;
+    }
+    let Ok(model) = <ModelId as clap::ValueEnum>::from_str(&row.model, false) else {
+        return false;
+    };
+    // `layers 0..19 and 30..36 (from disk)`; without layers, the whole model.
+    let layers: Vec<std::ops::Range<u32>> = (row.detail.strip_prefix("layers ").into_iter())
+        .flat_map(|text| text.trim_end_matches(" (from disk)").split(" and "))
+        .filter_map(|run| {
+            let (start, end) = run.split_once("..")?;
+            Some(start.parse().ok()?..end.parse().ok()?)
+        })
+        .collect();
+    let store = inspect(model);
+    let stored = store.stored_sizes();
+    let mut wanted = (store.manifest().node_pieces())
+        .map(|(id, _)| id)
+        .filter(|id| match id {
+            PieceId::Trunk(layer) | PieceId::Expert { layer, .. } => {
+                layers.is_empty() || layers.iter().any(|run| run.contains(layer))
+            }
+            _ => layers.is_empty(),
+        })
+        .peekable();
+    wanted.peek().is_some() && wanted.all(|id| store.has_in(&stored, &id))
+}
+
 /// A running row of the node not updated for this long shows no speed.
 const STALE_SPEED_S: u64 = 10;
 
@@ -1501,6 +1584,7 @@ fn merged(own: Vec<Row>, node: Option<Saved>, node_running: bool) -> (Vec<Row>, 
     let mut rows: Vec<Row> = own
         .into_iter()
         .map(|mut row| {
+            name_by_id(&mut row);
             if row.state == TransferState::Stopped
                 && matches!(row.purpose, Purpose::Client | Purpose::Draft)
                 && !row.model.is_empty()
@@ -1515,6 +1599,7 @@ fn merged(own: Vec<Row>, node: Option<Saved>, node_running: bool) -> (Vec<Row>, 
         uploads = saved.uploads;
         let now = unix_now();
         rows.extend(saved.rows.into_iter().map(|mut row| {
+            name_by_id(&mut row);
             // The node saves only as bytes arrive: an old row has a stale speed.
             let stale = row.state.running() && now.saturating_sub(row.updated) > STALE_SPEED_S;
             if !node_running && row.state.running() {
@@ -1548,6 +1633,19 @@ fn last_json(last: &LastDownload, running: bool) -> Value {
         "whole": last.ready.is_some_and(|r| r.1),
         "reason": last.reason,
     })
+}
+
+/// Whether `request` is of the client part only: what it says, or, for a `resume`, what
+/// the download it resumes was, as its newest row of `rows` (newest first) says.
+fn of_client_part(request: &ConfirmedRequest, rows: &[Row]) -> bool {
+    let resumed = || {
+        rows.iter().find(|r| {
+            let model = crate::coordinate::model_named(&r.model)
+                .map_or_else(|| r.model.clone(), |m| m.to_string());
+            r.purpose == Purpose::Client && model == request.id
+        })
+    };
+    request.client_only || (request.resume && resumed().is_some_and(|r| r.client_only))
 }
 
 /// A download the panel confirmed. It checks origin and disk space before
@@ -1589,7 +1687,8 @@ async fn download(
         eprintln!("download failed: {e:#}");
         error(StatusCode::INTERNAL_SERVER_ERROR, what.into())
     };
-    let plan = match tokio::task::spawn_blocking(move || plan(model)).await {
+    let client_only = of_client_part(&request, &transfers::global().rows());
+    let plan = match tokio::task::spawn_blocking(move || plan(model, client_only)).await {
         Ok(Ok(plan)) => plan,
         Ok(Err(e)) => return internal(&e, "could not plan the download"),
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1598,7 +1697,7 @@ async fn download(
         Ok(free) => *free,
         Err(e) => return internal(e, "could not read the free disk space"),
     };
-    if let Some(why) = refuse_for_disk(&request.id, model, free, plan.bytes) {
+    if let Some(why) = refuse_for_disk(&request.id, model, client_only, free, plan.bytes) {
         return error(StatusCode::CONFLICT, why);
     }
     // The refusal of an earlier try no longer applies.
@@ -2758,7 +2857,11 @@ async fn joined(answer: &mut JoinHandle<Result<Completion>>) -> Result<Completio
 /// it; anything else is said with `otherwise`.
 fn failure(e: &anyhow::Error, otherwise: StatusCode) -> (StatusCode, Json<Value>) {
     let Some(message) = client::unfit(e) else {
-        return (otherwise, Json(error_body(otherwise, format!("{e:#}"))));
+        let mut body = error_body(otherwise, format!("{e:#}"));
+        if e.downcast_ref::<client::NotDownloaded>().is_some() {
+            body["error"]["code"] = iamule_control::NOT_DOWNLOADED_CODE.into();
+        }
+        return (otherwise, Json(body));
     };
     let body = json!({ "error": {
         "message": message,
@@ -2861,6 +2964,76 @@ mod tests {
         }
         server.abort();
         let _ = server.await;
+    }
+
+    #[test]
+    fn rows_name_their_model_by_its_catalogue_id() {
+        let name = &Manifest::builtin(ModelId::Qwen3_4b).model;
+        let node = Saved {
+            rows: vec![row(
+                name,
+                TransferState::Downloading,
+                By::Node,
+                Purpose::Serving,
+            )],
+            ..Saved::default()
+        };
+        let own = row(name, TransferState::Stopped, By::Api, Purpose::Client);
+        let (rows, _) = merged(vec![own], Some(node), true);
+        assert!(rows.iter().all(|r| r.model == "qwen3-4b"), "{rows:?}");
+        // What resumes it is the id the API orders by.
+        assert!(rows.iter().any(|r| r.resume.as_deref() == Some("qwen3-4b")));
+    }
+
+    #[test]
+    fn a_resumed_download_is_of_the_client_part_if_it_was_ordered_so() {
+        // The rows as a restarted API reads them back.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("downloads.json");
+        let before = transfers::Transfers::new(By::Api);
+        before.persist_to(file.clone(), By::Api);
+        let why = why_for(Some(ModelId::Qwen3_4b), true);
+        drop(before.begin(Kind::File, "a", "qwen3-4b", 1, &why));
+        let after = transfers::Transfers::new(By::Api);
+        after.persist_to(file, By::Api);
+        let asked = after.rows();
+        let request = |id: &str, client_only, resume| ConfirmedRequest {
+            id: id.into(),
+            confirm: true,
+            client_only,
+            resume,
+        };
+        assert!(of_client_part(&request("qwen3-4b", false, true), &asked));
+        assert!(!of_client_part(&request("hy3", false, true), &asked));
+        // Ordered anew it is the whole model, whatever was asked before.
+        assert!(!of_client_part(&request("qwen3-4b", false, false), &asked));
+        assert!(of_client_part(&request("hy3", true, false), &asked));
+    }
+
+    #[test]
+    fn a_client_only_plan_is_just_the_client_part() {
+        let id = ModelId::Qwen3_4b;
+        let (files, pieces) = client::client_parts(id).unwrap();
+        let client = plan(Some(id), true).unwrap();
+        let whole = plan(Some(id), false).unwrap();
+        let names = |plan: &Plan| plan.files.iter().map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(
+            names(&client),
+            files.iter().map(|f| f.name).collect::<Vec<_>>()
+        );
+        assert_eq!(client.pieces, pieces);
+        assert!(client.total < whole.total);
+    }
+
+    #[test]
+    fn a_model_this_machine_may_not_download_has_its_own_code() {
+        let refused = anyhow::Error::from(client::NotDownloaded("lacks its ends".into()))
+            .context("cannot load qwen3-4b");
+        let (status, Json(body)) = failure(&refused, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], iamule_control::NOT_DOWNLOADED_CODE);
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("lacks its ends"), "{message}");
     }
 
     #[test]
@@ -3596,6 +3769,59 @@ mod tests {
         reg.rows().remove(0)
     }
 
+    #[test]
+    fn a_stopped_row_of_layers_already_on_disk_is_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = ModelId::Qwen35_0_8b;
+        let manifest = Manifest::builtin(model);
+        let inspect = |_| PieceStore::inspect(dir.path().to_path_buf(), manifest);
+        let row = |detail: &str, state: TransferState| {
+            let reg = transfers::Transfers::new(By::Node);
+            let why = Why::new(Purpose::Serving, detail);
+            let name = model.to_string();
+            let t = reg.begin(Kind::Pieces, "1 pieces", &name, 100, &why);
+            match state {
+                TransferState::Stopped => t.stopped(StopReason::Restarted, None),
+                _ => t.done(),
+            }
+            reg.rows().remove(0)
+        };
+        let stopped = |detail| row(detail, TransferState::Stopped);
+        assert!(!left_nothing(&stopped("layers 0..1"), inspect));
+        for (id, entry) in manifest.node_pieces() {
+            if matches!(id, PieceId::Trunk(0)) {
+                let file = std::fs::File::create(dir.path().join(format!("{}.bin", id.key())));
+                file.unwrap().set_len(entry.bytes()).unwrap();
+            }
+        }
+        assert!(left_nothing(&stopped("layers 0..1"), inspect));
+        assert!(left_nothing(&stopped("layers 0..1 (from disk)"), inspect));
+        // What is really missing stays as it is, and so does what did not stop.
+        assert!(!left_nothing(&stopped("layers 0..2"), inspect));
+        assert!(!left_nothing(&stopped("layers 0..1 and 3..4"), inspect));
+        assert!(!left_nothing(&stopped(""), inspect));
+        assert!(!left_nothing(
+            &row("layers 0..1", TransferState::Done),
+            inspect
+        ));
+    }
+
+    #[test]
+    fn the_library_counts_the_bytes_of_a_file_still_downloading() {
+        let running = row(
+            "qwen3-4b",
+            TransferState::Downloading,
+            By::Api,
+            Purpose::Client,
+        );
+        let done = row("qwen3-4b", TransferState::Done, By::Api, Purpose::Client);
+        let rows = [running, done];
+        // 50 bytes of 200 are complete files; the running one adds its 10.
+        assert_eq!(with_in_flight(50, 200, &rows, "qwen3-4b"), (60, 30.0));
+        assert_eq!(with_in_flight(50, 200, &rows, "qwen3-14b"), (50, 25.0));
+        assert_eq!(with_in_flight(195, 200, &rows, "qwen3-4b"), (200, 100.0));
+    }
+
     #[tokio::test]
     async fn downloads_lists_the_rows_of_this_process() {
         let dir = tempfile::tempdir().unwrap();
@@ -3681,7 +3907,7 @@ mod tests {
 
     #[test]
     fn the_refusal_for_disk_goes_away_when_the_download_is_accepted() {
-        refuse_for_disk("forgotten-205", None, 1 << 30, 5 << 30).unwrap();
+        refuse_for_disk("forgotten-205", None, false, 1 << 30, 5 << 30).unwrap();
         let has = || {
             transfers::global()
                 .rows()
@@ -3754,7 +3980,7 @@ mod tests {
 
     #[test]
     fn a_download_refused_for_disk_space_leaves_a_row() {
-        let why = refuse_for_disk("refused-205", None, 1 << 30, 5 << 30).unwrap();
+        let why = refuse_for_disk("refused-205", None, false, 1 << 30, 5 << 30).unwrap();
         assert!(why.starts_with("not enough disk"), "{why}");
         let row = transfers::global()
             .rows()
@@ -3763,7 +3989,7 @@ mod tests {
             .unwrap();
         assert_eq!(row.state, TransferState::Stopped);
         assert_eq!(row.reason, Some(StopReason::NoSpace));
-        assert!(refuse_for_disk("fits-205", None, 5 << 30, 1 << 30).is_none());
+        assert!(refuse_for_disk("fits-205", None, false, 5 << 30, 1 << 30).is_none());
     }
 
     #[tokio::test]
@@ -4442,6 +4668,8 @@ mod tests {
             Json(ConfirmedRequest {
                 id: "qwen3-4b".into(),
                 confirm: true,
+                client_only: false,
+                resume: false,
             }),
         )
         .await;
@@ -4453,6 +4681,8 @@ mod tests {
             Json(ConfirmedRequest {
                 id: "qwen3-4b".into(),
                 confirm: false,
+                client_only: false,
+                resume: false,
             }),
         )
         .await;
@@ -4464,6 +4694,8 @@ mod tests {
             Json(ConfirmedRequest {
                 id: "otro".into(),
                 confirm: true,
+                client_only: false,
+                resume: false,
             }),
         )
         .await;
@@ -4492,6 +4724,8 @@ mod tests {
             Json(ConfirmedRequest {
                 id: "qwen3-4b".into(),
                 confirm: true,
+                client_only: false,
+                resume: false,
             }),
         )
         .await;
@@ -4530,6 +4764,8 @@ mod tests {
             Json(ConfirmedRequest {
                 id: id.into(),
                 confirm,
+                client_only: false,
+                resume: false,
             }),
         )
         .await
@@ -4870,6 +5106,8 @@ mod tests {
             Json(ConfirmedRequest {
                 id: "qwen3.5-0.8b".into(),
                 confirm: true,
+                client_only: false,
+                resume: false,
             })
         };
         let downloaded = download(State(shared(&api)), origin_only(), confirmed()).await;

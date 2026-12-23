@@ -21,6 +21,15 @@ export struct TransferRow {
     resume: string,
 }
 
+// A model with something on this PC (see `view::DiskRow`).
+export struct DiskRow {
+    id: string,
+    name: string,
+    size: string,
+    note: string,
+    can-delete: bool,
+}
+
 component Tab inherits Rectangle {
     in property <string> text;
     in property <bool> active;
@@ -84,17 +93,24 @@ export component DownloadsPage inherits Rectangle {
     // What this node sent: per node, and the total as a sentence.
     in property <[KeyValue]> sent;
     in property <string> sent-total;
-    // The disk summary the screen always had.
-    in property <[KeyValue]> disk;
     in property <string> data-state;
     in property <bool> read-only;
     in property <bool> folder-hint;
     in property <bool> folder-picker-enabled;
+    // The models on this PC and what they all take.
+    in property <[DiskRow]> on-disk;
+    in property <string> on-disk-total;
+    // What went wrong with the last order or download, empty for nothing.
+    in property <string> order-notice;
+    // False while the API does not answer: the rows stay, the buttons do nothing.
+    in property <bool> fresh;
+    callback delete(string);
     callback resume(string);
+    // The row waiting for the person to confirm its deletion.
+    property <string> deleting;
     callback pick-models-folder();
     // 0 the downloads, 1 what this node sent.
     property <int> tab: 0;
-    property <bool> disk-open: false;
 
     function bar-color(kind: int) -> color {
         kind == 0 ? Theme.accent : kind == 1 ? Theme.muted : kind == 2 ? Theme.ok : Theme.warn
@@ -148,6 +164,11 @@ export component DownloadsPage inherits Rectangle {
                 color: Theme.text;
                 wrap: word-wrap;
             }
+        }
+        if root.order-notice != "": Text {
+            text: root.order-notice;
+            color: Theme.bad;
+            wrap: word-wrap;
         }
         ScrollView {
             vertical-stretch: 1;
@@ -243,34 +264,78 @@ export component DownloadsPage inherits Rectangle {
                     color: Theme.muted;
                 }
                 if root.tab == 1: VerticalLayout { spacing: Theme.space-s; for row in root.sent: KeyValueLine { key: row.key; value: row.value; } }
-                if root.tab == 0: Rectangle {
-                    height: 32px;
-                    border-radius: Theme.radius-s;
-                    background: disk-touch.has-hover ? Theme.hover : transparent;
-                    accessible-role: button;
-                    accessible-label: @tr("On disk");
-                    accessible-expanded: root.disk-open;
-                    accessible-action-default => {
-                        root.disk-open = !root.disk-open;
-                    }
-                    Text {
-                        x: Theme.space-m;
-                        text: (root.disk-open ? "▾ " : "▸ ") + @tr("On disk");
-                        color: Theme.text;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
-                    disk-touch := TouchArea {
-                        clicked => {
-                            root.disk-open = !root.disk-open;
+                if root.tab == 0 && root.on-disk.length > 0: Text {
+                    text: @tr("On this PC · {}", root.on-disk-total);
+                    color: Theme.text;
+                    font-weight: 700;
+                }
+                if root.tab == 0: VerticalLayout { spacing: Theme.space-s; for row in root.on-disk: Rectangle {
+                    background: Theme.surface;
+                    border-radius: Theme.radius-m;
+                    VerticalLayout {
+                        padding: Theme.space-m;
+                        spacing: Theme.space-s;
+                        HorizontalLayout {
+                            spacing: Theme.space-m;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                Text {
+                                    text: row.name;
+                                    color: Theme.text;
+                                    overflow: elide;
+                                }
+                                if row.note != "": Text {
+                                    text: row.note;
+                                    color: Theme.muted;
+                                    font-size: Theme.font-small;
+                                    overflow: elide;
+                                }
+                            }
+                            Text {
+                                text: row.size;
+                                color: Theme.muted;
+                                vertical-alignment: center;
+                            }
+                            if row.can-delete && !root.read-only: Action {
+                                text: @tr("Delete");
+                                label: @tr("Delete {}", row.name);
+                                enabled: root.fresh;
+                                clicked => {
+                                    root.deleting = row.id;
+                                }
+                            }
+                        }
+                        if root.deleting == row.id: HorizontalLayout {
+                            spacing: Theme.space-m;
+                            Text {
+                                text: @tr("Delete {} from this PC? It frees up to {}.", row.name, row.size);
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                wrap: word-wrap;
+                            }
+                            Action {
+                                text: @tr("Confirm");
+                                label: @tr("Confirm");
+                                primary: true;
+                                enabled: root.fresh;
+                                clicked => {
+                                    root.deleting = "";
+                                    root.delete(row.id);
+                                }
+                            }
+                            Action {
+                                text: @tr("Cancel");
+                                label: @tr("Cancel");
+                                clicked => {
+                                    root.deleting = "";
+                                }
+                            }
                         }
                     }
-                }
-                if root.tab == 0 && root.disk-open && root.disk.length == 0: Text {
-                    text: root.data-state != "" ? root.data-state : @tr("No data.");
-                    color: Theme.muted;
-                }
-                if root.tab == 0 && root.disk-open: VerticalLayout { spacing: Theme.space-s; for row in root.disk: KeyValueLine { key: row.key; value: row.value; } }
+                } }
+
             }
         }
     }

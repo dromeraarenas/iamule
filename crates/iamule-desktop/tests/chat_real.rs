@@ -22,7 +22,7 @@ fn ask(session: &mut ChatSession, text: &str, api: &str) -> (usize, f64, f64) {
             first.get_or_insert(started.elapsed().as_secs_f64());
         }
         if let Event::Failed(why) = &event {
-            panic!("the answer failed: {why}");
+            panic!("the answer failed: {why:?}");
         }
         session.on_event(generation, event, 1_765_000_001);
     });

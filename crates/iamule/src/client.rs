@@ -423,6 +423,19 @@ impl std::fmt::Display for Unloaded {
     }
 }
 
+/// This machine lacks a part of the model that asking takes, and may not download it:
+/// the API says so with its own `code`.
+#[derive(Debug)]
+pub struct NotDownloaded(pub String);
+
+impl std::fmt::Display for NotDownloaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotDownloaded {}
+
 /// What `e` says if it means the conversation does not fit, in the model's
 /// context or in a node's memory for it.
 pub fn unfit(e: &anyhow::Error) -> Option<String> {
@@ -1083,12 +1096,12 @@ impl ModelParts {
             let needed = tokio::task::spawn_blocking(move || needed(model, &pieces)).await??;
             let bytes: u64 = (needed.iter()).filter(|n| !n.here).map(|n| n.bytes).sum();
             if bytes > 0 {
-                bail!(
+                bail!(NotDownloaded(format!(
                     "the network serves {model}, and this machine lacks its first and last \
                      step ({} to download): start the API again with -y, or answer yes when \
                      it asks",
                     models::human(bytes)
-                );
+                )));
             }
         }
         let assume_yes = downloads == Downloads::Yes;

@@ -10,6 +10,9 @@ pub const MODEL_FILE: &str = "iamule-ui-model.txt";
 /// The draft is chosen apart from the network model, so choosing it never
 /// loses the `--model-id` the next start passes.
 pub const DRAFT_FILE: &str = "iamule-ui-draft.txt";
+/// The id of the most capable model the person accepted to move up to (read with
+/// [`read_selected`]); a node of the app does not go past it without asking.
+pub const UPGRADE_FILE: &str = "iamule-ui-upgrade.txt";
 /// `off` makes the node `join` the network instead of `serve` it.
 pub const SHARE_FILE: &str = "iamule-ui-share.txt";
 
@@ -65,9 +68,47 @@ pub fn read_share(file: &Path) -> bool {
     read_unless_off(file)
 }
 
-/// Whether the node may download the pieces it chooses to serve; anything but `off` is yes.
-pub fn read_download(file: &Path) -> bool {
-    read_unless_off(file)
+/// The word that allows downloading in Local mode too. A plain `on` (older versions
+/// wrote it on Internet) does not.
+const LOCAL_DOWNLOAD: &str = "local";
+
+/// The words of the download file.
+#[derive(PartialEq)]
+enum SavedDownload {
+    On,
+    Local,
+    Off,
+}
+
+/// `None` if nothing was saved, or nothing this version understands.
+fn saved_download(file: &Path) -> Option<SavedDownload> {
+    let text = fs::read_to_string(file).ok()?;
+    match text.trim().to_ascii_lowercase().as_str() {
+        "on" => Some(SavedDownload::On),
+        LOCAL_DOWNLOAD => Some(SavedDownload::Local),
+        "off" => Some(SavedDownload::Off),
+        _ => None,
+    }
+}
+
+/// What the person saved about downloading: `on`, `local`, `off`, or nothing (never
+/// asked). Without it only Internet downloads (see `Supervisor::download`).
+pub fn read_saved_download(file: &Path) -> Option<bool> {
+    saved_download(file).map(|saved| saved != SavedDownload::Off)
+}
+
+/// Whether the person allowed downloading while in Local mode.
+pub fn allows_local_download(file: &Path) -> bool {
+    saved_download(file) == Some(SavedDownload::Local)
+}
+
+/// Saves the download choice made in `mode`.
+pub fn write_download(file: &Path, on: bool, mode: Mode) -> anyhow::Result<()> {
+    if on && mode == Mode::Local {
+        crate::files::write_atomic(file, LOCAL_DOWNLOAD)
+    } else {
+        write_switch(file, on)
+    }
 }
 
 /// Reads the saved network choice. Only the shape is checked here (a model id:
@@ -120,6 +161,36 @@ mod tests {
         for (text, share) in [("off\n", false), ("x", true), ("on", true)] {
             let (_dir, file) = read_with(text);
             assert_eq!(read_share(&file), share, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_download_choice_is_only_what_the_person_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_saved_download(&dir.path().join("missing")), None);
+        for (text, saved) in [
+            ("on", Some(true)),
+            ("local", Some(true)),
+            ("OFF\n", Some(false)),
+            ("x", None),
+        ] {
+            let (_dir, file) = read_with(text);
+            assert_eq!(read_saved_download(&file), saved, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_yes_given_in_local_mode_allows_downloading_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        for (on, mode, word, local) in [
+            (true, Mode::Internet, "on", false),
+            (true, Mode::Local, "local", true),
+            (false, Mode::Local, "off", false),
+        ] {
+            write_download(&file, on, mode).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), word);
+            assert_eq!(allows_local_download(&file), local);
         }
     }
 

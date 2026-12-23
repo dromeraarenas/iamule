@@ -13,6 +13,9 @@ pub const UPDATES_FILE: &str = "iamule-app-updates.txt";
 /// When GitHub was last asked and the latest release it gave: `<unix seconds> [<version>]`.
 pub const CHECKED_FILE: &str = "iamule-app-update-check.txt";
 
+/// The newest version the person already answered about ("not now" or "update").
+pub const ASKED_FILE: &str = "iamule-app-update-asked.txt";
+
 /// GitHub is asked at most once a day...
 pub const DAY: u64 = 24 * 60 * 60;
 /// ...or sooner when a node about announces a newer version, but not within six hours of
@@ -75,6 +78,25 @@ pub fn status_text(enabled: bool, checked: Option<Checked>) -> String {
         Some(latest) => fill(&tr("IAMule {} is available."), &[&latest]),
         None => fill(&tr("IAMule {} is up to date."), &[&Version::current()]),
     }
+}
+
+/// The version to ask "update now?" about: the one offered, unless already answered.
+pub fn to_ask(offered: Option<Version>, answered: Option<Version>) -> Option<Version> {
+    offered.filter(|v| answered != Some(*v))
+}
+
+pub fn read_asked(file: &Path) -> Option<Version> {
+    Version::parse(std::fs::read_to_string(file).ok()?.trim())
+}
+
+pub fn write_asked(file: &Path, version: Version) -> anyhow::Result<()> {
+    write_atomic(file, &version.to_string())
+}
+
+/// What a check asked for by hand says when there was no answer (with one, the usual
+/// line says it).
+pub fn check_failed_text() -> String {
+    tr("Could not check for updates: GitHub did not answer.")
 }
 
 /// The most characters of the release notes the quick panel shows.
@@ -249,6 +271,34 @@ mod tests {
         assert!(status_text(true, checked(5, Some(&current))).contains("al día"));
         assert!(status_text(true, checked(5, Some("99.0.0"))).contains("99.0.0"));
         assert_eq!(status_text(false, checked(5, Some("99.0.0"))), "");
+    }
+
+    #[test]
+    fn a_new_version_is_asked_about_once() {
+        assert_eq!(to_ask(None, None), None);
+        assert_eq!(to_ask(Some(v("99.0.0")), None), Some(v("99.0.0")));
+        assert_eq!(to_ask(Some(v("99.0.0")), Some(v("99.0.0"))), None);
+        assert_eq!(
+            to_ask(Some(v("99.1.0")), Some(v("99.0.0"))),
+            Some(v("99.1.0"))
+        );
+    }
+
+    #[test]
+    fn the_answered_version_is_saved_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(ASKED_FILE);
+        assert_eq!(read_asked(&file), None);
+        write_asked(&file, v("0.13.0")).unwrap();
+        assert_eq!(read_asked(&file), Some(v("0.13.0")));
+    }
+
+    #[test]
+    fn a_check_asked_for_by_hand_says_when_it_fails() {
+        assert_eq!(
+            check_failed_text(),
+            "No se ha podido buscar actualizaciones: GitHub no ha respondido."
+        );
     }
 
     #[test]

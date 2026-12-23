@@ -51,8 +51,41 @@ pub enum Event {
     Notice(String),
     Usage(Usage),
     /// The answer failed: the API's message, or "the API did not answer".
-    Failed(String),
+    Failed(Failure),
     Done,
+}
+
+/// Why an answer failed: the API's message and, if it names one, its `code`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Failure {
+    pub message: String,
+    pub code: Option<String>,
+}
+
+impl Failure {
+    /// What the `error` of an API body says, if it says something.
+    fn of(body: &Value) -> Option<Self> {
+        let error = &body["error"];
+        Some(Self {
+            message: error["message"].as_str()?.to_string(),
+            code: error["code"].as_str().map(str::to_string),
+        })
+    }
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            code: None,
+        }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
 }
 
 /// Whether `why` (a `Failed` text) is a refusal that goes away once the node has loaded
@@ -144,8 +177,8 @@ impl Reader {
                 .into_iter()
                 .collect();
         }
-        if let Some(message) = json["error"]["message"].as_str() {
-            return vec![Event::Failed(message.to_string())];
+        if let Some(failure) = Failure::of(&json) {
+            return vec![Event::Failed(failure)];
         }
         self.chunk(&json)
     }
@@ -214,11 +247,11 @@ pub fn stream(
         let status = response.status();
         let mut text = String::new();
         let _ = (response.body_mut().as_reader().take(1 << 20)).read_to_string(&mut text);
-        let message = serde_json::from_str::<Value>(&text)
+        let failure = serde_json::from_str::<Value>(&text)
             .ok()
-            .and_then(|json| json["error"]["message"].as_str().map(str::to_string));
+            .and_then(|json| Failure::of(&json));
         return on(Event::Failed(
-            message.unwrap_or_else(|| format!("the API answered {status}")),
+            failure.unwrap_or_else(|| format!("the API answered {status}").into()),
         ));
     }
     let mut reader = Reader::default();
@@ -454,9 +487,10 @@ mod tests {
         let (addr, _) = serve_seen(http("400 Bad Request", refusal));
         assert_eq!(
             events_of(&addr),
-            [Event::Failed(
-                "This model's maximum context length is 40960 tokens.".into()
-            )]
+            [Event::Failed(Failure {
+                message: "This model's maximum context length is 40960 tokens.".into(),
+                code: Some("context_length_exceeded".into()),
+            })]
         );
     }
 

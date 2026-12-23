@@ -33,11 +33,15 @@ copy /y target-arm64\aarch64-pc-windows-msvc\release\iamule-app.exe dist\iamule-
 copy /y packaging\windows\install.cmd dist\install.cmd >nul
 copy /y packaging\windows\install.ps1 dist\install.ps1 >nul
 copy /y packaging\windows\uninstall.ps1 dist\uninstall.ps1 >nul
+copy /y packaging\windows\firewall.ps1 dist\firewall.ps1 >nul
 rem No GPU folders: there is no GPU package pinned for ARM.
-tar.exe -a -c -f "%ZIP%" -C dist iamule.exe iamule-app.exe install.cmd install.ps1 uninstall.ps1
+tar.exe -a -c -f "%ZIP%" -C dist iamule.exe iamule-app.exe install.cmd install.ps1 uninstall.ps1 firewall.ps1
 if errorlevel 1 exit /b 1
-rem SHA256SUMS: one line per zip in dist (this one and the x64 one, if built), as sha256sum prints it, in LF.
-powershell -NoProfile -Command "$lines = Get-ChildItem dist\*.zip | ForEach-Object { '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name }; [IO.File]::WriteAllText('dist\SHA256SUMS', (($lines -join [char]10) + [char]10), [Text.UTF8Encoding]::new($false))"
+rem The "Next, Next" installer of the same files (skipped, with a warning, without Inno Setup).
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-setup.ps1 -Version %VERSION% -Arch arm64
+if errorlevel 1 exit /b 1
+rem SHA256SUMS: one line per zip and setup.exe in dist (this one and the x64 one, if built), as sha256sum prints it, in LF.
+powershell -NoProfile -Command "$lines = Get-ChildItem dist\*.zip, dist\*-setup.exe | ForEach-Object { '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name }; [IO.File]::WriteAllText('dist\SHA256SUMS', (($lines -join [char]10) + [char]10), [Text.UTF8Encoding]::new($false))"
 if errorlevel 1 exit /b 1
 echo Ready: %ZIP%
 exit /b 0

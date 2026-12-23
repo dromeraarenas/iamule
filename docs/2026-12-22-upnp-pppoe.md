@@ -79,8 +79,34 @@ redirección de ese puerto aunque la LAN siga escuchando.
 - Solo hay un `igd-next` en `Cargo.lock`, para que la prueba cubra el que usa
   `libp2p-upnp`.
 
-**Pendiente:** ver el nodo ya arreglado abriendo un puerto en el router real. No
-se ejecutaron más programas temporales porque Windows pide permisos de red que
-en este PC no se pueden aceptar. Para comprobarlo hace falta quitar la
-redirección manual del 4664 (o usar otro puerto) y consultar
-`GetSpecificPortMappingEntry`: el cliente debe ser la dirección de la LAN.
+## Después: «UPnP: no router answered» (mismo día)
+
+La sospecha era un cambio en `search_gateway` de `igd-next` 0.18. **Descartada**:
+contra el router, en el mismo momento y desde el mismo ejecutable,
+
+| Búsqueda | Resultado |
+|---|---|
+| 0.17.1, socket en `0.0.0.0` | sin respuesta en 10 s |
+| 0.18.0, socket en `0.0.0.0` | sin respuesta en 10 s |
+| 0.18.0, socket en 192.168.1.53 | router encontrado en menos de 100 ms |
+
+El `iamule.exe` 0.12.2 ya publicado (0.17.1 sin parche) falló igual.
+
+**Causa:** la búsqueda (multicast SSDP a 239.255.255.250) sale por la interfaz que
+Windows elige para multicast, que en este PC era la de WSL (172.27.80.1), aunque
+su métrica sea peor que la de la Wi-Fi. Depende del estado de los adaptadores, no
+de la compilación; eso explica que unas veces funcionara y otras no.
+
+**Arreglo** (tercer cambio de `vendor/libp2p-upnp`): se busca primero desde la
+dirección de la ruta por defecto (si es IPv4 privada) y, si no contesta nadie,
+desde `0.0.0.0` como antes. Si no hay router, el aviso tarda ahora 20 s en vez de
+10 s.
+
+Pruebas: `cargo test --release -p libp2p-upnp` (la copia no es miembro del
+espacio de trabajo y `cargo test` a secas no las ejecuta).
+
+**Verificado en el router:** con el nodo arreglado y sin `--port`, 4664 TCP y UDP
+quedan hacia 192.168.1.53 (`GetSpecificPortMappingEntry`). El registro del nodo
+sigue nombrando las direcciones virtuales («successfully mapped … 172.27.80.1»)
+porque muestra la dirección de escucha, no la que recibe el router. Las
+redirecciones de prueba se borraron.

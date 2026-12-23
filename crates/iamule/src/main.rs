@@ -46,6 +46,10 @@ mod remembered;
 mod remote;
 mod router;
 mod selftest;
+// The wizard of `install.sh`; also built by the tests on Windows, where they are run.
+#[cfg(any(unix, test))]
+#[cfg_attr(windows, allow(dead_code))]
+mod setup;
 mod store;
 #[cfg(test)]
 mod testserver;
@@ -65,8 +69,8 @@ mod whole;
 
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -140,6 +144,10 @@ enum Command {
     Plan(plan::PlanArgs),
     /// Update IAMule to the latest release: download it from GitHub, check its signature and install it.
     Update(update::UpdateArgs),
+    /// The wizard that asks for the folders and runs the installer (`install.sh`).
+    #[cfg(unix)]
+    #[command(hide = true)]
+    Setup(setup::SetupArgs),
     /// Pin every piece of a model file by SHA-256 and print the manifest as JSON.
     #[command(hide = true)]
     Manifest(manifest::ManifestArgs),
@@ -186,6 +194,11 @@ struct NetArgs {
     /// Don't discover peers on the local network.
     #[arg(long, global = true)]
     no_mdns: bool,
+
+    /// Set by the app, which asks the person: an automatic node does not move up to a
+    /// more capable model until they say yes.
+    #[arg(long, global = true, hide = true)]
+    ask_upgrade: bool,
 
     /// Don't use the internet to find or reach peers: no public DHT, no UPnP, no relays.
     #[arg(long, global = true)]
@@ -651,6 +664,8 @@ async fn main() -> Result<()> {
         Some(Command::Bench(args)) => bench::run(args, cli.model_id, cli.net.yes).await,
         Some(Command::Plan(args)) => plan::run(args),
         Some(Command::Update(args)) => update::run(args, cli.net.yes),
+        #[cfg(unix)]
+        Some(Command::Setup(args)) => tokio::task::spawn_blocking(move || setup::run(args)).await?,
         Some(Command::Manifest(args)) => manifest::run(args, cli.model_id.unwrap_or_default()),
         Some(Command::Seed(args)) => store::seed(args, cli.model_id.unwrap_or_default()),
         Some(Command::Bundle(args)) => bundle::run(args),
@@ -814,7 +829,17 @@ impl Round {
         crate::transfers::persist_beside(&status_file, crate::transfers::By::Node);
         let auto = match model {
             Some(model) => fixed_auto(model, pieces, yes, by_hand.is_some()).await?,
-            None => ladder_auto(pieces, net.yes).await?,
+            None => {
+                let upgrade_file = if net.ask_upgrade {
+                    Some(iamule_control::beside(
+                        &net.identity_file()?,
+                        iamule_control::UPGRADE_FILE,
+                    ))
+                } else {
+                    None
+                };
+                ladder_auto(pieces, net.yes, upgrade_file).await?
+            }
         };
         let changed = changed_choice(choice_file, by_hand);
         let Some(auto) = auto else {
@@ -927,10 +952,39 @@ fn rungs_accepted(may_download: bool, on_disk: &[bool]) -> u8 {
         .fold(0u8, |mask, i| mask | 1 << i)
 }
 
+/// The ceiling a node that asks before moving up starts with: the most capable rung
+/// among those with a node piece on disk (`has_pieces`, per rung) and the one the
+/// person `accepted`; `usize::MAX` if there is neither, so its first choice is free.
+fn upgrade_ceiling(ladder: &Ladder, has_pieces: &[bool], accepted: Option<ModelId>) -> usize {
+    let on_disk = has_pieces.iter().position(|&has| has);
+    let accepted = accepted.and_then(|id| ladder.rung_of_id(id));
+    (on_disk.into_iter().chain(accepted))
+        .min()
+        .unwrap_or(usize::MAX)
+}
+
+/// Raises `ceiling` as the person accepts more capable models in `file`, until the
+/// round that reads it is over (each round follows its own).
+async fn follow_upgrade(file: PathBuf, ladder: &'static Ladder, ceiling: Weak<AtomicUsize>) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let Some(ceiling) = ceiling.upgrade() else {
+            return;
+        };
+        let accepted = ui_status::chosen_model(&file);
+        ceiling.fetch_min(upgrade_ceiling(ladder, &[], accepted), Ordering::Relaxed);
+    }
+}
+
 /// An automatic node of the ladder (red estable 5.2): it asks once whether it may
 /// download the three models. If not, it serves only those whose pieces are all on
 /// disk already, and its memory counts only for those; `None` if there are none.
-async fn ladder_auto(pieces: Option<PathBuf>, assume_yes: bool) -> Result<Option<auto::Auto>> {
+/// With `upgrade_file`, it moves up past what it has only once accepted there.
+async fn ladder_auto(
+    pieces: Option<PathBuf>,
+    assume_yes: bool,
+    upgrade_file: Option<PathBuf>,
+) -> Result<Option<auto::Auto>> {
     ensure!(
         pieces.is_none(),
         "--pieces needs --model-id: each model of the ladder keeps its own store"
@@ -939,6 +993,16 @@ async fn ladder_auto(pieces: Option<PathBuf>, assume_yes: bool) -> Result<Option
     auto::check_meter(&*meter).context(AUTO_NEEDS_METER)?;
     let gpu = auto_gpu()?;
     let ladder = Ladder::builtin();
+    // A GGUF already on disk counts as downloaded before the rungs are accepted: a node
+    // that may not download would otherwise serve nothing until the API had adopted it.
+    let ids = ladder.ids();
+    tokio::task::spawn_blocking(move || {
+        store::adopt(
+            ids.into_iter()
+                .map(|id| (store::pieces_dir(id), Manifest::builtin(id))),
+        )
+    })
+    .await?;
     let served = (ladder.rungs.iter())
         .map(|rung| {
             let manifest = Manifest::builtin(rung.id);
@@ -992,6 +1056,16 @@ async fn ladder_auto(pieces: Option<PathBuf>, assume_yes: bool) -> Result<Option
         "this node serves the model the network can afford, chooses what to hold of it \
          by itself and follows the memory the PC can spare"
     );
+    let ceiling = upgrade_file.map(|file| {
+        let has_pieces: Vec<bool> = (served.iter())
+            .map(|m| m.manifest.node_pieces().any(|(id, _)| m.store.has(&id)))
+            .collect();
+        let accepted = ui_status::chosen_model(&file);
+        let start = upgrade_ceiling(ladder, &has_pieces, accepted);
+        let ceiling = Arc::new(AtomicUsize::new(start));
+        tokio::spawn(follow_upgrade(file, ladder, Arc::downgrade(&ceiling)));
+        ceiling
+    });
     // Whichever it starts with, it holds nothing until it has chosen.
     let first = served[accepts.trailing_zeros() as usize].clone();
     Ok(Some(auto::Auto {
@@ -1004,6 +1078,7 @@ async fn ladder_auto(pieces: Option<PathBuf>, assume_yes: bool) -> Result<Option
             ladder: ladder.clone(),
             models: served,
             accepts,
+            ceiling,
         }),
     }))
 }
@@ -1248,6 +1323,39 @@ mod tests {
         assert_eq!(
             rungs_accepted(false, &[false, true, false, true, false]),
             0b01010
+        );
+    }
+
+    #[tokio::test]
+    async fn following_the_upgrades_ends_with_its_round() {
+        let ceiling = Arc::new(AtomicUsize::new(0));
+        let follow = tokio::spawn(follow_upgrade(
+            PathBuf::from("no-such-file"),
+            Ladder::builtin(),
+            Arc::downgrade(&ceiling),
+        ));
+        drop(ceiling);
+        tokio::time::timeout(Duration::from_secs(10), follow)
+            .await
+            .expect("still following")
+            .unwrap();
+    }
+
+    #[test]
+    fn the_upgrade_ceiling_is_the_best_of_the_disk_and_the_yes() {
+        let ladder = Ladder::builtin();
+        let id = |i: usize| Some(ladder.rungs[i].id);
+        let none = [false; 5];
+        assert_eq!(upgrade_ceiling(ladder, &none, None), usize::MAX);
+        let disk = [false, false, true, false, true];
+        assert_eq!(upgrade_ceiling(ladder, &disk, None), 2);
+        assert_eq!(upgrade_ceiling(ladder, &disk, id(1)), 1);
+        assert_eq!(upgrade_ceiling(ladder, &disk, id(3)), 2);
+        assert_eq!(upgrade_ceiling(ladder, &none, id(3)), 3);
+        // A model that is not on the ladder accepts nothing.
+        assert_eq!(
+            upgrade_ceiling(ladder, &none, Some(ModelId::Qwen35_0_8b)),
+            usize::MAX
         );
     }
 

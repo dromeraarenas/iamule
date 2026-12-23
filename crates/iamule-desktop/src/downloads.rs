@@ -47,6 +47,9 @@ pub struct Row {
     pub peer_fallbacks: u32,
     /// The id to order again to resume it; only the API gives it.
     pub resume: Option<String>,
+    /// Unix seconds.
+    pub started: u64,
+    pub updated: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

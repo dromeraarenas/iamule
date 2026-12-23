@@ -35,6 +35,8 @@ pub mod tokio;
 #[cfg(feature = "tokio")]
 pub use behaviour::Event;
 
+use std::net::IpAddr;
+
 /// IAMule patch: the client a router is asked to forward a listen address to,
 /// which is the address this PC reaches the router from. A PC with virtual
 /// adapters (Hyper-V, WSL) also listens on their private addresses, and a router
@@ -43,12 +45,56 @@ pub fn internal_client(
     router: std::net::SocketAddr,
     listen: std::net::SocketAddr,
 ) -> std::net::SocketAddr {
+    let reached_from = source_towards(router);
+    std::net::SocketAddr::new(reached_from.unwrap_or(listen.ip()), listen.port())
+}
+
+/// The address this PC would send to `destination` from.
+fn source_towards(destination: std::net::SocketAddr) -> Option<IpAddr> {
     // Connecting a UDP socket only picks the route: nothing is sent.
-    let reached_from = std::net::UdpSocket::bind("0.0.0.0:0")
+    std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|socket| {
-            socket.connect(router)?;
+            socket.connect(destination)?;
             socket.local_addr()
         })
-        .map(|local| local.ip());
-    std::net::SocketAddr::new(reached_from.unwrap_or(listen.ip()), listen.port())
+        .map(|local| local.ip())
+        .ok()
+}
+
+/// IAMule patch: the addresses to search for the router from, in order. From an
+/// unbound socket the search leaves by whichever interface the OS picks for
+/// multicast, which on a PC with virtual adapters may not be the one the router
+/// is on, so the address of the default route goes first.
+#[cfg(any(feature = "tokio", test))]
+fn search_binds(default_route: Option<IpAddr>) -> Vec<std::net::SocketAddr> {
+    let lan = default_route.filter(|ip| matches!(ip, IpAddr::V4(ip) if ip.is_private()));
+    lan.into_iter()
+        .chain([std::net::Ipv4Addr::UNSPECIFIED.into()])
+        .map(|ip| std::net::SocketAddr::new(ip, 0))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binds(default_route: Option<&str>) -> Vec<String> {
+        search_binds(default_route.map(|ip| ip.parse().unwrap()))
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn the_router_is_searched_from_the_lan_before_wherever_the_os_picks() {
+        assert_eq!(binds(Some("192.168.1.53")), ["192.168.1.53:0", "0.0.0.0:0"]);
+    }
+
+    #[test]
+    fn a_default_route_that_is_not_a_lan_is_not_searched_from() {
+        // A VPN that takes the default route, a public address, or no route at all.
+        for route in [Some("100.79.147.35"), Some("8.8.4.4"), None] {
+            assert_eq!(binds(route), ["0.0.0.0:0"]);
+        }
+    }
 }

@@ -39,7 +39,7 @@ fn stream(session: &mut ChatSession, generation: u64, request: &Request, api: &s
     let token = iamule_control::local_token().expect("the local token of the running API");
     chat::stream(api, PANEL_ORIGIN, &token, request, &cancel, &mut |event| {
         if let Event::Failed(why) = &event {
-            panic!("the answer failed: {why}");
+            panic!("the answer failed: {why:?}");
         }
         session.on_event(generation, event, 1_765_000_001);
     });

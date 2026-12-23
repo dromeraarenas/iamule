@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use slint::{Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::agent_config::{self, ConfigKind};
 use crate::agents::{AgentsReply, Entry};
@@ -15,10 +15,11 @@ use crate::library::Library;
 use crate::markdown::{self, Block};
 use crate::session::ChatSession;
 use crate::status::Status;
-use crate::view::{self, BusyKind, SegmentKind, StateKind, TransferKind};
+use crate::view::{self, BusyKind, DownloadQuestion, SegmentKind, StateKind, TransferKind};
 use crate::{
-    ActivityRow, AgentRow, AppWindow, BlockKind, CatalogueRow, ChatBlock, ChatMessageRow, ChatRow,
-    KeyValue, ModelChoice, ModelRow, NodeRow, PeerRow, SegmentRow, TransferRow, VoteRow,
+    ActivityRow, AgentRow, AppWindow, BlockKind, ChatBlock, ChatMessageRow, ChatModelState,
+    ChatRow, DiskRow, KeyValue, ModelChoice, ModelRow, NodeRow, PeerRow, SegmentRow, TransferRow,
+    VoteRow,
 };
 
 /// What the window says when the API does not give a status.
@@ -79,13 +80,17 @@ pub struct Models {
     peers: Rc<VecModel<PeerRow>>,
     traffic: Rc<VecModel<KeyValue>>,
     models: Rc<VecModel<ModelRow>>,
-    catalogue: Rc<VecModel<CatalogueRow>>,
+    on_disk: Rc<VecModel<DiskRow>>,
     /// The last catalogue the API gave: the Downloads screen lists its models too.
     library: RefCell<Option<Library>>,
+    /// The last transfers, and the model of the chat: its progress is theirs.
+    transfer_rows: RefCell<Option<Downloads>>,
+    chat_model: RefCell<Option<String>>,
+    /// The closed selector's row without progress (its id is `auto` for a chat on Auto).
+    chat_current: RefCell<view::ChatModelOption>,
     nodes: Rc<VecModel<NodeRow>>,
     segments: Rc<VecModel<SegmentRow>>,
     votes: Rc<VecModel<VoteRow>>,
-    downloads: Rc<VecModel<KeyValue>>,
     transfers: Rc<VecModel<TransferRow>>,
     sent: Rc<VecModel<KeyValue>>,
     credits: Rc<VecModel<KeyValue>>,
@@ -116,6 +121,37 @@ fn key_values(rows: Vec<(String, String)>) -> Vec<KeyValue> {
             value: value.into(),
         })
         .collect()
+}
+
+/// Why the last order or download failed, on Downloads and on the chat; empty for none.
+pub fn set_order_notice(window: &AppWindow, text: &str) {
+    window.set_catalogue_notice(text.into());
+    window
+        .global::<ChatModelState>()
+        .set_order_notice(text.into());
+}
+
+fn model_choice(index: i32, option: &view::ChatModelOption) -> ModelChoice {
+    ModelChoice {
+        index,
+        label: option.label.as_str().into(),
+        sub: option.sub.as_str().into(),
+        help: option.help.as_str().into(),
+        bar: match option.usable {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        },
+        pc: option.pc,
+        net: option.net,
+        percent: SharedString::new(),
+        progress: 0.0,
+    }
+}
+
+fn set_progress(choice: &mut ModelChoice, fraction: f32) {
+    choice.percent = format!("{} %", (fraction * 100.0).floor()).into();
+    choice.progress = fraction;
 }
 
 fn state_kind(kind: StateKind) -> i32 {
@@ -159,12 +195,14 @@ impl Models {
             peers: Rc::default(),
             traffic: Rc::default(),
             models: Rc::default(),
-            catalogue: Rc::default(),
+            on_disk: Rc::default(),
+            transfer_rows: RefCell::default(),
+            chat_model: RefCell::default(),
+            chat_current: RefCell::default(),
             library: RefCell::default(),
             nodes: Rc::default(),
             segments: Rc::default(),
             votes: Rc::default(),
-            downloads: Rc::default(),
             transfers: Rc::default(),
             sent: Rc::default(),
             credits: Rc::default(),
@@ -184,11 +222,10 @@ impl Models {
         window.set_peers(ModelRc::from(me.peers.clone()));
         window.set_traffic(ModelRc::from(me.traffic.clone()));
         window.set_models(ModelRc::from(me.models.clone()));
-        window.set_catalogue(ModelRc::from(me.catalogue.clone()));
+        window.set_on_disk(ModelRc::from(me.on_disk.clone()));
         window.set_model_nodes(ModelRc::from(me.nodes.clone()));
         window.set_model_segments(ModelRc::from(me.segments.clone()));
         window.set_votes(ModelRc::from(me.votes.clone()));
-        window.set_downloads(ModelRc::from(me.downloads.clone()));
         window.set_transfers(ModelRc::from(me.transfers.clone()));
         window.set_sent(ModelRc::from(me.sent.clone()));
         window.set_credit_rows(ModelRc::from(me.credits.clone()));
@@ -280,11 +317,6 @@ impl Models {
                 })
                 .collect(),
         );
-        let library = self.library.borrow();
-        sync_model(
-            &self.downloads,
-            key_values(view::downloads_view(status, library.as_ref())),
-        );
         sync_model(&self.credits, key_values(view::credits_view(status)));
         window.set_folder_hint(view::needs_folder_hint(status));
         window.set_data_state(SharedString::new());
@@ -295,35 +327,29 @@ impl Models {
     pub fn show_library(&self, window: &AppWindow, library: Option<&Library>) {
         window.set_catalogue_fresh(library.is_some());
         let Some(library) = library else { return };
-        let view = view::catalogue_view(library);
+        let view = view::disk_view(library);
         sync_model(
-            &self.catalogue,
+            &self.on_disk,
             view.rows
                 .into_iter()
-                .map(|row| CatalogueRow {
+                .map(|row| DiskRow {
                     id: row.id.into(),
                     name: row.name.into(),
                     size: row.size.into(),
-                    memory: row.memory.into(),
-                    place: row.place.into(),
-                    state: row.state.into(),
-                    state_kind: state_kind(row.state_kind),
-                    chosen: row.chosen,
-                    can_choose: row.can_choose,
-                    can_download: row.can_download,
-                    can_delete: row.can_delete,
                     note: row.note.into(),
+                    can_delete: row.can_delete,
                 })
                 .collect(),
         );
-        window.set_auto_chosen(view.auto);
+        window.set_on_disk_total(view.total.into());
         // A failed download says so until the next one starts (from here or the web
         // panel); an order's own notice (set by the caller) stays while the last
         // download did not fail.
-        if !view.notice.is_empty() {
-            window.set_catalogue_notice(view.notice.into());
+        if library.download.error.is_some() {
+            // The chat says it only for its own model (`show_chat_progress`).
+            window.set_catalogue_notice(tr("The last download failed.").into());
         } else if library.download.running {
-            window.set_catalogue_notice(SharedString::new());
+            set_order_notice(window, "");
         }
         *self.library.borrow_mut() = Some(library.clone());
     }
@@ -331,8 +357,11 @@ impl Models {
     /// Shows every transfer of the node and of the API. Without an answer (the API is
     /// down, starting or older than this app) the page is emptied, so no row keeps
     /// showing a speed that is no longer true, and the dot of the sidebar goes out.
-    pub fn show_downloads(&self, window: &AppWindow, downloads: Option<&Downloads>) {
-        let Some(downloads) = downloads else {
+    pub fn show_downloads(&self, window: &AppWindow, downloads: Option<Downloads>) {
+        *self.transfer_rows.borrow_mut() = downloads;
+        self.show_chat_progress(window, self.library.borrow().as_ref());
+        let transfers = self.transfer_rows.borrow();
+        let Some(downloads) = transfers.as_ref() else {
             sync_model(&self.transfers, Vec::new());
             sync_model(&self.sent, Vec::new());
             window.set_downloads_banner(SharedString::new());
@@ -457,16 +486,77 @@ impl Models {
     /// The person typed in the selector's search: shows the models that match.
     pub fn search_chat_models(&self, query: &str) {
         *self.chat_model_query.borrow_mut() = query.to_string();
-        self.show_chat_model_rows();
+        self.show_chat_model_rows(self.library.borrow().as_ref());
     }
 
-    fn show_chat_model_rows(&self) {
+    /// The downloads as the chat shows them: in the closed selector, in the rows of the
+    /// list and under it. Read again on every poll.
+    fn show_chat_progress(&self, window: &AppWindow, library: Option<&Library>) {
+        let transfers = self.transfer_rows.borrow();
+        let chat_model = self.chat_model.borrow();
+        let current = self.chat_current.borrow();
+        let auto = current.id == "auto";
+        let shown = view::downloading_id(library, transfers.as_ref(), chat_model.as_deref(), auto);
+        let progress =
+            (shown.as_deref()).and_then(|id| view::chat_progress(library, transfers.as_ref(), id));
+        let state = window.global::<ChatModelState>();
+        let mut choice = model_choice(state.get_current().index, &current);
+        if let (Some(id), Some((_, fraction))) = (shown.as_deref(), &progress) {
+            set_progress(&mut choice, *fraction);
+            // Auto names the model it picks: the bar of another says which.
+            if auto && chat_model.as_deref() != Some(id) {
+                let name = self
+                    .chat_options
+                    .borrow()
+                    .iter()
+                    .find(|o| o.id == id)
+                    .map(|o| o.label.clone());
+                choice.label = format!("{} · {}", tr("Auto"), name.as_deref().unwrap_or(id)).into();
+            }
+        }
+        state.set_current(choice);
+        let (line, fraction) = progress.unwrap_or_default();
+        let failed = library.is_some_and(|l| {
+            l.download.error.is_some() && l.download.id.as_deref() == chat_model.as_deref()
+        });
+        let failed = if failed {
+            tr("The last download failed.")
+        } else {
+            String::new()
+        };
+        state.set_failed(failed.into());
+        state.set_progress(line.into());
+        state.set_fraction(fraction);
+        self.show_chat_model_rows(library);
+    }
+
+    /// The question before getting a model that is not on this PC, or none.
+    pub fn show_question(&self, window: &AppWindow, question: Option<DownloadQuestion>) {
+        let question = question.unwrap_or_default();
+        let state = window.global::<ChatModelState>();
+        state.set_ask_title(question.title.into());
+        state.set_ask_text(question.text.into());
+        state.set_ask_download(question.download);
+        state.set_ask_network(question.network);
+    }
+
+    fn show_chat_model_rows(&self, library: Option<&Library>) {
+        let transfers = self.transfer_rows.borrow();
         let options = self.chat_options.borrow();
+        // Asked of every row: with nothing downloading there is nothing to look for.
+        let busy = view::anything_downloading(library, transfers.as_ref());
         let rows = view::filter_chat_models(&options, &self.chat_model_query.borrow())
             .into_iter()
-            .map(|index| ModelChoice {
-                index: index as i32,
-                label: options[index].label.as_str().into(),
+            .map(|index| {
+                let option = &options[index];
+                let mut choice = model_choice(index as i32, option);
+                if busy
+                    && let Some((_, fraction)) =
+                        view::chat_progress(library, transfers.as_ref(), &option.id)
+                {
+                    set_progress(&mut choice, fraction);
+                }
+                choice
             })
             .collect();
         sync_model(&self.chat_model_rows, rows);
@@ -555,9 +645,24 @@ impl Models {
                 .collect(),
         );
         *self.chat_options.borrow_mut() = options;
-        self.show_chat_model_rows();
         window.set_chat_model_index(index as i32);
-        window.set_chat_model_label(view::model_label(fixed, session.answering()).into());
+        let current = view::chat_model_current(library, status, fixed);
+        let state = window.global::<ChatModelState>();
+        state.set_current(model_choice(index as i32, &current));
+        *self.chat_current.borrow_mut() = current;
+        let chat_model = view::chat_model_of(fixed, status);
+        let missing = chat_model.map(|id| view::missing_layers(library, id));
+        state.set_missing(missing.unwrap_or_default().into());
+        *self.chat_model.borrow_mut() = chat_model.map(str::to_string);
+        self.show_chat_progress(window, library);
+        window.set_chat_model_label(
+            view::model_label(
+                fixed,
+                view::chat_model_of(None, status),
+                session.answering(),
+            )
+            .into(),
+        );
         window.set_chat_context(view::context_text(open.usage.as_ref()).into());
     }
 

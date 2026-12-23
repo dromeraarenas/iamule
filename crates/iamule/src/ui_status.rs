@@ -13,18 +13,18 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
 use axum::http::HeaderMap;
-use iamule_net::Tramo;
+use iamule_net::{Holdings, Tramo};
 use serde::{Deserialize, Serialize};
 
 use crate::asker::Asker;
 use crate::catalogue;
 use crate::client::{self, Needed};
 use crate::clients;
-use crate::ladder::{LADDER_MARGIN, LADDER_UP_MARGIN, Ladder, offer_bytes};
+use crate::ladder::{LADDER_MARGIN, LADDER_UP_MARGIN, Ladder, Rung, in_mask, offer_bytes};
 use crate::library;
 use crate::manifest::Manifest;
 use crate::memory;
-use crate::models::{self, ModelId};
+use crate::models::{self, ModelId, Stars};
 use crate::models_dir::{self, ModelsDir};
 use crate::node::{self, CacheStatus};
 use crate::peers::{PeerTable, read_status_json, status_json_file};
@@ -95,7 +95,7 @@ impl Progress {
     }
 }
 
-fn percent(part: u64, total: u64) -> f64 {
+pub(crate) fn percent(part: u64, total: u64) -> f64 {
     if total == 0 {
         0.0
     } else {
@@ -192,6 +192,10 @@ pub struct ModelState {
     /// What the nodes offer each catalogue model against what it needs.
     #[serde(default)]
     pub fits: Vec<NetworkFit>,
+    /// A more capable model the network could serve than the one this PC's node
+    /// serves and does not accept yet: what the app asks about.
+    #[serde(default)]
+    pub upgrade: Option<String>,
 }
 
 /// Whether the network can serve a model with the memory its nodes offer: the piece bytes
@@ -205,13 +209,30 @@ pub struct NetworkFit {
 }
 
 /// The offer for `model` against its need, from the peer table (the rule of `rung_offers`).
+/// A rung of the ladder counts the nodes that would have to say yes too, so that it
+/// agrees with [`upgrade_of`].
 pub(crate) fn network_fit(table: &PeerTable, model: ModelId) -> NetworkFit {
-    let (ladder, rung, offers) = crate::api::rung_offers(table, model);
+    let (ladder, rung, mut offers) = crate::api::rung_offers(table, model);
+    if Ladder::builtin().rung_of_id(model).is_some() {
+        offers = table.offers_after_yes(Ladder::builtin());
+    }
     NetworkFit {
         id: model.to_string(),
         offered: Memory::of(ladder.offered(&offers, rung)),
         needed: Memory::of(ladder.needed(rung, LADDER_MARGIN).ceil() as u64),
     }
+}
+
+/// The most capable rung the network could serve, if every node that asks said yes, or that
+/// most nodes vote for, when it is above the one `node` (this PC's) serves and it
+/// does not accept it. A node that states no rungs is never asked.
+fn upgrade_of(table: &PeerTable, ladder: &Ladder, node: &Holdings) -> Option<ModelId> {
+    let served = ladder.rung_of(&node.model)?;
+    let affordable = ladder.affordable(&table.offers_after_yes(ladder));
+    let voted = ladder.network_rung(&table.votes(ladder));
+    let best = affordable.into_iter().chain(voted).min()?;
+    (best < served && node.accepts != 0 && !in_mask(node.accepts, best))
+        .then(|| ladder.rungs[best].id)
 }
 
 /// A rung: the pieces the nodes serve and the reserve to coordinate. The two
@@ -757,6 +778,12 @@ pub struct ConfirmedRequest {
     pub id: String,
     #[serde(default)]
     pub confirm: bool,
+    /// Download only what asking the model over the network needs (not for deletions).
+    #[serde(default)]
+    pub client_only: bool,
+    /// Resume a stopped download: the API knows whether it was of the client part only.
+    #[serde(default)]
+    pub resume: bool,
 }
 
 /// Whether the request carries exactly the allowed origin (the panel's).
@@ -840,7 +867,7 @@ pub(crate) fn snapshot(
     let node_json = node_file(status_file);
     let own_node = node_json.as_ref().and_then(own_node_id);
     let is_mine = |peer: &str| peer == me || own_node == Some(peer);
-    let ram = local_ram();
+    let mut ram = local_ram();
     // The node computes, and it says where in its status file; this process only knows
     // for itself (`api --local`).
     let engine = (node_json.as_ref())
@@ -883,6 +910,8 @@ pub(crate) fn snapshot(
             holdings,
         });
         if mine {
+            // What the node itself says it can give: its account, not this process's.
+            ram.offered = Memory::of(offer_bytes(holdings.ram));
             local_micros = holdings.layer_micros;
             served_layers = (holdings.tramos.iter())
                 .map(|t| (t.layers.end - t.layers.start) as usize)
@@ -918,6 +947,13 @@ pub(crate) fn snapshot(
         .map(|rung| rung.id.to_string())
         .collect();
     let votes = ui_network::votes(&holders, &rungs);
+    // What the node of this PC says (this process serves no layers).
+    let own = (holders.iter())
+        .find(|h| h.local && h.holdings.accepts != 0)
+        .map(|h| h.holdings);
+    let upgrade = own
+        .and_then(|node| upgrade_of(&table, ladder, node))
+        .map(|model| model.to_string());
     let fits = (catalogue::entries().iter())
         .filter_map(|entry| entry.model)
         .map(|model| network_fit(&table, model))
@@ -947,6 +983,7 @@ pub(crate) fn snapshot(
             chosen,
             ladder: ladder_entries(ladder),
             fits,
+            upgrade,
         },
         nodes: Nodes {
             local: NodeStatus {
@@ -1029,6 +1066,35 @@ pub struct ModelView {
     /// nodes in the network.
     #[serde(default)]
     pub needs_network: bool,
+    /// Whether the nodes of the network can run it: others serve every layer, or there are
+    /// others and the memory offered is enough.
+    #[serde(default)]
+    pub network_can: bool,
+    /// Whether nodes other than this one serve every layer now.
+    #[serde(default)]
+    pub network_covers: bool,
+    /// The model's layers, and how many some node (this one included) serves now.
+    #[serde(default)]
+    pub layers: u32,
+    #[serde(default)]
+    pub layers_covered: u32,
+    /// Where it is being served from now: this PC, other nodes, or both.
+    #[serde(default)]
+    pub serving_here: bool,
+    #[serde(default)]
+    pub serving_net: bool,
+    /// What of it is on this PC's disk and belongs to no other model.
+    #[serde(default)]
+    pub disk_bytes: Memory,
+    /// The layers this PC's node serves of it (`0..18`).
+    #[serde(default)]
+    pub local_layers: Vec<String>,
+    /// All the pieces its nodes could hold, and what of them is on this PC's disk: the
+    /// measure of a node's take, whatever batch of layers it is on.
+    #[serde(default)]
+    pub pieces_bytes: Memory,
+    #[serde(default)]
+    pub pieces_total_bytes: Memory,
     pub downloaded: Memory,
     pub total: Memory,
     pub percent: f64,
@@ -1082,6 +1148,9 @@ pub struct ModelView {
     /// draft and for an API that does not say.
     #[serde(default)]
     pub network_fit: Option<NetworkFit>,
+    /// The orientative rating (see [`ModelId::stars`]); no data for the draft.
+    #[serde(default)]
+    pub stars: Stars,
 }
 
 /// The three network rungs, the small draft and the test MoE.
@@ -1132,14 +1201,114 @@ impl FileView {
     }
 }
 
-/// Whether `model` is too big for this PC alone: what stays in memory (the
-/// trunks and experts its nodes hold, and the ends of whoever embeds; not the
-/// PLE table, which is read from disk) exceeds `SHARE` of this PC's RAM plus its
-/// video memory.
-fn needs_network(model: Option<ModelId>, local: &NodeStatus) -> bool {
+/// Whether `model` is too big for this PC alone: the account the node makes when it takes
+/// layers (`auto::decide`). The RAM it can give (what it announces, or else the memory
+/// share of what is free), less the coordinator, at the factor of [`memory::Footprint`]
+/// with the cache of each piece, plus the room of its own GPU, against the model's pieces.
+/// `whole_here` says this PC holds every layer already ([`Served::whole_here`]).
+fn needs_network(model: Option<ModelId>, local: &NodeStatus, whole_here: bool) -> bool {
     let Some(model) = model else { return false };
-    let video = local.gpu.as_ref().map_or(0, |gpu| gpu.total.bytes);
-    held_bytes(model) as f64 > local.ram.total.bytes as f64 * memory::SHARE + video as f64
+    // What it serves whole already evidently fits.
+    if whole_here {
+        return false;
+    }
+    let rung = Rung::builtin(model);
+    let ram = match local.ram.offered.bytes {
+        0 => memory::target(local.ram.free.bytes, local.ram.own.bytes),
+        offered => offered,
+    };
+    let video = (local.gpu.as_ref())
+        .filter(|gpu| !gpu.integrated)
+        .map_or(0, |gpu| {
+            // Free memory is short of what the node holds there already: then the whole
+            // card is counted.
+            let holds = (local.layers.iter()).any(|l| l.tramos.iter().any(|t| t.on_gpu));
+            let bytes = if holds { gpu.total } else { gpu.free }.bytes;
+            let target = memory::Hysteresis::new().for_gpu().target(bytes, 0);
+            memory::Footprint::on_gpu(0).piece_budget(target, 0)
+        });
+    let room = memory::Footprint::new(0, model.is_moe()).node_room(
+        ram,
+        rung.coordinator,
+        0,
+        rung.cache_reserve as f64 / rung.need.max(1) as f64,
+        video,
+    );
+    room < rung.need
+}
+
+/// The layers of `model` in `node`'s tramos with a trunk (and its disk tramos).
+fn layers_on(node: &NodeStatus, model: ModelId) -> Vec<(u32, u32)> {
+    let name = &Manifest::builtin(model).model;
+    let parse = |text: &str| {
+        let range = crate::parse_range::<u32>(text).ok()?;
+        Some((range.start, range.end))
+    };
+    (node.layers.iter())
+        .filter(|layer| layer.model == *name)
+        .flat_map(|layer| {
+            let trunks = layer.tramos.iter().filter(|t| t.trunk).map(|t| &t.tramo);
+            trunks.chain(&layer.disk).filter_map(|text| parse(text))
+        })
+        .collect()
+}
+
+fn layer_count(model: ModelId) -> Option<u32> {
+    let name = &Manifest::builtin(model).model;
+    (ui_network::known_models().iter())
+        .find(|known| known.name == *name)
+        .map(|known| known.layers)
+}
+
+fn covered(ranges: &[(u32, u32)], total: u32) -> u32 {
+    ui_network::union_len(ranges.iter().copied(), total)
+}
+
+/// Where the layers of a model are now, seen from this PC.
+#[derive(Debug, Default)]
+struct Served {
+    total: u32,
+    covered: u32,
+    here: bool,
+    net: bool,
+    /// Every layer is on this PC.
+    whole_here: bool,
+}
+
+/// `mine` are the layers this PC holds ([`layers_on`]).
+fn served_by(status: &Status, model: Option<ModelId>, mine: &[(u32, u32)]) -> Served {
+    let Some((model, total)) = model.and_then(|m| Some((m, layer_count(m)?))) else {
+        return Served::default();
+    };
+    let others: Vec<(u32, u32)> = (status.nodes.peers.iter())
+        .flat_map(|peer| layers_on(peer, model))
+        .collect();
+    let all: Vec<(u32, u32)> = mine.iter().chain(&others).copied().collect();
+    // Holding it whole, this PC needs nobody.
+    let whole_here = total > 0 && covered(mine, total) == total;
+    Served {
+        total,
+        covered: covered(&all, total),
+        here: !mine.is_empty(),
+        net: !others.is_empty() && !whole_here,
+        whole_here,
+    }
+}
+
+/// The bytes of `id` on this PC that deleting it would free: its own files (of those
+/// `removable`), its node pieces and its client pieces.
+fn disk_bytes(removable: &[PathBuf], id: ModelId, pieces: &ModelPieces) -> u64 {
+    let files: u64 = (removable.iter())
+        .filter_map(|path| std::fs::metadata(path).ok())
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .sum();
+    let prefix = format!("{id} ");
+    let client: u64 = (pieces.needed.iter())
+        .filter(|(name, _, here)| *here && name.starts_with(&prefix))
+        .map(|(_, bytes, _)| bytes)
+        .sum();
+    files + pieces.pieces.bytes.bytes + client
 }
 
 /// What `model` keeps in memory to run whole: the ends of whoever embeds plus the
@@ -1315,7 +1484,21 @@ pub fn model_views_at(status: &Status, selected: &str, dirs: &[PathBuf]) -> Vec<
             let files = files_of_at(dirs, model);
             let download = download_of(&pieces, &files);
             let held = holding(gguf_here(dirs, model), &pieces.pieces, &pieces.needed);
-            let needs_network = needs_network(model, &status.nodes.local);
+            let mine = model.map_or_else(Vec::new, |m| layers_on(&status.nodes.local, m));
+            let serving = served_by(status, model, &mine);
+            let needs_network = needs_network(model, &status.nodes.local, serving.whole_here);
+            let removable: Vec<PathBuf> = model.map_or_else(Vec::new, |m| {
+                (dirs.iter().zip(&names))
+                    .flat_map(|(dir, names)| library::removable_among(dir, names, m))
+                    .collect()
+            });
+            let fit = status.model.fits.iter().find(|fit| fit.id == id).cloned();
+            let others = !status.nodes.peers.is_empty() || status.nodes.connected > 0;
+            // Every layer served by someone, this PC or not: it can be asked over the network.
+            let network_covers = serving.total > 0 && serving.covered == serving.total;
+            let network_can = others
+                && (network_covers
+                    || (fit.as_ref()).is_some_and(|fit| fit.offered.bytes >= fit.needed.bytes));
             let (note, selectable) = match role {
                 ModelRole::Ladder => (String::new(), true),
                 ModelRole::Draft => (
@@ -1335,7 +1518,7 @@ pub fn model_views_at(status: &Status, selected: &str, dirs: &[PathBuf]) -> Vec<
                 status.model.ladder.iter().find(|r| r.id == key)
             });
             let margins = model.and_then(|id| {
-                let i = ladder.rungs.iter().position(|r| r.id == id)?;
+                let i = ladder.rung_of_id(id)?;
                 Some((
                     Memory::of(ladder.needed(i, LADDER_UP_MARGIN).ceil() as u64),
                     Memory::of(ladder.needed(i, LADDER_MARGIN).ceil() as u64),
@@ -1352,6 +1535,8 @@ pub fn model_views_at(status: &Status, selected: &str, dirs: &[PathBuf]) -> Vec<
                 lacking_bytes: Memory::of(held.lacking.iter().map(|(_, bytes)| bytes).sum()),
                 lacking: held.lacking.into_iter().map(|(name, _)| name).collect(),
                 nodes: serving_nodes(status, model),
+                pieces_bytes: pieces.pieces.bytes,
+                pieces_total_bytes: pieces.pieces.total_bytes,
                 pieces_disk: pieces.pieces.count,
                 pieces_total: pieces.pieces.total,
                 pieces_ram,
@@ -1363,15 +1548,23 @@ pub fn model_views_at(status: &Status, selected: &str, dirs: &[PathBuf]) -> Vec<
                 reserve: entry.map(|r| r.reserve),
                 files,
                 needs_network,
+                network_can,
+                network_covers,
+                layers: serving.total,
+                layers_covered: serving.covered,
+                serving_here: serving.here,
+                serving_net: serving.net,
+                disk_bytes: Memory::of(model.map_or(0, |m| disk_bytes(&removable, m, &pieces))),
+                local_layers: (mine.iter())
+                    .map(|(start, end)| format!("{start}..{end}"))
+                    .collect(),
                 memory: Memory::of(model.map_or(models::DRAFT.size, held_bytes)),
                 downloading: false,
                 // A model this node serves cannot be deleted (the API refuses it too).
-                deletable: model.is_some_and(|m| {
-                    !serves_locally(status, m)
-                        && (dirs.iter().zip(&names))
-                            .any(|(dir, names)| !library::removable_among(dir, names, m).is_empty())
-                }),
-                network_fit: status.model.fits.iter().find(|fit| fit.id == id).cloned(),
+                deletable: !removable.is_empty()
+                    && model.is_some_and(|m| !serves_locally(status, m)),
+                network_fit: fit,
+                stars: model.map(ModelId::stars).unwrap_or_default(),
                 id: id.to_string(),
                 label: item.label.clone(),
                 role,
@@ -1392,6 +1585,7 @@ pub fn offline_status() -> Status {
             chosen: None,
             ladder: ladder_entries(Ladder::builtin()),
             fits: Vec::new(),
+            upgrade: None,
         },
         nodes: Nodes {
             local: NodeStatus {
@@ -1503,6 +1697,13 @@ mod tests {
     use iamule_net::{Holdings, NetEvent, PeerId};
 
     use clap::ValueEnum;
+
+    fn needs(model: Option<ModelId>, local: &NodeStatus) -> bool {
+        let model = model.unwrap();
+        let total = layer_count(model).unwrap_or(0);
+        let whole = total > 0 && covered(&layers_on(local, model), total) == total;
+        needs_network(Some(model), local, whole)
+    }
 
     #[test]
     fn a_saved_choice_that_is_not_a_catalogue_id_reads_as_auto() {
@@ -2009,6 +2210,51 @@ mod tests {
     }
 
     #[test]
+    fn the_upgrade_is_asked_only_while_the_node_holds_it_back() {
+        let ladder = Ladder::builtin();
+        let bottom = ladder.rungs.len() - 1;
+        let node = |accepts: u8, would: u8, gib: u64| Holdings {
+            model: ladder.rungs[bottom].name.clone(),
+            offer: crate::ladder::offer_units(gib << 30),
+            ram: crate::ladder::offer_units(gib << 30),
+            accepts,
+            would,
+            ..Default::default()
+        };
+        let table_of = |node: &Holdings| {
+            let mut table = PeerTable::new();
+            let peer = iamule_net::PeerId::random();
+            crate::node::tests::hear(&mut table, peer, Some(node.clone()));
+            table
+        };
+        let upgrade = |node: Holdings| upgrade_of(&table_of(&node), ladder, &node);
+        let held_back = node(1 << bottom, u8::MAX, 100);
+        assert_eq!(upgrade(held_back.clone()), Some(ladder.rungs[0].id));
+        assert_eq!(upgrade(node(u8::MAX, 0, 100)), None, "accepted already");
+        assert_eq!(
+            upgrade(node(0, 0, 100)),
+            None,
+            "a node that states no rungs"
+        );
+        assert_eq!(
+            upgrade(node(1 << bottom, u8::MAX, 4)),
+            None,
+            "nothing bigger fits"
+        );
+        let silent = node(1 << bottom, 0, 100);
+        assert_eq!(
+            upgrade(silent.clone()),
+            None,
+            "a 0.12.x node, or no download"
+        );
+
+        // The library's bars agree with the question.
+        let top = ladder.rungs[0].id;
+        assert!(network_fit(&table_of(&held_back), top).offered.bytes > 0);
+        assert_eq!(network_fit(&table_of(&silent), top).offered.bytes, 0);
+    }
+
+    #[test]
     fn the_library_shows_what_the_network_offers_each_model() {
         let mut status = status_of_16_gib();
         let fit = NetworkFit {
@@ -2102,6 +2348,7 @@ mod tests {
                 chosen: Some("qwen3-4b".into()),
                 ladder: ladder_entries(Ladder::builtin()),
                 fits: Vec::new(),
+                upgrade: None,
             },
             nodes: Nodes {
                 local: NodeStatus {
@@ -2154,6 +2401,7 @@ mod tests {
     fn status_of_16_gib() -> Status {
         let mut status = status_with(Vec::new(), 16 << 30);
         status.nodes.local.ram.total = Memory::of(16 << 30);
+        status.nodes.local.ram.free = Memory::of(16 << 30);
         status.nodes.local.gpu = None;
         status
     }
@@ -2338,7 +2586,7 @@ mod tests {
         assert!(!of("qwen3-0.6b"), "the draft has no nodes");
         assert!(of("hy3"), "182 GB of GGUF on this PC");
         // With memory for all of it the mark goes away.
-        status.nodes.local.ram.total = Memory::of(512 << 30);
+        status.nodes.local.ram.free = Memory::of(1024 << 30);
         assert!(!needs(&status).iter().any(|(_, needs)| *needs));
     }
 
@@ -2390,14 +2638,124 @@ mod tests {
         let mut local = offline_status().nodes.local;
         local.gpu = None;
         for gib in [0, 15, 64, 128] {
-            local.ram.total = Memory::of(gib << 30);
-            assert!(needs_network(Some(ModelId::Hy3), &local), "{gib} GiB");
+            local.ram.free = Memory::of(gib << 30);
+            assert!(needs(Some(ModelId::Hy3), &local), "{gib} GiB");
         }
-        local.ram.total = Memory::of(512 << 30);
-        assert!(!needs_network(Some(ModelId::Hy3), &local));
+        local.ram.free = Memory::of(1024 << 30);
+        assert!(!needs(Some(ModelId::Hy3), &local));
         // The small ones fit in a 15 GB PC.
-        local.ram.total = Memory::of(15 << 30);
-        assert!(!needs_network(Some(ModelId::Qwen3_4b), &local));
+        local.ram.free = Memory::of(15 << 30);
+        assert!(!needs(Some(ModelId::Qwen3_4b), &local));
+    }
+
+    /// The node's account, not the model's size against the RAM: the weights are
+    /// repacked, each piece keeps its cache and the coordinator takes its room.
+    #[test]
+    fn fitting_here_is_the_account_the_node_makes() {
+        let mut local = offline_status().nodes.local;
+        local.gpu = None;
+        let model = ModelId::Qwen3_4b;
+        let rung = Rung::builtin(model);
+        let held = held_bytes(model);
+        // 16 GiB free: the pieces alone are far under 70 % of it, and so it fits.
+        local.ram.free = Memory::of(16 << 30);
+        assert!(!needs(Some(model), &local));
+        // 1.3 times the pieces free looked enough against the file size; it is not
+        // for the node.
+        local.ram.free = Memory::of(held * 13 / 10);
+        assert!(needs(Some(model), &local));
+        // What the node announces it can give wins over this process's own reading.
+        local.ram.offered = Memory::of(rung.need * 8);
+        assert!(!needs(Some(model), &local));
+        local.ram.offered = Memory::of(rung.coordinator + rung.need * 2);
+        assert!(needs(Some(model), &local));
+        // A card with room for the pieces adds to it.
+        local.gpu = Some(GpuStatus {
+            name: "test".into(),
+            integrated: false,
+            free: Memory::of(8 << 30),
+            total: Memory::of(8 << 30),
+        });
+        assert!(!needs(Some(model), &local));
+    }
+
+    fn peer_with(model: ModelId, layers: &str) -> NodeStatus {
+        NodeStatus {
+            peer: "12D3KooWpeer".into(),
+            device: UNKNOWN.into(),
+            ram: Ram::default(),
+            gpu: None,
+            caches: None,
+            layers: vec![LayerStatus {
+                model: Manifest::builtin(model).model.clone(),
+                tramos: vec![TramoStatus {
+                    tramo: layers.into(),
+                    experts: "0..0".into(),
+                    trunk: true,
+                    on_gpu: false,
+                }],
+                disk: Vec::new(),
+                taking: Vec::new(),
+                disk_taking: Vec::new(),
+            }],
+            rtt_ms: None,
+            link: None,
+            layer_micros: 0,
+        }
+    }
+
+    #[test]
+    fn the_library_says_what_the_network_can_do_and_who_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let view_of = |status: &Status| {
+            model_views_at(status, "", &[dir.path().to_path_buf()])
+                .into_iter()
+                .find(|v| v.id == "qwen3-4b")
+                .unwrap()
+        };
+        // This node serves the first half, nobody else anything.
+        let mut status = status_of_16_gib();
+        status.nodes.local.layers[0].tramos[1].trunk = false;
+        let alone = view_of(&status);
+        assert_eq!((alone.layers, alone.layers_covered), (36, 18));
+        assert!(alone.serving_here && !alone.serving_net);
+        assert!(!alone.network_can && !alone.network_covers);
+        // Memory offered alone is only this PC's: it is not "the network" without others.
+        status.model.fits = vec![NetworkFit {
+            id: "qwen3-4b".into(),
+            offered: Memory::of(24 << 30),
+            needed: Memory::of(17 << 30),
+        }];
+        assert!(!view_of(&status).network_can);
+        // With another node the offer counts, though it serves nothing yet.
+        status.nodes.connected = 1;
+        let offered = view_of(&status);
+        assert!(offered.network_can && !offered.network_covers);
+        // It serves the other half: both of them serve it.
+        status.model.fits.clear();
+        status.nodes.peers = vec![peer_with(ModelId::Qwen3_4b, "18..36")];
+        let shared = view_of(&status);
+        assert_eq!(shared.layers_covered, 36);
+        assert!(shared.serving_here && shared.serving_net);
+        // For asking over the network it does not matter who holds which part.
+        assert!(shared.network_covers && shared.network_can);
+        // Others hold it whole.
+        status.nodes.peers = vec![peer_with(ModelId::Qwen3_4b, "0..36")];
+        let covered = view_of(&status);
+        assert!(covered.network_covers && covered.network_can);
+    }
+
+    #[test]
+    fn the_library_counts_what_a_model_takes_on_this_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = ModelId::Qwen35_0_8b;
+        let gguf = model.file();
+        let file = std::fs::File::create(dir.path().join(gguf.name)).unwrap();
+        file.set_len(gguf.size).unwrap();
+        let views = model_views_at(&status_of_16_gib(), "", &[dir.path().to_path_buf()]);
+        let of = |id: &str| views.iter().find(|v| v.id == id).unwrap();
+        assert!(of(&model.to_string()).disk_bytes.bytes >= gguf.size);
+        assert_eq!(of("hy3").disk_bytes.bytes, 0);
     }
 
     #[test]
@@ -2405,14 +2763,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let note_with_ram = |gib: u64| {
             let mut status = offline_status();
-            status.nodes.local.ram.total = Memory::of(gib << 30);
+            status.nodes.local.ram.free = Memory::of(gib << 30);
             let views = model_views_at(&status, "", &[dir.path().to_path_buf()]);
             let view = views.into_iter().find(|v| v.id == "hy3").unwrap();
             assert!(view.selectable);
             view.note
         };
         assert!(note_with_ram(15).starts_with("needs the network:"));
-        assert!(note_with_ram(512).starts_with("chosen by hand:"));
+        assert!(note_with_ram(1024).starts_with("chosen by hand:"));
     }
 
     #[test]

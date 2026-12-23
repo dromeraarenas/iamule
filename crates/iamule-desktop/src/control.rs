@@ -166,6 +166,12 @@ pub fn starts_on_open(no_start: bool, governance: Governance) -> bool {
     !no_start && governance == Governance::Stopped
 }
 
+/// Whether opening the app asks how to connect: nothing was ever chosen, and no node
+/// is running whose mode the answer would change.
+pub fn shows_welcome(mode_saved: bool, governance: Governance) -> bool {
+    !mode_saved && governance == Governance::Stopped
+}
+
 pub fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut parsed = Args::default();
     let mut args = args;
@@ -192,8 +198,8 @@ pub fn page_named(name: &str) -> Option<crate::Page> {
     Some(match name {
         "home" => Page::Home,
         "network" => Page::Network,
-        "models" => Page::Models,
-        "downloads" => Page::Downloads,
+        // The models screen is gone: what it did with the disk is on Downloads.
+        "downloads" | "models" => Page::Downloads,
         "credits" => Page::Credits,
         "settings" => Page::Settings,
         "about" => Page::About,
@@ -221,6 +227,14 @@ mod tests {
         let file = dir.path().join("f.txt");
         fs::write(&file, text).unwrap();
         (dir, file)
+    }
+
+    #[test]
+    fn the_welcome_shows_only_before_a_first_choice_with_nothing_running() {
+        assert!(shows_welcome(false, Governance::Stopped));
+        assert!(!shows_welcome(true, Governance::Stopped));
+        assert!(!shows_welcome(false, Governance::Running(Owner::Panel)));
+        assert!(!shows_welcome(false, Governance::Foreign));
     }
 
     #[test]
@@ -408,7 +422,7 @@ mod tests {
 
     #[test]
     fn pages_are_named_by_their_screen() {
-        assert!(matches!(page_named("models"), Some(crate::Page::Models)));
+        assert!(matches!(page_named("models"), Some(crate::Page::Downloads)));
         assert!(page_named("nowhere").is_none());
     }
 

@@ -1378,11 +1378,19 @@ impl PieceStore {
 /// pieces imported, no network. `serving` is skipped: the node imports its own model.
 /// Slow (it hashes a GGUF the first time), so a node runs it off its main thread.
 pub fn adopt_local_models(serving: Option<ModelId>) {
-    for &model in <ModelId as clap::ValueEnum>::value_variants() {
-        if Some(model) == serving {
-            continue;
-        }
-        if let Err(e) = PieceStore::adopt_local(pieces_dir(model), Manifest::builtin(model)) {
+    let models = <ModelId as clap::ValueEnum>::value_variants().iter();
+    adopt(
+        models
+            .filter(|&&model| Some(model) != serving)
+            .map(|&model| (pieces_dir(model), Manifest::builtin(model))),
+    );
+}
+
+/// The same for some stores only: each with its folder and manifest.
+pub fn adopt(stores: impl IntoIterator<Item = (PathBuf, &'static Manifest)>) {
+    for (dir, manifest) in stores {
+        if let Err(e) = PieceStore::adopt_local(dir, manifest) {
+            let model = &manifest.model;
             tracing::warn!("could not adopt the local copy of {model}: {e:#}");
         }
     }
@@ -2573,6 +2581,19 @@ mod tests {
     /// The fixture's GGUF in the library `root`.
     fn library_file(root: &tempfile::TempDir) -> PathBuf {
         root.path().join("sha256-local")
+    }
+
+    #[test]
+    fn adopting_only_the_given_models_links_their_local_copies() {
+        let fx = fixture(0);
+        let given = fx.dir.path().join("pieces");
+        let root = crate::local_gguf::library_with(&fx.file);
+        crate::local_gguf::with_root(root.path(), || adopt([(given.clone(), fx.manifest)]));
+        assert_all_stored(&fx, &fx.store(), &all_pieces(&fx));
+        assert!(
+            fx.store().has_node_pieces(),
+            "the node may serve it without -y"
+        );
     }
 
     #[test]

@@ -9,6 +9,11 @@ of each tag are its section below.
 
 ## [Unreleased]
 
+### Added
+
+- Desktop: before moving up to a more capable model, the app asks ("The network can run X": "Switch and download" or "Not now", asked again after 7 days or for another model). Until you answer it keeps serving the current one. Moving down, the first choice, models with pieces already on disk, the command line and the web panel are unchanged.
+- Desktop: the chat's model selector shows for each model an orientative rating of 1 to 4 stars in reasoning, code and agents, or «no data». A model whose tool format IAMule does not speak has no stars for agents. `GET /api/models` carries it as `stars`.
+
 ## [0.12.2] - 2026-12-22
 
 ### Changed

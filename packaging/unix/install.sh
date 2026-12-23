@@ -3,7 +3,17 @@
 # the GPU libraries of the archive (`cuda` and `ggml` folders), the `iamule` command in ~/.local/bin and a way to open the app (or the local panel,
 # if the archive has no app). Models are never moved or copied.
 #
-#   sh install.sh [--models-dir DIR]
+#   sh install.sh [--models-dir DIR] [--install-dir DIR]
+#
+# --check installs nothing: it says whether those folders can be used, `ok`, or why not as
+# a short code (`command-folder`, `character $`, `taken ggml`, `inside-program`,
+# `not-a-folder`) with status 1. The rules live only here; `iamule setup` asks this way and
+# translates the code.
+#
+#   sh install.sh --check [--models-dir DIR] [--install-dir DIR]
+#
+# On Linux, with a person at the terminal and no options, it opens the program's wizard
+# (`iamule setup`), which asks for the folders and runs this script again with them.
 #
 # --update is what the app (and `iamule update`) run once a release is downloaded and its
 # signature checked: it writes `running` to --result-file at once (the app waits for that
@@ -17,16 +27,18 @@
 set -eu
 
 usage() {
-    echo "usage: sh install.sh [--models-dir DIR]" >&2
+    echo "usage: sh install.sh [--check] [--models-dir DIR] [--install-dir DIR]" >&2
     echo "       sh install.sh --update [--install-dir DIR] [--wait-pid PID] [--result-file FILE] [--no-launch]" >&2
     exit 1
 }
 models_dir=""
 install_dir=""
 update=no
+check=no
 wait_pid=""
 result_file=""
 launch=yes
+options=$#
 while [ $# -gt 0 ]; do
     case "$1" in
         --models-dir | --install-dir | --wait-pid | --result-file)
@@ -40,6 +52,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --update) update=yes; shift ;;
+        --check) check=yes; shift ;;
         --no-launch) launch=no; shift ;;
         *) usage ;;
     esac
@@ -85,9 +98,74 @@ case "$system" in
         exit 1
         ;;
 esac
-# The folder of the program that runs the update, the one to replace.
+usual_bin_dir="$bin_dir"
+# The folder of the program that runs the update, the one to replace; or the one chosen.
 if [ -n "$install_dir" ]; then
-    bin_dir="$install_dir"
+    case "$install_dir" in
+        /*) bin_dir="${install_dir%/}" ;;
+        *) bin_dir="$(pwd)/${install_dir%/}" ;;
+    esac
+fi
+
+# A relative models folder is relative to where the installer runs.
+if [ -n "$models_dir" ]; then
+    case "$models_dir" in
+        /*) ;;
+        *) models_dir="$(pwd)/$models_dir" ;;
+    esac
+fi
+
+# The code of why the chosen folders cannot be used; nothing if they can.
+folder_problem() {
+    if [ -e "$bin_dir" ] && [ ! -d "$bin_dir" ]; then
+        echo not-a-folder
+        return
+    fi
+    # The command is a link in ~/.local/bin to the program: the program cannot live there,
+    # nor anywhere iamule is a link (copying would write through it).
+    if [ "$bin_dir" = "$HOME/.local/bin" ] || [ "$bin_dir" -ef "$HOME/.local/bin" ] || [ -L "$bin_dir/iamule" ]; then
+        echo command-folder
+        return
+    fi
+    if [ "$bin_dir" != "$usual_bin_dir" ]; then
+        # The menu entry cannot hold these unescaped.
+        for bad in '"' '`' '$' '%' '\'; do
+            case "$bin_dir" in
+                *"$bad"*)
+                    printf 'character %s\n' "$bad"
+                    return
+                    ;;
+            esac
+        done
+        # Installing replaces cuda and ggml whole: never somebody else's.
+        if [ ! -f "$bin_dir/iamule" ]; then
+            for name in iamule iamule-app iamule-cuda12 uninstall.sh cuda ggml; do
+                for taken in "$name" "$name.old"; do
+                    if [ -e "$bin_dir/$taken" ]; then
+                        echo "taken $taken"
+                        return
+                    fi
+                done
+            done
+        fi
+    fi
+    if [ -n "$models_dir" ]; then
+        case "${models_dir%/}/" in
+            "$bin_dir"/*)
+                echo inside-program
+                return
+                ;;
+        esac
+        if [ -e "$models_dir" ] && [ ! -d "$models_dir" ]; then
+            echo not-a-folder
+        fi
+    fi
+}
+if [ "$check" = yes ]; then
+    problem=$(folder_problem)
+    echo "${problem:-ok}"
+    [ -z "$problem" ]
+    exit
 fi
 
 version=""
@@ -181,12 +259,43 @@ if [ -z "$version" ]; then
     echo "the iamule next to this installer does not run on this machine" >&2
     exit 1
 fi
+
+# A person at the terminal and nothing said: the wizard asks, then runs this script again
+# with the answers. It offers the folder IAMule is in now, if any.
+if [ "$options" -eq 0 ] && [ "$system" = Linux ] && [ -t 0 ] && [ -t 1 ]; then
+    offered="$bin_dir"
+    if [ -L "$HOME/.local/bin/iamule" ]; then
+        target=$(readlink "$HOME/.local/bin/iamule")
+        if [ -x "$target" ]; then
+            offered=$(dirname "$target")
+        fi
+    fi
+    exec "$here/iamule" setup --installer "$here/install.sh" --program-dir "$offered"
+fi
+refuse() {
+    echo "$1" >&2
+    exit 1
+}
+problem=$(folder_problem)
+case "$problem" in
+    "") ;;
+    command-folder) refuse "$bin_dir is where the iamule command is linked: choose another folder for the program" ;;
+    "character "*) refuse "the program folder cannot hold \" \` \$ % or a backslash: $bin_dir" ;;
+    "taken "*) refuse "$bin_dir/${problem#taken } is already there and installing would replace it: choose another folder for the program" ;;
+    inside-program) refuse "the models folder cannot be inside the program folder ($bin_dir)" ;;
+    *) refuse "the program and models folders cannot be files ($problem)" ;;
+esac
 if ! install_program; then
     restore_program
     echo "the program could not be copied to $bin_dir${unrestored:+; not put back:$unrestored}" >&2
     exit 1
 fi
 forget_old
+# Marks a folder chosen by hand, so that the uninstaller finds it and takes only what
+# IAMule put in it.
+if [ "$bin_dir" != "$usual_bin_dir" ]; then
+    : > "$bin_dir/.iamule-custom"
+fi
 
 # The command.
 mkdir -p "$HOME/.local/bin"
@@ -271,10 +380,7 @@ write_pointer() {
     printf '%s' "$1" > "$pointer"
 }
 if [ -n "$models_dir" ]; then
-    case "$models_dir" in
-        /*) write_pointer "$models_dir" ;;
-        *) write_pointer "$(pwd)/$models_dir" ;;
-    esac
+    write_pointer "$models_dir"
 elif [ -d "$here/models" ]; then
     # The binary decides: it adopts the folder only if it holds IAMule models.
     "$bin_dir/iamule" models --adopt "$here/models"

@@ -1,0 +1,96 @@
+// The first run: how to connect, and whether to download the model the node chooses.
+// Nothing starts, and nothing is saved, until one of the two buttons is pressed.
+import { Button, CheckBox } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+component Choice inherits Rectangle {
+    in property <string> label;
+    in property <string> explanation;
+    in property <bool> primary;
+    callback clicked();
+
+    border-radius: Theme.radius-l;
+    background: Theme.surface;
+    border-width: root.primary ? 2px : 1px;
+    border-color: root.primary ? Theme.accent : Theme.border;
+    horizontal-stretch: 1;
+    VerticalLayout {
+        padding: Theme.space-l;
+        spacing: Theme.space-m;
+        Text {
+            text: root.explanation;
+            color: Theme.muted;
+            wrap: word-wrap;
+            vertical-stretch: 1;
+        }
+        Button {
+            text: root.label;
+            primary: root.primary;
+            clicked => {
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component WelcomePage inherits Rectangle {
+    in-out property <bool> download;
+    callback chosen(bool);
+
+    background: Theme.background;
+    // Takes the clicks, so none reaches what is underneath.
+    TouchArea { }
+    VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                width: 600px;
+                spacing: Theme.space-l;
+                Text {
+                    text: @tr("How do you want to use IAMule?");
+                    color: Theme.text;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: @tr("You can change it later, whenever you want.");
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-l;
+                    Choice {
+                        label: "Internet";
+                        explanation: @tr("Connects to nodes all over the world. Other nodes will see your IP address and the app will try to open a port on your router.");
+                        primary: true;
+                        clicked => {
+                            root.chosen(true);
+                        }
+                    }
+                    Choice {
+                        label: @tr("Local only");
+                        explanation: @tr("Only talks to the computers on your network. You will need a model downloaded here or on another computer of yours.");
+                        clicked => {
+                            root.chosen(false);
+                        }
+                    }
+                }
+                VerticalLayout {
+                    spacing: Theme.space-xs;
+                    CheckBox {
+                        text: @tr("Download the recommended model now and share it");
+                        checked <=> root.download;
+                    }
+                    Text {
+                        text: @tr("Which one depends on this PC's memory and on the network; it can take many GB, up to 70 % of the free disk space. It also allows downloading the GPU libraries. You can follow it in Downloads.");
+                        color: Theme.muted;
+                        font-size: Theme.font-small;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}

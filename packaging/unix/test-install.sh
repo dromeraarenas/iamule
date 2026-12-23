@@ -255,6 +255,106 @@ sh "$archive/uninstall.sh" >/dev/null 2>&1
 check a_profile_with_an_unclosed_block_is_left_untouched cmp -s "$HOME/.profile" "$work/unclosed"
 HOME="$saved_home"
 
+# A program folder chosen by hand (what the wizard passes): the command links to it, a
+# folder with other files is refused, and uninstalling takes only what IAMule put there.
+HOME="$work/custom"
+mkdir -p "$HOME/documents"
+echo mine > "$HOME/documents/thesis.txt"
+sh "$archive/install.sh" --install-dir "$HOME/documents" >/dev/null 2>&1
+status=$?
+check a_folder_with_unrelated_files_is_taken sh -c '[ "$1" -eq 0 ] && [ -x "$2/iamule" ]' _ "$status" "$HOME/documents"
+sh "$HOME/documents/uninstall.sh" >/dev/null 2>&1
+check and_given_back_with_them sh -c '[ ! -e "$1/iamule" ] && [ -f "$1/thesis.txt" ]' _ "$HOME/documents"
+
+refused() { # folder, a file of the user's that must survive
+    sh "$archive/install.sh" --install-dir "$1" >/dev/null 2>&1 && return 1
+    [ -f "$2" ] && { [ ! -e "$1/iamule" ] || [ -L "$1/iamule" ]; }
+}
+mkdir -p "$HOME/other/ggml"
+echo mine > "$HOME/other/ggml/thesis"
+check a_folder_with_another_ggml_is_refused refused "$HOME/other" "$HOME/other/ggml/thesis"
+# The command's own folder, with and without an installation already linked there.
+mkdir -p "$HOME/.local/bin/cuda"
+echo mine > "$HOME/.local/bin/cuda/thesis"
+rm -f "$HOME/.local/bin/iamule"
+check the_command_folder_is_refused_as_program_folder refused "$HOME/.local/bin" "$HOME/.local/bin/cuda/thesis"
+ln -s "$archive/iamule" "$HOME/.local/bin/iamule"
+check the_command_folder_stays_refused_with_the_link_there refused "$HOME/.local/bin" "$HOME/.local/bin/cuda/thesis"
+mkdir -p "$HOME/linked/cuda"
+echo mine > "$HOME/linked/cuda/thesis"
+ln -s "$archive/iamule" "$HOME/linked/iamule"
+check a_folder_where_iamule_is_a_link_is_refused refused "$HOME/linked" "$HOME/linked/cuda/thesis"
+quoted_refused() {
+    for bad in 'a"b' 'a`b' 'a$b' 'a%b' 'a\b'; do
+        sh "$archive/install.sh" --install-dir "$HOME/$bad" >/dev/null 2>&1 && return 1
+        [ ! -e "$HOME/$bad" ] || return 1
+    done
+}
+check characters_the_menu_entry_cannot_hold_are_refused quoted_refused
+models_inside_refused() {
+    for models in "$HOME/inside" "$HOME/inside/models"; do
+        sh "$archive/install.sh" --install-dir "$HOME/inside" --models-dir "$models" >/dev/null 2>&1 && return 1
+    done
+    [ ! -e "$HOME/inside" ]
+}
+check models_inside_the_program_folder_are_refused models_inside_refused
+# What `iamule setup` asks: a code, and nothing installed.
+checked() { # expected code, install.sh options...
+    expected="$1"
+    shift
+    said=$(sh "$archive/install.sh" --check "$@" 2>/dev/null)
+    status=$?
+    [ "$said" = "$expected" ] || { echo "  --check said '$said', not '$expected'"; return 1; }
+    if [ "$expected" = ok ]; then [ $status -eq 0 ]; else [ $status -eq 1 ]; fi
+}
+check check_says_ok checked ok --install-dir "$HOME/checked" --models-dir "$HOME/checked models"
+check check_installs_nothing test ! -e "$HOME/checked"
+check check_says_taken checked "taken ggml" --install-dir "$HOME/other"
+check check_says_command_folder checked command-folder --install-dir "$HOME/.local/bin"
+check check_says_character checked 'character $' --install-dir "$HOME/a\$b"
+check check_says_inside_program checked inside-program --install-dir "$HOME/checked" --models-dir "$HOME/checked/models"
+check check_says_not_a_folder checked not-a-folder --install-dir "$HOME/documents/thesis.txt"
+rm -rf "$HOME/.local/bin/cuda" "$HOME/.local/bin/iamule"
+custom="$HOME/my programs/iamule"
+sh "$archive/install.sh" --install-dir "$custom" >/dev/null 2>&1
+check a_chosen_program_folder_gets_the_program_and_the_link sh -c '[ -x "$1/iamule" ] && [ "$(readlink "$2")" = "$1/iamule" ]' _ "$custom" "$HOME/.local/bin/iamule"
+echo mine > "$custom/notes.txt"
+sh "$custom/uninstall.sh" >/dev/null 2>&1
+check uninstalling_a_chosen_folder_keeps_the_files_of_others sh -c '[ ! -e "$1/iamule" ] && [ ! -e "$1/uninstall.sh" ] && [ -f "$1/notes.txt" ] && [ ! -L "$2" ]' _ "$custom" "$HOME/.local/bin/iamule"
+rm -f "$custom/notes.txt"
+sh "$archive/install.sh" --install-dir "$custom" >/dev/null 2>&1
+sh "$archive/uninstall.sh" >/dev/null 2>&1
+check the_uninstaller_of_the_archive_finds_a_chosen_folder test ! -e "$custom"
+HOME="$saved_home"
+
+# With a person at the terminal, no options and Linux, the wizard of the program takes
+# over; a stand-in records what it is asked. `script` provides the terminal.
+if [ "$(uname -s)" = Linux ] && command -v script >/dev/null 2>&1; then
+    asked="$work/asked"
+    wizard="$work/wizard"
+    mkdir -p "$wizard"
+    cp "$scripts/install.sh" "$wizard/"
+    printf '#!/bin/sh\n[ "$1" = --version ] && { echo "iamule 9.9.9"; exit 0; }\nif [ "$1" = setup ]; then echo "$*" > "%s"; exit 0; fi\nexit 1\n' "$asked" > "$wizard/iamule"
+    chmod +x "$wizard/iamule"
+    HOME="$work/terminal"
+    mkdir -p "$HOME"
+    script -qc "sh '$wizard/install.sh'" /dev/null >/dev/null 2>&1
+    check a_person_at_the_terminal_gets_the_wizard sh -c 'grep -qx "setup --installer $2/install.sh --program-dir $3" "$1"' _ "$asked" "$wizard" "$HOME/.local/share/iamule/bin"
+    rm -f "$asked"
+    script -qc "sh '$wizard/install.sh' --models-dir '$work/m'" /dev/null >/dev/null 2>&1
+    check with_options_there_is_no_wizard test ! -e "$asked"
+    sh "$wizard/install.sh" </dev/null >/dev/null 2>&1
+    check without_a_terminal_there_is_no_wizard test ! -e "$asked"
+    HOME="$saved_home"
+fi
+
+# In the usual folder too, only IAMule's files go.
+sh "$archive/install.sh" >/dev/null 2>&1
+echo mine > "$bin_dir/notes.txt"
+sh "$bin_dir/uninstall.sh" >/dev/null 2>&1
+check uninstalling_the_usual_folder_keeps_the_files_of_others sh -c '[ ! -e "$1/iamule" ] && [ -f "$1/notes.txt" ]' _ "$bin_dir"
+rm -rf "$bin_dir"
+
 # Refusals.
 mkdir -p "$work/fake"
 printf '#!/bin/sh\necho MINGW64_NT-10.0\n' > "$work/fake/uname"

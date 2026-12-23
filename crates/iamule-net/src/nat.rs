@@ -13,11 +13,22 @@ use libp2p::swarm::{
 };
 use libp2p::{Multiaddr, PeerId, autonat, identify, multiaddr::Protocol};
 
+/// Why UPnP opened no port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpnpFailure {
+    /// No router answered.
+    NoRouter,
+    /// The router is not on the internet itself (another one, or the provider's, is).
+    NotOnInternet,
+}
+
 /// What this node knows of how others can reach it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reachability {
     /// Address the router opened through UPnP.
     pub upnp: Option<Multiaddr>,
+    /// Why the router opened none, if it said or did not answer.
+    pub upnp_failed: Option<UpnpFailure>,
     /// AutoNAT's verdict: `None` while there is none.
     pub public: Option<bool>,
     /// Confirmed external addresses.

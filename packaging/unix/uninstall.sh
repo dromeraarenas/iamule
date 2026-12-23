@@ -1,5 +1,6 @@
 #!/bin/sh
-# Removes IAMule for the current user: the program, the command link, the panel launcher
+# Removes IAMule for the current user: the program (only what the installer and IAMule put
+# in its folder, which goes if nothing else is in it), the command link, the panel launcher
 # and the PATH block of the shell profiles. The models and the configuration stay unless
 # --purge-models is given, which deletes only the files IAMule downloaded into the
 # models folder.
@@ -33,6 +34,19 @@ case "$system" in
         ;;
 esac
 
+# A program folder chosen by hand carries a mark: this script's own folder, or else the
+# one the command links to when the usual one is not there.
+here=$(cd "$(dirname "$0")" && pwd)
+link="$HOME/.local/bin/iamule"
+if [ -f "$here/.iamule-custom" ]; then
+    bin_dir="$here"
+elif [ ! -e "$bin_dir" ] && [ -L "$link" ]; then
+    linked=$(dirname "$(readlink "$link")")
+    if [ -f "$linked/.iamule-custom" ]; then
+        bin_dir="$linked"
+    fi
+fi
+
 # The app closes itself, and stops its node by PID, when asked with --quit.
 if [ -x "$bin_dir/iamule-app" ]; then
     "$bin_dir/iamule-app" --quit >/dev/null 2>&1 || true
@@ -48,7 +62,6 @@ if [ "$purge" = 1 ]; then
 fi
 
 # The link, only if it is ours.
-link="$HOME/.local/bin/iamule"
 if [ -L "$link" ] && [ "$(readlink "$link")" = "$bin_dir/iamule" ]; then
     rm -f "$link"
 fi
@@ -81,7 +94,14 @@ for profile in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.zprofile"
     rm -f "$tmp"
 done
 
-rm -rf "$bin_dir"
+# The folder may hold other things: only what IAMule put in it goes.
+for name in iamule iamule-app iamule-cuda12 iamule-cuda12.part iamule-cuda12.verified uninstall.sh cuda ggml; do
+    rm -rf "${bin_dir:?}/$name" "${bin_dir:?}/$name.old"
+done
+rm -f "$bin_dir/.iamule-custom"
+if [ -d "$bin_dir" ]; then
+    rmdir "$bin_dir" 2>/dev/null || echo "$bin_dir holds other files and is kept."
+fi
 
 echo "IAMule removed from $bin_dir."
 echo "Kept: your configuration in ${XDG_CONFIG_HOME:-$HOME/.config}/iamule"
