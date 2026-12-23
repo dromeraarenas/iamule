@@ -29,7 +29,7 @@ use crate::node::CacheStatus;
 use crate::remembered::Remembered;
 use crate::ui_status::Counters;
 
-use iamule_control::{STALE_AFTER, human_age, status_age};
+use iamule_control::{STALE_AFTER, Startup, human_age, status_age, write_startup};
 pub use iamule_control::{read_status_json, status_json_file};
 
 /// The token of whoever started this node (the panel or the desktop app). It
@@ -113,6 +113,8 @@ pub struct PeerTable {
     ledger: Ledger,
     /// The same for model pieces, in bytes.
     piece_ledger: Ledger,
+    /// The last startup phase said, for the app's startup screen.
+    startup: Option<Startup>,
 }
 
 struct Published {
@@ -141,7 +143,26 @@ impl PeerTable {
             counters: Arc::new(Counters::default()),
             ledger: Ledger::default(),
             piece_ledger: Ledger::default(),
+            startup: None,
         }
+    }
+
+    /// Says what the node is doing while it starts, beside the status file if the
+    /// table is published.
+    pub fn set_startup(&mut self, phase: Startup) {
+        if self.startup.as_ref() == Some(&phase) {
+            return;
+        }
+        if let Some(publish) = &self.publish {
+            write_startup(&publish.file, &phase);
+        }
+        self.startup = Some(phase);
+    }
+
+    /// The last phase said.
+    #[cfg(test)]
+    pub(crate) fn startup(&self) -> Option<&Startup> {
+        self.startup.as_ref()
     }
 
     /// The counters the node shares with this table (tests read them).
@@ -1250,6 +1271,18 @@ mod tests {
             ..Reachability::default()
         };
         assert_eq!(upnp_outcome(&opened), Some("opened"));
+    }
+
+    #[test]
+    fn a_published_table_writes_the_startup_phase_beside_its_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("identity.status");
+        let mut table = PeerTable::published(file.clone(), PeerId::random(), None);
+        table.set_startup(iamule_control::Startup::Ready);
+        assert_eq!(
+            iamule_control::read_startup(&file),
+            Some(iamule_control::Startup::Ready)
+        );
     }
 
     #[test]

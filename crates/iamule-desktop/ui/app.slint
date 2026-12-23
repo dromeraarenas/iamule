@@ -11,6 +11,8 @@ import { ModelRow, NodeRow, SegmentRow, VoteRow } from "models.slint";
 import { SettingsPage } from "settings.slint";
 import { DownloadsPage, TransferRow, DiskRow } from "downloads.slint";
 import { WelcomePage } from "welcome.slint";
+import { StartupPage, StartupRow, StartupMark } from "startup.slint";
+export { StartupRow, StartupMark }
 
 export { Page, Theme, KeyValue, TransferRow, PeerRow, DiskRow, ChatModelState, ModelRow, NodeRow, SegmentRow, VoteRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, ChatBlock, BlockKind, ModelChoice }
 
@@ -75,6 +77,10 @@ export component AppWindow inherits Window {
     in-out property <bool> welcome;
     in-out property <bool> welcome-download: true;
     callback welcome-chosen(bool, bool);
+    in-out property <bool> startup-visible;
+    in property <[StartupRow]> startup-rows;
+    in property <string> startup-problem;
+    callback startup-skip();
     // Home warns that nobody can connect to this PC from the internet; empty for no warning.
     in property <string> reach-notice;
     // After trying again: waiting for the verdict, or that it worked.
@@ -564,6 +570,14 @@ export component AppWindow inherits Window {
         chosen(internet) => {
             root.welcome = false;
             root.welcome-chosen(internet, root.welcome-download);
+        }
+    }
+
+    if root.startup-visible: StartupPage {
+        rows: root.startup-rows;
+        problem: root.startup-problem;
+        skip => {
+            root.startup-skip();
         }
     }
 

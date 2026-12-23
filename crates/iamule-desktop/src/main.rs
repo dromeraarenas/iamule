@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use iamule_control::{
     ControlError, DOWNLOAD_FILE, Governance, MODEL_FILE, Mode, Owner, PANEL_ORIGIN, Supervisor,
     UPGRADE_FILE, api_addr, beside, config_dir, default_identity, read_saved_download,
-    read_selected, read_status_json, status_json_file, write_atomic, write_switch,
+    read_selected, read_startup, read_status_json, status_json_file, write_atomic, write_switch,
 };
 use iamule_desktop::agent_config;
 use iamule_desktop::agents::{Agent, AgentsReply, Entry};
@@ -24,8 +24,8 @@ use iamule_desktop::client::{self, Fetch, Order};
 use iamule_desktop::connection::{Connection, NodeFacts, Reach, connection, reach_notice};
 use iamule_desktop::control::{
     HARDWARE_FILE, LANGUAGE_FILE, SEARCH_FILE, SEARXNG_FILE, Switch, THEME_FILE, TRAY_FILE,
-    control_view, node_exe, page_named, parse_args, read_on, read_searxng, read_theme, read_tray,
-    shows_welcome, starts_on_open, switch_internet,
+    control_view, explain, node_exe, page_named, parse_args, read_on, read_searxng, read_theme,
+    read_tray, shows_welcome, starts_on_open, switch_internet,
 };
 use iamule_desktop::cuda::{self, Cuda};
 use iamule_desktop::downloads::Downloads;
@@ -42,6 +42,7 @@ use iamule_desktop::settings::{
     switch_download, switch_share, upgrade_question, with_folder_added, with_folder_raised,
     with_folder_removed, write_declined, write_language, write_theme,
 };
+use iamule_desktop::startup::{Seen, Splash};
 use iamule_desktop::status::Status;
 use iamule_desktop::update::{
     ASKED_FILE, CHECKED_FILE, Checked, UPDATES_FILE, check_failed_text, due, failure_text,
@@ -49,7 +50,7 @@ use iamule_desktop::update::{
     step_text, to_ask, write_asked, write_checked,
 };
 use iamule_desktop::view;
-use iamule_desktop::{AppWindow, ChatModelState, Page, Tray};
+use iamule_desktop::{AppWindow, ChatModelState, Page, StartupRow, Tray};
 use iamule_update::{InstallerOptions, Release, Step, Version, release_page};
 use slint::{
     CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
@@ -313,6 +314,8 @@ struct State {
     wanted: RefCell<Option<String>>,
     /// The open chat and the answer being written into it.
     session: RefCell<ChatSession>,
+    /// The startup screen, while it is over the window.
+    splash: RefCell<Option<Splash>>,
     /// Set to stop the thread that reads the answer in flight.
     cancel: RefCell<Arc<AtomicBool>>,
     /// The internet dialog was opened by the switch, not by "Iniciar nodo".
@@ -391,6 +394,7 @@ impl State {
             answered: RefCell::default(),
             wanted: RefCell::new(None),
             session: RefCell::new(session),
+            splash: RefCell::new(None),
             cancel: RefCell::default(),
             switch_pending: Cell::new(false),
             node_seen: Cell::new(None),
@@ -920,6 +924,84 @@ impl State {
         }
     }
 
+    /// Starts the node with the startup screen over the window.
+    fn start_with_splash(&self, confirm: bool) {
+        self.start(confirm);
+        *self.splash.borrow_mut() = Some(Splash::new(Instant::now()));
+    }
+
+    fn leave_startup(&self) {
+        self.splash.borrow_mut().take();
+    }
+
+    /// Draws the startup screen while it is up, and leaves it once all is ready.
+    fn show_startup(&self, window: &AppWindow) {
+        if self.splash.borrow().is_none() {
+            window.set_startup_visible(false);
+            return;
+        }
+        let (phase, governance) = {
+            let mut supervisor = self.supervisor.borrow_mut();
+            let phase = read_startup(supervisor.identity());
+            (phase, supervisor.governance())
+        };
+        let stopped = governance == Governance::Stopped;
+        // With nothing running, a phase on disk is an earlier run's.
+        let phase = phase.filter(|_| !stopped);
+        let failed = stopped.then(|| {
+            let error = self.error.borrow();
+            error
+                .as_ref()
+                .map_or_else(|| tr("The node stopped. Its log says why."), explain)
+        });
+        let seen = Seen {
+            phase: phase.as_ref(),
+            api_answering: matches!(*self.last_poll.borrow(), Some(Poll::Up | Poll::Starting)),
+            ready_api: self.status.borrow().is_some() && self.library.borrow().is_some(),
+            failed: failed.as_deref(),
+        };
+        let view = {
+            let mut splash = self.splash.borrow_mut();
+            let Some(splash) = splash.as_mut() else {
+                return;
+            };
+            let view = splash.view(&seen, Instant::now());
+            if !view.enter && !splash.redraw(&view) {
+                return;
+            }
+            view
+        };
+        if view.enter {
+            self.leave_startup();
+            window.set_startup_visible(false);
+            return;
+        }
+        let loading = view.model.as_ref().map_or_else(
+            || tr("Loading the model"),
+            |name| format!("{} · {name}", tr("Loading the model")),
+        );
+        let labels = [
+            tr("Starting"),
+            tr("Looking for nodes"),
+            loading,
+            tr("Preparing it"),
+        ];
+        let mut rows: Vec<StartupRow> = labels
+            .into_iter()
+            .zip(view.marks)
+            .map(|(label, mark)| StartupRow {
+                label: label.into(),
+                mark,
+                note: SharedString::new(),
+            })
+            .collect();
+        // Under the first step of the model: it speaks for both.
+        rows[2].note = view.note.unwrap_or_default().into();
+        window.set_startup_rows(ModelRc::new(VecModel::from(rows)));
+        window.set_startup_problem(view.problem.unwrap_or_default().into());
+        window.set_startup_visible(true);
+    }
+
     fn model(&self) -> Option<String> {
         let file = beside(self.supervisor.borrow().identity(), MODEL_FILE);
         Some(read_selected(&file)).filter(|id| !id.is_empty())
@@ -931,6 +1013,8 @@ impl State {
 
     fn stop(&self) {
         self.supervisor.borrow_mut().stop();
+        // A stop that was asked for is not a failed start.
+        self.leave_startup();
         self.mark_api_down();
         self.record(Ok(()));
     }
@@ -957,7 +1041,7 @@ impl State {
         let ok = saved.is_ok();
         self.record(saved);
         if ok && !no_start {
-            self.start(false);
+            self.start_with_splash(false);
         }
         ok
     }
@@ -1318,6 +1402,15 @@ fn run(
                 window.set_welcome(true);
             }
             state.refresh(&window);
+            state.show_startup(&window);
+        }
+    });
+    window.on_startup_skip({
+        let (state, weak) = (state.clone(), weak.clone());
+        move || {
+            let Some(window) = weak.upgrade() else { return };
+            state.leave_startup();
+            state.show_startup(&window);
         }
     });
     window.on_port_retry({
@@ -2321,6 +2414,7 @@ fn run(
             if chat_changed {
                 state.show_chat(&window, &models);
             }
+            state.show_startup(&window);
             if changed || last_refresh.elapsed() >= Duration::from_secs(1) {
                 state.refresh(&window);
                 // Nothing goes to the internet before the person answers.
@@ -2343,8 +2437,9 @@ fn run(
     // Internet saved by the switch is the person's consent: no dialog on opening.
     let governance = state.supervisor.borrow_mut().governance();
     if !window.get_welcome() && starts_on_open(no_start, governance) {
-        state.start(true);
+        state.start_with_splash(true);
         state.refresh(&window);
+        state.show_startup(&window);
     }
     slint::run_event_loop_until_quit()?;
     state.tray.borrow_mut().take();
@@ -2474,6 +2569,41 @@ mod tests {
         let step = state.connection_step(Governance::Running(Owner::App));
         assert_eq!(step.text(), "Arrancando el nodo…");
         assert!(state.node_seen.get().is_none());
+    }
+
+    #[test]
+    fn the_startup_page_shows_only_when_the_app_starts_the_node() {
+        spanish();
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(&dir);
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        spanish();
+        // Started by hand, or a first choice that starts nothing: no screen.
+        state.start(false);
+        assert!(state.first_choice(false, false, true));
+        state.show_startup(&window);
+        assert!(!window.get_startup_visible());
+        // The app starts it: the screen, and the reason it did not start.
+        let identity = dir.path().join("identity.key");
+        iamule_control::write_startup(&identity, &iamule_control::Startup::Ready);
+        assert!(state.first_choice(false, false, false));
+        state.show_startup(&window);
+        assert!(window.get_startup_visible());
+        assert_eq!(window.get_startup_rows().row_count(), 4);
+        assert!(!window.get_startup_problem().is_empty());
+        // Nothing runs: a phase left by an earlier run marks no step.
+        let done = iamule_desktop::StartupMark::Done;
+        assert!(window.get_startup_rows().iter().all(|row| row.mark != done));
+        // Stopping the node is asked for, not a failure: the screen goes.
+        state.stop();
+        state.show_startup(&window);
+        assert!(!window.get_startup_visible());
+        assert!(state.first_choice(false, false, false));
+        state.show_startup(&window);
+        state.leave_startup();
+        state.show_startup(&window);
+        assert!(!window.get_startup_visible());
     }
 
     #[test]

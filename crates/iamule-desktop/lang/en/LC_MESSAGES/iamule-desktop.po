@@ -1573,3 +1573,49 @@ msgstr "{} of {} · downloading layers {}"
 msgctxt "rust"
 msgid "Ready: you have layers {}"
 msgstr "Ready: you have layers {}"
+
+msgid "Getting ready…"
+msgstr "Getting ready…"
+
+msgid "Enter anyway"
+msgstr "Enter anyway"
+
+msgctxt "rust"
+msgid "Starting"
+msgstr "Starting"
+
+msgctxt "rust"
+msgid "Looking for nodes"
+msgstr "Looking for nodes"
+
+msgctxt "rust"
+msgid "Loading the model"
+msgstr "Loading the model"
+
+msgctxt "rust"
+msgid "Preparing it"
+msgstr "Preparing it"
+
+msgctxt "rust"
+msgid "The node stopped. Its log says why."
+msgstr "The node stopped. Its log says why."
+
+msgctxt "rust"
+msgid "Downloading in the background: follow it in Downloads."
+msgstr "Downloading in the background: follow it in Downloads."
+
+msgctxt "rust"
+msgid "This PC is not sharing."
+msgstr "This PC is not sharing."
+
+msgctxt "rust"
+msgid "Downloads are not allowed: nothing to load."
+msgstr "Downloads are not allowed: nothing to load."
+
+msgctxt "rust"
+msgid "Nothing to load: the network covers it or there is no room here."
+msgstr "Nothing to load: the network covers it or there is no room here."
+
+msgctxt "rust"
+msgid "It is taking longer than usual."
+msgstr "It is taking longer than usual."

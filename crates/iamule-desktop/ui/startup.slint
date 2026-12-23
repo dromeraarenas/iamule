@@ -1,0 +1,103 @@
+// The startup screen: what the node is loading, until everything is ready.
+import { Button, Spinner } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// How one step of the list stands.
+export enum StartupMark { pending, running, done, skipped }
+
+export struct StartupRow {
+    label: string,
+    mark: StartupMark,
+    note: string,
+}
+
+export component StartupPage inherits Rectangle {
+    in property <[StartupRow]> rows;
+    in property <string> problem;
+    callback skip();
+
+    background: Theme.background;
+    // Takes the clicks and the keys, so none reaches what is underneath.
+    TouchArea { }
+    keys := FocusScope {
+        key-pressed(event) => {
+            accept
+        }
+    }
+    init => {
+        keys.focus();
+    }
+    VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                width: 460px;
+                spacing: Theme.space-l;
+                Text {
+                    text: @tr("Getting ready…");
+                    color: Theme.text;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                }
+                for row in root.rows: HorizontalLayout {
+                    spacing: Theme.space-m;
+                    Rectangle {
+                        width: 24px;
+                        VerticalLayout {
+                            alignment: start;
+                            if row.mark == StartupMark.running: Spinner {
+                                width: 24px;
+                                height: 24px;
+                                indeterminate: true;
+                            }
+                            if row.mark != StartupMark.running: Text {
+                                height: 24px;
+                                text: row.mark == StartupMark.done ? "✓" : row.mark == StartupMark.skipped ? "–" : "○";
+                                color: row.mark == StartupMark.done ? Theme.ok : Theme.muted;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: Theme.space-xs;
+                        Text {
+                            min-height: 24px;
+                            text: row.label;
+                            color: row.mark == StartupMark.running || row.mark == StartupMark.done ? Theme.text : Theme.muted;
+                            font-weight: row.mark == StartupMark.running ? 700 : 400;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        if row.note != "": Text {
+                            text: row.note;
+                            color: Theme.muted;
+                            font-size: Theme.font-small;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                if root.problem != "": VerticalLayout {
+                    spacing: Theme.space-m;
+                    Text {
+                        text: root.problem;
+                        color: Theme.warn;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            text: @tr("Enter anyway");
+                            clicked => {
+                                root.skip();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

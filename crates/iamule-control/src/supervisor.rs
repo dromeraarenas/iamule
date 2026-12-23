@@ -18,6 +18,7 @@ use crate::mode::{
     read_saved_download, read_share, write_download, write_switch,
 };
 use crate::registry::{self, CHILDREN_FILE, Owner, Pair, Registry};
+use crate::startup::{Startup, write_startup};
 
 /// What the supervisor says about the children of this identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,6 +304,9 @@ impl Supervisor {
             what: "node",
             error: format!("{e:#}"),
         })?;
+        // Said from here: the node takes a while before it can write it, and the
+        // phase of an earlier run must not read as this one's.
+        write_startup(&self.identity, &Startup::Starting);
         let started = self.launch(&node_args, &api_args, token, &file);
         if started.is_err() {
             // Nothing new runs: the node we stopped keeps its token, so its status
@@ -883,6 +887,21 @@ mod tests {
         assert_eq!(read_mode(&file), Mode::Internet);
         sup.set_mode(Mode::Local, false, None).unwrap();
         assert_eq!(read_mode(&file), Mode::Local);
+    }
+
+    #[test]
+    fn starting_replaces_the_phase_of_an_earlier_run() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("nope.exe"), "not a program").unwrap();
+        let mut sup = supervisor(dir.path());
+        crate::write_startup(&sup.identity, &crate::Startup::Ready);
+        // The launch fails, after the old phase is already replaced: the app never
+        // reads the old one, nor a missing one while the node gets ready to write.
+        assert!(sup.start(None, false).is_err());
+        assert_eq!(
+            crate::read_startup(&sup.identity),
+            Some(crate::Startup::Starting)
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use candle_core::Device;
 use candle_core::quantized::{QTensor, gguf_file};
+use iamule_control::{Idle, Startup};
 use iamule_model::{
     CHUNK, ExpertBank, Layout, ModelConfig, PieceId, Stage, StageSpec, TensorSource,
 };
@@ -22,6 +23,7 @@ use iamule_net::{Holdings, NetEvent, NodeHandle, PeerId, Tramo};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 
+use crate::catalogue::display_name;
 use crate::choose::{self, Budget, Coverage};
 use crate::client::Downloads;
 use crate::coordinate::Source;
@@ -1010,6 +1012,19 @@ fn fetch_missing(
     peers: Option<Arc<dyn PeerPieces>>,
     why: &Why,
 ) -> Result<()> {
+    fetch_missing_telling(store, want, cancel, download, peers, why, || {})
+}
+
+/// `fetch_missing`, calling `downloading` before anything is fetched from elsewhere.
+fn fetch_missing_telling(
+    store: &PieceStore,
+    want: &BTreeSet<PieceId>,
+    cancel: &Arc<AtomicBool>,
+    download: bool,
+    peers: Option<Arc<dyn PeerPieces>>,
+    why: &Why,
+    downloading: impl FnOnce(),
+) -> Result<()> {
     let mut missing: Vec<PieceId> = want.iter().filter(|id| !store.has(id)).copied().collect();
     if missing.is_empty() {
         return Ok(());
@@ -1042,6 +1057,7 @@ fn fetch_missing(
         "{} pieces are not on disk, and the owner did not let this node download",
         missing.len()
     );
+    downloading();
     store.fetch_all_for(&missing, cancel, peers, why)
 }
 
@@ -1060,11 +1076,12 @@ async fn load(
     served: Served,
     layout: Arc<Layout>,
     (want, placement, gpu): (Holdings, Placement, Option<Device>),
-    shared: Shared,
+    (shared, table): (Shared, Arc<Mutex<PeerTable>>),
     cancel: Arc<AtomicBool>,
     loading: Arc<AtomicBool>,
     peers: Option<Arc<dyn PeerPieces>>,
 ) -> Result<Held> {
+    let model = display_name(&served.manifest.model);
     {
         let (store, layout, want, cancel) = (
             served.store.clone(),
@@ -1074,15 +1091,20 @@ async fn load(
         );
         let download = served.download;
         let why = Why::new(Purpose::Serving, serving_detail(&want));
+        let table = table.clone();
         tokio::task::spawn_blocking(move || {
             let pieces = choose::pieces(&layout, &want);
-            fetch_missing(&store, &pieces, &cancel, download, peers, &why)
+            let downloading = || lock(&table).set_startup(Startup::Downloading);
+            fetch_missing_telling(&store, &pieces, &cancel, download, peers, &why, downloading)
         })
         .await??;
     }
     let tensors = served.tensors;
     loading.store(true, Ordering::Relaxed);
     let old = current(&shared);
+    lock(&table).set_startup(Startup::Loading {
+        model: model.clone(),
+    });
     let held = tokio::task::spawn_blocking(move || {
         let held = build_held(
             &*tensors,
@@ -1094,11 +1116,25 @@ async fn load(
         )?;
         drop(old);
         ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+        lock(&table).set_startup(Startup::Warming { model });
         held.warm_up(Some(cancel.as_ref()))?;
         Ok(held)
     })
     .await??;
     Ok(held)
+}
+
+/// The startup phase of a node with no layers in memory, with layers `on_disk` or
+/// `taking` some.
+fn without_layers(on_disk: bool, taking: bool) -> Startup {
+    match (taking, on_disk) {
+        // A take from disk is a long download: nothing waits for it.
+        (true, _) => Startup::Downloading,
+        (false, true) => Startup::Ready,
+        (false, false) => Startup::Nothing {
+            why: Idle::NothingToTake,
+        },
+    }
 }
 
 /// A grow under way.
@@ -1498,6 +1534,11 @@ impl Adjuster {
         self.give_back(&layout).await;
         self.follow_disk(&layout, footprint, target, now).await;
         self.follow_disk_speed();
+        // Said once the choice is made, in RAM (or the GPU) and on disk.
+        if self.mine.tramos.is_empty() && self.growing.is_none() && self.grow_due.is_none() {
+            let phase = without_layers(!self.mine.disk.is_empty(), self.taking_disk.is_some());
+            lock(&self.peers).set_startup(phase);
+        }
     }
 
     /// What the sample of memory (free RAM, own memory and the target they give, and
@@ -2589,12 +2630,13 @@ impl Adjuster {
         let (served, shared, done) = (self.served.clone(), self.shared.clone(), self.grown.clone());
         let peers = self.peer_pieces();
         let gpu = self.gpu_device();
+        let table = self.peers.clone();
         tokio::spawn(async move {
             let loaded = load(
                 served,
                 layout,
                 (want.clone(), placement, gpu),
-                shared,
+                (shared, table),
                 cancel.clone(),
                 loading,
                 peers,
@@ -2656,6 +2698,7 @@ impl Adjuster {
                 // Before the announcement, which says which layers run on the GPU.
                 self.placement = ours.placement;
                 self.announce(&want);
+                lock(&self.peers).set_startup(Startup::Ready);
                 self.mine = want;
                 self.grow_due = None;
                 self.evict(BTreeSet::new()).await;
@@ -4950,6 +4993,49 @@ mod tests {
                 .is_err()
         );
         assert!(n.runs_from_disk().is_empty());
+    }
+
+    /// Waits until the node says `phase` of its startup.
+    async fn says(node: &DiskNode, phase: iamule_control::Startup) {
+        timeout(Duration::from_secs(20), async {
+            while lock(&node.worker.peers).startup() != Some(&phase) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the node says {phase:?}"));
+    }
+
+    #[test]
+    fn a_node_that_only_serves_from_disk_does_not_say_it_has_nothing() {
+        use iamule_control::{Idle, Startup};
+        assert_eq!(super::without_layers(false, true), Startup::Downloading);
+        assert_eq!(super::without_layers(true, false), Startup::Ready);
+        let why = Idle::NothingToTake;
+        assert_eq!(
+            super::without_layers(false, false),
+            Startup::Nothing { why }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_that_takes_layers_ends_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let free = free_for(larger_layer(&tiny_layout()) * 3 / 2);
+        let n =
+            DiskNode::start_alone(&dir, manifest, free, Duration::from_secs(60), false, true).await;
+        says(&n, iamule_control::Startup::Ready).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_with_nothing_to_take_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let n =
+            DiskNode::start_alone(&dir, manifest, 0, Duration::from_secs(60), false, true).await;
+        let why = iamule_control::Idle::NothingToTake;
+        says(&n, iamule_control::Startup::Nothing { why }).await;
     }
 
     /// A failed download is not incapacity: the node takes the layer again after

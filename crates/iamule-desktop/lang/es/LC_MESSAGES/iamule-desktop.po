@@ -1573,3 +1573,49 @@ msgstr "{} de {} · bajando las capas {}"
 msgctxt "rust"
 msgid "Ready: you have layers {}"
 msgstr "Listo: tienes las capas {}"
+
+msgid "Getting ready…"
+msgstr "Preparando…"
+
+msgid "Enter anyway"
+msgstr "Entrar de todos modos"
+
+msgctxt "rust"
+msgid "Starting"
+msgstr "Arrancando"
+
+msgctxt "rust"
+msgid "Looking for nodes"
+msgstr "Buscando nodos"
+
+msgctxt "rust"
+msgid "Loading the model"
+msgstr "Cargando el modelo"
+
+msgctxt "rust"
+msgid "Preparing it"
+msgstr "Preparándolo"
+
+msgctxt "rust"
+msgid "The node stopped. Its log says why."
+msgstr "El nodo se ha parado. Su registro dice por qué."
+
+msgctxt "rust"
+msgid "Downloading in the background: follow it in Downloads."
+msgstr "Se descarga en segundo plano: míralo en Descargas."
+
+msgctxt "rust"
+msgid "This PC is not sharing."
+msgstr "Este PC no está compartiendo."
+
+msgctxt "rust"
+msgid "Downloads are not allowed: nothing to load."
+msgstr "Las descargas no están permitidas: no hay nada que cargar."
+
+msgctxt "rust"
+msgid "Nothing to load: the network covers it or there is no room here."
+msgstr "Nada que cargar: la red ya lo cubre o aquí no hay sitio."
+
+msgctxt "rust"
+msgid "It is taking longer than usual."
+msgstr "Está tardando más de lo normal."

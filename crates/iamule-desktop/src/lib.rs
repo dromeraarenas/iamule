@@ -19,6 +19,7 @@ pub mod markdown;
 pub mod search;
 pub mod session;
 pub mod settings;
+pub mod startup;
 pub mod status;
 #[cfg(test)]
 mod testserver;

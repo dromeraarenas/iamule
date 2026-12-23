@@ -75,6 +75,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Args, Parser, Subcommand};
+use iamule_control::{Idle, Startup, write_startup};
 use iamule_model::{ExpertBank, Stage, StageSpec};
 use iamule_net::{Gateway, Holdings, Keypair, Ledger, Multiaddr, NetEvent, NodeConfig, Tramo};
 use tracing::{info, warn};
@@ -614,7 +615,7 @@ async fn main() -> Result<()> {
             args.model_id = cli.model_id;
             serve(args, cli.net).await
         }
-        Some(Command::Join) => join(cli.net).await,
+        Some(Command::Join) => join(cli.net, Idle::NotSharing).await,
         Some(Command::Ask(args)) => {
             let config = cli.net.client_config()?;
             ask::run(args, config, cli.model_id, cli.net.yes).await
@@ -679,11 +680,12 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn join(net: NetArgs) -> Result<()> {
+async fn join(net: NetArgs, why: Idle) -> Result<()> {
     let status_file = net.status_file()?;
     let (node, mut events) = iamule_net::spawn(net.config()?)?;
     info!(peer_id = %node.peer_id(), "IAMule node started");
     let mut table = PeerTable::published(status_file, node.peer_id(), None);
+    table.set_startup(Startup::Nothing { why });
     let mut heartbeat = tokio::time::interval(peers::HEARTBEAT);
     loop {
         tokio::select! {
@@ -827,6 +829,7 @@ impl Round {
         // Before anything downloads, so the Downloads screen sees what the node fetches.
         let status_file = net.status_file()?;
         crate::transfers::persist_beside(&status_file, crate::transfers::By::Node);
+        write_startup(&status_file, &Startup::Starting);
         let auto = match model {
             Some(model) => fixed_auto(model, pieces, yes, by_hand.is_some()).await?,
             None => {
@@ -845,7 +848,7 @@ impl Round {
         let Some(auto) = auto else {
             info!("no download: joining the network without serving");
             return tokio::select! {
-                result = join(net) => result.map(|()| Ended::Stopped),
+                result = join(net, Idle::NoDownload) => result.map(|()| Ended::Stopped),
                 new = changed => Ok(Ended::Chosen(new)),
             };
         };
@@ -1177,7 +1180,7 @@ async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
     .await??;
     if !ready {
         info!("no model: joining the network without serving");
-        return join(net).await;
+        return join(net, Idle::NoDownload).await;
     }
     let Share {
         layers,
@@ -1185,6 +1188,14 @@ async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
         helper,
     } = share;
     info!(model = %model_name, ?layers, ?experts, helper, "loading");
+    let status_file = net.status_file()?;
+    let model = catalogue::display_name(&model_name);
+    write_startup(
+        &status_file,
+        &Startup::Loading {
+            model: model.clone(),
+        },
+    );
     let mut file = weights.source()?;
     // The caches follow the memory where they live: the GPU's for layers loaded
     // there, the PC's otherwise.
@@ -1220,6 +1231,7 @@ async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
     };
     drop(file);
     info!("warming up");
+    write_startup(&status_file, &Startup::Warming { model });
     held.warm_up(None)?;
     // One tramo: the layers loaded, with the trunk unless this is a helper.
     let holdings = Holdings {
@@ -1233,7 +1245,6 @@ async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
         layer_micros: held.layer_micros()?,
         ..Default::default()
     };
-    let status_file = net.status_file()?;
     crate::transfers::persist_beside(&status_file, crate::transfers::By::Node);
     let mut config = net.config()?;
     config.holdings = Some(holdings.clone());
@@ -1242,6 +1253,7 @@ async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
     let mut table = PeerTable::published(status_file, node.peer_id(), Some(holdings));
     let on_gpu = on_gpu.map(|r| r.start as u32..r.end as u32);
     table.set_own_gpu(on_gpu.into_iter().collect(), Vec::new());
+    table.set_startup(Startup::Ready);
     let what = format!("serving layers {layers:?}, experts {experts:?}");
     show_addresses(&node, &mut events, &mut table, &what).await?;
     info!("ready; press Ctrl+C to stop");

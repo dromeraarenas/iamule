@@ -13,7 +13,7 @@ use iamule_desktop::downloads::Downloads;
 use iamule_desktop::library::Library;
 use iamule_desktop::session::{ChatSession, loading};
 use iamule_desktop::status::Status;
-use iamule_desktop::{AppWindow, ChatModelState, KeyValue, Page, Theme};
+use iamule_desktop::{AppWindow, ChatModelState, KeyValue, Page, StartupMark, StartupRow, Theme};
 use slint::{ComponentHandle, Model};
 
 const FIXTURE: &str = include_str!("fixtures/status.json");
@@ -513,6 +513,78 @@ fn the_welcome_screen_answers_with_the_mode_and_the_download_box() {
         *answers.borrow(),
         [(true, true), (false, true), (true, false)]
     );
+}
+
+#[test]
+fn the_startup_page_lists_four_steps_and_offers_to_enter_only_with_a_problem() {
+    let window = window();
+    use StartupMark::{Done, Pending, Running, Skipped};
+    let row = |label: &str, mark, note: &str| StartupRow {
+        label: label.into(),
+        mark,
+        note: note.into(),
+    };
+    window.set_startup_rows(
+        [
+            row("Arrancando", Done, ""),
+            row("Buscando nodos", Running, ""),
+            row("Cargando el modelo", Pending, "Una nota"),
+            row("Preparándolo", Skipped, ""),
+        ]
+        .as_slice()
+        .into(),
+    );
+    window.set_startup_visible(true);
+    for label in [
+        "Arrancando",
+        "Buscando nodos",
+        "Cargando el modelo",
+        "Preparándolo",
+        "Una nota",
+    ] {
+        find(&window, label);
+    }
+    let enter = "Entrar de todos modos";
+    assert!(
+        ElementHandle::find_by_accessible_label(&window, enter)
+            .next()
+            .is_none()
+    );
+    let skips = counter();
+    window.on_startup_skip({
+        let skips = skips.clone();
+        move || skips.set(skips.get() + 1)
+    });
+    window.set_startup_problem("Está tardando".into());
+    find(&window, "Está tardando");
+    click(&window, enter);
+    assert_eq!(skips.get(), 1);
+}
+
+#[test]
+fn the_keyboard_does_not_reach_what_the_startup_page_covers() {
+    let window = window();
+    window.set_can_start(true);
+    window.set_startup_visible(true);
+    let done = counter();
+    window.on_start_clicked({
+        let done = done.clone();
+        move || done.set(done.get() + 1)
+    });
+    window.on_chat_new({
+        let done = done.clone();
+        move || done.set(done.get() + 1)
+    });
+    window.on_theme_chosen({
+        let done = done.clone();
+        move |_| done.set(done.get() + 1)
+    });
+    for _ in 0..30 {
+        press(&window, slint::platform::Key::Tab);
+        press(&window, " ");
+        press(&window, "\n");
+    }
+    assert_eq!(done.get(), 0);
 }
 
 #[test]

@@ -9,6 +9,7 @@ pub mod local_token;
 pub mod memory_share;
 pub mod mode;
 pub mod registry;
+pub mod startup;
 pub mod supervisor;
 
 pub use files::*;
@@ -18,6 +19,7 @@ pub use memory_share::{
 };
 pub use mode::*;
 pub use registry::{CHILDREN_FILE, Owner, Pair, ProcRef, Registry};
+pub use startup::{Idle, Startup, read_startup, startup_file, write_startup};
 pub use supervisor::{ControlError, Governance, NOT_FOUND, Spec, Supervisor, child_args};
 
 /// Address of the API the node opens. Loopback only: the API has no authentication.

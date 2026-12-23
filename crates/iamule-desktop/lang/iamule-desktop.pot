@@ -1573,3 +1573,49 @@ msgstr ""
 msgctxt "rust"
 msgid "Ready: you have layers {}"
 msgstr ""
+
+msgid "Getting ready…"
+msgstr ""
+
+msgid "Enter anyway"
+msgstr ""
+
+msgctxt "rust"
+msgid "Starting"
+msgstr ""
+
+msgctxt "rust"
+msgid "Looking for nodes"
+msgstr ""
+
+msgctxt "rust"
+msgid "Loading the model"
+msgstr ""
+
+msgctxt "rust"
+msgid "Preparing it"
+msgstr ""
+
+msgctxt "rust"
+msgid "The node stopped. Its log says why."
+msgstr ""
+
+msgctxt "rust"
+msgid "Downloading in the background: follow it in Downloads."
+msgstr ""
+
+msgctxt "rust"
+msgid "This PC is not sharing."
+msgstr ""
+
+msgctxt "rust"
+msgid "Downloads are not allowed: nothing to load."
+msgstr ""
+
+msgctxt "rust"
+msgid "Nothing to load: the network covers it or there is no room here."
+msgstr ""
+
+msgctxt "rust"
+msgid "It is taking longer than usual."
+msgstr ""
