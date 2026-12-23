@@ -26,9 +26,21 @@
 #   sh install.sh --update [--install-dir DIR] [--wait-pid PID] [--result-file FILE] [--no-launch]
 set -eu
 
+# Messages in Spanish when the locale in force is Spanish, else in English (the same rule
+# as `iamule setup`).
+case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in
+    es*) spanish=yes ;;
+    *) spanish=no ;;
+esac
+say() { # Spanish, English
+    if [ "$spanish" = yes ]; then printf '%s\n' "$1"; else printf '%s\n' "$2"; fi
+}
+
 usage() {
-    echo "usage: sh install.sh [--check] [--models-dir DIR] [--install-dir DIR]" >&2
-    echo "       sh install.sh --update [--install-dir DIR] [--wait-pid PID] [--result-file FILE] [--no-launch]" >&2
+    say "uso: sh install.sh [--check] [--models-dir DIR] [--install-dir DIR]" \
+        "usage: sh install.sh [--check] [--models-dir DIR] [--install-dir DIR]" >&2
+    say "     sh install.sh --update [--install-dir DIR] [--wait-pid PID] [--result-file FILE] [--no-launch]" \
+        "       sh install.sh --update [--install-dir DIR] [--wait-pid PID] [--result-file FILE] [--no-launch]" >&2
     exit 1
 }
 models_dir=""
@@ -94,7 +106,7 @@ case "$system" in
         bin_dir="$HOME/Library/Application Support/IAMule/bin"
         ;;
     *)
-        echo "unsupported system: $system" >&2
+        say "sistema no compatible: $system" "unsupported system: $system" >&2
         exit 1
         ;;
 esac
@@ -256,7 +268,8 @@ if [ "$update" = yes ]; then
 fi
 
 if [ -z "$version" ]; then
-    echo "the iamule next to this installer does not run on this machine" >&2
+    say "el iamule que acompaña a este instalador no funciona en este equipo" \
+        "the iamule next to this installer does not run on this machine" >&2
     exit 1
 fi
 
@@ -279,15 +292,21 @@ refuse() {
 problem=$(folder_problem)
 case "$problem" in
     "") ;;
-    command-folder) refuse "$bin_dir is where the iamule command is linked: choose another folder for the program" ;;
-    "character "*) refuse "the program folder cannot hold \" \` \$ % or a backslash: $bin_dir" ;;
-    "taken "*) refuse "$bin_dir/${problem#taken } is already there and installing would replace it: choose another folder for the program" ;;
-    inside-program) refuse "the models folder cannot be inside the program folder ($bin_dir)" ;;
-    *) refuse "the program and models folders cannot be files ($problem)" ;;
+    command-folder) refuse "$(say "en $bin_dir va el enlace de la orden iamule: elige otra carpeta para el programa" \
+        "$bin_dir is where the iamule command is linked: choose another folder for the program")" ;;
+    "character "*) refuse "$(say "la carpeta del programa no puede llevar \" \` \$ % ni una barra invertida: $bin_dir" \
+        "the program folder cannot hold \" \` \$ % or a backslash: $bin_dir")" ;;
+    "taken "*) refuse "$(say "$bin_dir/${problem#taken } ya existe y la instalación lo sustituiría: elige otra carpeta para el programa" \
+        "$bin_dir/${problem#taken } is already there and installing would replace it: choose another folder for the program")" ;;
+    inside-program) refuse "$(say "la carpeta de los modelos no puede estar dentro de la del programa ($bin_dir)" \
+        "the models folder cannot be inside the program folder ($bin_dir)")" ;;
+    *) refuse "$(say "las carpetas del programa y de los modelos no pueden ser archivos ($problem)" \
+        "the program and models folders cannot be files ($problem)")" ;;
 esac
 if ! install_program; then
     restore_program
-    echo "the program could not be copied to $bin_dir${unrestored:+; not put back:$unrestored}" >&2
+    say "no se ha podido copiar el programa a $bin_dir${unrestored:+; sin restaurar:$unrestored}" \
+        "the program could not be copied to $bin_dir${unrestored:+; not put back:$unrestored}" >&2
     exit 1
 fi
 forget_old
@@ -387,10 +406,13 @@ elif [ -d "$here/models" ]; then
 fi
 
 echo ""
-echo "IAMule $version installed in $bin_dir"
-echo "Models folder: $("$bin_dir/iamule" models --dir)"
+models_folder=$("$bin_dir/iamule" models --dir)
+say "$version instalado en $bin_dir" "$version installed in $bin_dir"
+say "Carpeta de los modelos: $models_folder" "Models folder: $models_folder"
 echo ""
-echo "Open a NEW terminal (so it sees the PATH) and try:"
+say "Abre una terminal NUEVA (para que vea el PATH) y prueba:" \
+    "Open a NEW terminal (so it sees the PATH) and try:"
 echo "  iamule status"
 echo "  iamule download --model-id qwen3-4b"
-echo "or open IAMule from your applications menu, or run: iamule ui --open"
+say "o abre IAMule desde el menú de aplicaciones, o ejecuta: iamule ui --open" \
+    "or open IAMule from your applications menu, or run: iamule ui --open"

@@ -85,7 +85,7 @@ jobs:
       # For setup.exe: without it release-arm64.bat only builds the zip.
       - name: Install Inno Setup
         continue-on-error: true
-        run: choco install innosetup -y --no-progress
+        run: choco upgrade innosetup -y --no-progress
       - run: .\release-arm64.bat
         shell: cmd
       - run: Move-Item dist\SHA256SUMS dist\SHA256SUMS-windows-arm64

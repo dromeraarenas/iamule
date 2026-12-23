@@ -6,11 +6,22 @@
 #   sh uninstall.command [--purge-models]
 set -eu
 
+# Messages in Spanish when the locale in force is Spanish, else in English (the same rule
+# as `iamule setup`).
+case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in
+    es*) spanish=yes ;;
+    *) spanish=no ;;
+esac
+say() { # Spanish, English
+    if [ "$spanish" = yes ]; then printf '%s\n' "$1"; else printf '%s\n' "$2"; fi
+}
+
 here=$(cd "$(dirname "$0")" && pwd)
 case "$here" in
     *IAMule.app/Contents/Resources) ;;
     *)
-        echo "This uninstaller is not inside IAMule.app ($here), so it will not delete anything." >&2
+        say "Este desinstalador no está dentro de IAMule.app ($here), así que no borra nada." \
+            "This uninstaller is not inside IAMule.app ($here), so it will not delete anything." >&2
         exit 1
         ;;
 esac
@@ -26,6 +37,8 @@ if [ "${1:-}" = "--purge-models" ]; then
 fi
 
 rm -rf "$app"
-echo "IAMule removed from $app."
-echo "Kept: your configuration in ~/.config/iamule"
-[ "${1:-}" = "--purge-models" ] || echo "Kept: the downloaded models (run this again with --purge-models to delete them)."
+say "IAMule se ha quitado de $app." "IAMule removed from $app."
+say "Se conserva: tu configuración en ~/.config/iamule" "Kept: your configuration in ~/.config/iamule"
+[ "${1:-}" = "--purge-models" ] ||
+    say "Se conservan: los modelos descargados (para borrarlos, repite con --purge-models)." \
+        "Kept: the downloaded models (run this again with --purge-models to delete them)."

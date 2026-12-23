@@ -121,6 +121,7 @@ struct Texts {
     summary: &'static str,
     previous: &'static str,
     install: &'static str,
+    yes: &'static str,
     installing: &'static str,
     done: &'static str,
     failed: &'static str,
@@ -143,6 +144,7 @@ const SPANISH: Texts = Texts {
     summary: "Resumen",
     previous: "La copia anterior del programa se queda en",
     install: "¿Instalar?",
+    yes: "Sí",
     installing: "Instalando…",
     done: "IAMule está instalado",
     failed: "No se ha podido instalar (mira el mensaje de arriba)",
@@ -165,6 +167,7 @@ const ENGLISH: Texts = Texts {
     summary: "Summary",
     previous: "The previous copy of the program stays in",
     install: "Install?",
+    yes: "Yes",
     installing: "Installing…",
     done: "IAMule is installed",
     failed: "It could not be installed (see the message above)",
@@ -260,10 +263,12 @@ fn ask(texts: &'static Texts, installer: &Path, offered: &Path) -> Result<Option
         summary.push_str(&format!("\n{}\n  {}", texts.previous, offered.display()));
     }
     cliclack::note(texts.summary, summary)?;
-    if !cliclack::confirm(texts.install)
-        .initial_value(true)
-        .interact()?
-    {
+    // A list, not `cliclack::confirm`: its buttons are always in English.
+    let install: bool = cliclack::select(texts.install)
+        .item(true, texts.yes, "")
+        .item(false, "No", "")
+        .interact()?;
+    if !install {
         return Ok(None);
     }
     Ok(Some(Choice {

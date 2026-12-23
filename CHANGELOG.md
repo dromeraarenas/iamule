@@ -9,12 +9,7 @@ of each tag are its section below.
 
 ## [Unreleased]
 
-### Added
-
-- Desktop: before moving up to a more capable model, the app asks ("The network can run X": "Switch and download" or "Not now", asked again after 7 days or for another model). Until you answer it keeps serving the current one. Moving down, the first choice, models with pieces already on disk, the command line and the web panel are unchanged.
-- Desktop: the chat's model selector shows for each model an orientative rating of 1 to 4 stars in reasoning, code and agents, or «no data». A model whose tool format IAMule does not speak has no stars for agents. `GET /api/models` carries it as `stars`.
-
-## [0.12.2] - 2026-12-22
+## [0.12.2] - 2026-12-23
 
 ### Changed
 
@@ -22,6 +17,10 @@ of each tag are its section below.
 
 ### Added
 
+- Installers: on Windows, a `setup.exe` wizard (*Next, Next*) with the app's look and the list of its steps; on Linux, a wizard in the terminal that asks for the folders. The Linux and macOS installers and uninstallers speak Spanish on a Spanish system and English on any other.
+- Desktop: a first-run screen to choose how to use IAMule, and a startup screen that says what the node is loading and enters when it is ready.
+- Desktop: before moving up to a more capable model, the app asks ("The network can run X": "Switch and download" or "Not now", asked again after 7 days or for another model). Until you answer it keeps serving the current one. Moving down, the first choice, models with pieces already on disk, the command line and the web panel are unchanged.
+- Desktop: the chat's model selector shows for each model an orientative rating of 1 to 4 stars in reasoning, code and agents, or «no data». A model whose tool format IAMule does not speak has no stars for agents. `GET /api/models` carries it as `stars`.
 - Desktop: the node the app starts may download the pieces of the network's models it chooses to serve (it starts with `-y`), so a new PC without models serves its part of the ladder instead of waiting for pieces that never come (#240). It stays within the disk budget (70 % of the free disk space) and the models folder, and `-y` also lets it download the GPU libraries it needs (CUDA, Vulkan, relay), which that budget does not count; in Local mode (`--no-internet`) the app never passes it; Settings has a «Download model pieces» switch, on by default, that says so; off, the node serves only what is already on disk.
 - Agents: an agent can be deleted and renamed, not only revoked. `DELETE /api/agents/{id}` removes the agent and its key from the list (its past requests stay in the totals, and its name can be used again: the new agent gets a new id, so it does not inherit them) and `POST /api/agents/{id}/name` renames it keeping its key, both only from this machine like the other agent routes; the agent's page has «Renombrar» and «Borrar» buttons (the latter with confirmation, also for agents without access). The requests without a key («Desconocida») still cannot be hidden or deleted. (#232)
 - Network: priority by contribution (#228). A node serves first, and gives a larger share of its cache memory to, the PCs that ran layers for it, by what it signed receipts to them for: ×2 from 100,000 layer-tokens, ×3 from 1,000,000, ×4 from 10,000,000. One stage call in four still goes in turn order, and the extra weight never takes from another PC what it holds within half of the cache memory (that is taken last, and an announced turn that would need it to pass the asker's half is refused for quota), so a PC with no history is served as before when nobody outweighs it. It is each node's own policy, with no network change. The status lists `priority_here` and `priority_there` per peer and the Credits screen explains the rule. How many questions a coordinator takes from one PC does not change: chat questions come under the client's ephemeral identity, which has no history (the stage calls its node makes for them do count its weight).

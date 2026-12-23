@@ -4,6 +4,9 @@
 #
 #   sh packaging/unix/test-install.sh /path/to/iamule
 set -u
+# The messages checked are the English ones, whatever the language of who runs this.
+LC_ALL=C
+export LC_ALL
 
 [ $# -eq 1 ] || { echo "usage: sh test-install.sh /path/to/iamule" >&2; exit 2; }
 binary=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -362,6 +365,13 @@ chmod +x "$work/fake/uname"
 refused=$(PATH="$work/fake:$base_path" sh "$archive/install.sh" 2>&1)
 status=$?
 check an_unsupported_system_is_refused sh -c '[ "$1" -eq 1 ] && printf "%s" "$2" | grep -q "unsupported system"' _ "$status" "$refused"
+
+# In Spanish on a Spanish system, in English on any other.
+speaks() { # locale, words expected from install.sh
+    HOME="$work/speaks" LC_ALL="$1" sh "$archive/install.sh" 2>&1 | grep -q "$2"
+}
+check a_spanish_system_is_spoken_to_in_spanish speaks es_ES.UTF-8 'instalado en'
+check any_other_system_is_spoken_to_in_english speaks fr_FR.UTF-8 'installed in'
 
 broken="$work/broken"
 mkdir -p "$broken"

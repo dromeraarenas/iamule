@@ -37,9 +37,13 @@ param(
     [switch]$Update,
     [int]$WaitPid = 0,
     [string]$ResultFile = '',
-    [switch]$Pause
+    [switch]$Pause,
+    # setup.exe: say which operation is next, for its list of steps.
+    [switch]$Steps
 )
 $ErrorActionPreference = 'Stop'
+
+function Step([string]$name) { if ($Steps) { Write-Host "##step $name" } }
 
 function Write-Result([string]$text) {
     if (-not $ResultFile) { return }
@@ -252,9 +256,12 @@ if ($problem -like 'taken *') {
 if ($problem) { throw "the program and models folders cannot be files ($problem)" }
 
 $version = Get-NewVersion
+Step 'stop'
 Stop-IAMule 10
+Step 'copy'
 Copy-Program
 
+Step 'shortcuts'
 # 4. PATH: read it without expanding %VARIABLES%, add the folder once, keep the type.
 if (-not (Test-Path -LiteralPath $EnvKey)) { New-Item -Path $EnvKey -Force | Out-Null }
 $current = (Get-Item -LiteralPath $EnvKey).GetValue('Path', '', 'DoNotExpandEnvironmentNames')

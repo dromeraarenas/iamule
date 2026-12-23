@@ -69,6 +69,17 @@ try {
         $first.Code -eq 0 -and (Test-Path "$installDir\iamule.exe") -and
         (Test-Path "$installDir\uninstall.ps1") -and (Test-Path "$startMenu\IAMule.lnk")
     }
+    # -Steps (setup.exe) says which operation it is on, for its list of steps.
+    Check 'steps_are_said_in_order_only_when_asked' {
+        $said = [regex]::Matches((Install @('-Steps')).Text, '##step (\w+)') | ForEach-Object { $_.Groups[1].Value }
+        (($said -join ' ') -eq 'stop copy shortcuts') -and ($first.Text -notmatch '##step')
+    }
+    # A step install.ps1 says and setup.exe does not know would freeze its list.
+    Check 'setup_exe_follows_every_step' {
+        $iss = Get-Content -Raw (Join-Path $scripts 'iamule.iss')
+        $names = [regex]::Matches((Get-Content -Raw (Join-Path $scripts 'install.ps1')), "(?m)^Step '(\w+)'")
+        $names.Count -gt 0 -and -not ($names | Where-Object { -not $iss.Contains("'##step $($_.Groups[1].Value)'") })
+    }
     Check 'the_path_keeps_its_unexpanded_variables_and_type' {
         (Raw-Path) -eq "%USERPROFILE%\bin;C:\x;$installDir" -and
         (Get-Item -LiteralPath $envKey).GetValueKind('Path') -eq 'ExpandString'
