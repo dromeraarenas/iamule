@@ -202,15 +202,16 @@ pub fn prepare(assume_yes: bool) {
     warn!("{failed}; computing on the CPU");
 }
 
+/// Whether `dll` is absent from `dir` or does not have its pinned size.
+pub(crate) fn dll_missing(dir: &Path, dll: &Dll) -> bool {
+    fs::metadata(dir.join(dll.name())).map_or(true, |m| m.len() != dll.size)
+}
+
 /// The libraries of `libs` not yet in `dir` (absent, or not the expected size), by the
 /// archive they come in.
 pub(crate) fn missing<'a>(dir: &Path, libs: &[Archive<'a>]) -> Vec<Archive<'a>> {
     libs.iter()
-        .filter(|lib| {
-            lib.dlls
-                .iter()
-                .any(|dll| fs::metadata(dir.join(dll.name())).map_or(true, |m| m.len() != dll.size))
-        })
+        .filter(|lib| lib.dlls.iter().any(|dll| dll_missing(dir, dll)))
         .copied()
         .collect()
 }

@@ -17,6 +17,9 @@ inside those directories. vendor/libp2p-upnp (libp2p-upnp 0.7.0 from
 rust-libp2p, MIT, modified: it uses igd-next 0.18 and asks the router to forward
 to the address that reaches it) keeps its license in that directory.
 
+Speech-to-text uses `opus-decoder` (MIT/Apache-2.0) and `symphonia` (MPL-2.0);
+their licenses are available from crates.io and in the Cargo registry cache.
+
 Models: IAMule downloads model weights from their publishers; each keeps its own
 license. Muse Glimmer 1.5 (Meta) is licensed under Apache-2.0 and Meta also
 publishes a usage policy that its use must follow:

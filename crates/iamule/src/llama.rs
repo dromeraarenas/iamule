@@ -64,10 +64,10 @@ pub fn context_for(longest_prompt: usize, tokens: usize, lookup: usize) -> u32 {
 }
 
 #[repr(C)]
-struct LlamaModelParams {
+pub(crate) struct LlamaModelParams {
     devices: *mut *mut c_void,
     tensor_buft_overrides: *const c_void,
-    n_gpu_layers: i32,
+    pub(crate) n_gpu_layers: i32,
     split_mode: i32,
     load_mode: i32,
     lazy_mode: i32,
@@ -76,7 +76,7 @@ struct LlamaModelParams {
     progress_callback: *const c_void,
     progress_callback_user_data: *mut c_void,
     kv_overrides: *const c_void,
-    vocab_only: bool,
+    pub(crate) vocab_only: bool,
     check_tensors: bool,
     use_extra_bufts: bool,
     no_host: bool,
@@ -211,12 +211,6 @@ impl Symbols {
             libs.push(open_library(dll).with_context(|| format!("loading {}", dll.display()))?);
             let n = libs.len();
             let (ggml, lib) = (&libs[n - 2], &libs[n - 1]);
-            unsafe fn sym<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Result<T> {
-                let s: libloading::Symbol<'_, T> = unsafe { lib.get(name) }.with_context(|| {
-                    format!("llama.cpp lacks {}", String::from_utf8_lossy(name))
-                })?;
-                Ok(*s)
-            }
             Ok(Self {
                 #[cfg(windows)]
                 backend_load: sym(ggml, b"ggml_backend_load\0")?,
@@ -251,6 +245,20 @@ pub fn check() -> Result<()> {
     symbols().map(drop)
 }
 
+/// Looks up `name` in `lib`.
+///
+/// # Safety
+/// `T` is the symbol's signature, and the pointer is not used after `lib` is unloaded.
+pub(crate) unsafe fn sym<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Result<T> {
+    let s: libloading::Symbol<'_, T> = unsafe { lib.get(name) }
+        .with_context(|| format!("llama.cpp lacks {}", String::from_utf8_lossy(name)))?;
+    Ok(*s)
+}
+
+pub(crate) fn c_path(path: &Path) -> Result<CString> {
+    CString::new(path.to_string_lossy().as_bytes()).context("path contains a NUL byte")
+}
+
 static SYMBOLS: OnceLock<Arc<Symbols>> = OnceLock::new();
 
 fn symbols() -> Result<Arc<Symbols>> {
@@ -278,10 +286,6 @@ fn symbols() -> Result<Arc<Symbols>> {
 /// The libraries of `lib` are loaded.
 #[cfg_attr(not(windows), allow(unused_variables))]
 unsafe fn register_backends(lib: &Symbols, dir: &Path, kind: Kind) -> Result<()> {
-    let c_path = |path: &Path| {
-        CString::new(path.to_string_lossy().as_bytes())
-            .context("llama.cpp DLL directory contains a NUL byte")
-    };
     #[cfg(windows)]
     {
         // The first is the graphics backend of the package in `dir`: without it the model
