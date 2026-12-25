@@ -65,6 +65,8 @@ mod update;
     not(feature = "cuda")
 ))]
 mod variant;
+#[allow(dead_code)] // Wired by the image task.
+mod vision;
 mod whole;
 
 use std::ops::Range;

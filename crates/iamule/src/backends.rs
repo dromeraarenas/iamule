@@ -59,6 +59,38 @@ const CPU_X64: Dll = Dll {
     size: 968_192,
     sha256: "15c57b368774c37906263088c1f68882ae4eba08afda9ae81f57622b61966e4a",
 };
+#[cfg(all(windows, target_arch = "x86_64"))]
+const LLAMA: Dll = Dll {
+    entry: "llama.dll",
+    size: 4_263_424,
+    sha256: "b3716bb3215b7e27d11a30b5819b2aa591c75a8770f9255d50bcd91140eef01b",
+};
+#[cfg(all(windows, target_arch = "x86_64"))]
+const MTMD: Dll = Dll {
+    entry: "mtmd.dll",
+    size: 3_052_032,
+    sha256: "461d33f05d1e436e6dee56a3d2c86392ab809efa39706df953bde6fdebec38f9",
+};
+
+/// llama.cpp's CPU vision package (`mtmd.dll` plus the CPU backend and `llama.dll` it imports)
+/// from release `b12835`. Kept separate from [`PACKAGE`] and [`CUDA_PACKAGE`] so existing
+/// installations do not lose Vulkan when `mtmd.dll` is absent.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub const VISION: Option<Archive<'static>> = Some(Archive {
+    archive: ModelFile {
+        name: "llama-b12835-bin-win-cpu-x64.zip",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12835/llama-b12835-bin-win-cpu-x64.zip",
+        size: 25_372_411,
+        sha256: "be1493ce6ea53672105edf5a821ea2dc7c812a8e596e1aa31347313699afb3e7",
+    },
+    dlls: &[LIBOMP, GGML_BASE, GGML, CPU_HASWELL, CPU_X64, LLAMA, MTMD],
+});
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub const VISION: Option<Archive<'static>> = None;
+
+/// Error returned when vision is requested on an unsupported platform.
+pub(crate) const VISION_UNSUPPORTED: &str = "images are only supported on Windows x64 for now";
 
 /// llama.cpp's Windows x64 Vulkan release `b12835` (the one `IAMULE_ENGINE=llama` is
 /// measured with). Its DLLs are in the root of the zip. Not taken on purpose: `ggml-rpc.dll`
@@ -116,11 +148,7 @@ pub const CUDA_PACKAGE: &[Archive<'static>] = &[
             },
             CPU_HASWELL,
             CPU_X64,
-            Dll {
-                entry: "llama.dll",
-                size: 4_263_424,
-                sha256: "b3716bb3215b7e27d11a30b5819b2aa591c75a8770f9255d50bcd91140eef01b",
-            },
+            LLAMA,
         ],
     },
     Archive {
@@ -140,6 +168,92 @@ pub const CUDA_PACKAGE: &[Archive<'static>] = &[
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 pub const CUDA_PACKAGE: &[Archive<'static>] = &[];
+
+/// The folder that holds (or will hold) the vision DLLs, matching whichever ggml/llama
+/// folder this process already uses so DLLs from two folders are never mixed.
+#[allow(dead_code)] // Wired by the image task.
+pub fn vision_dir() -> PathBuf {
+    vision_dir_from(
+        iamule_model::ggml::get().map(iamule_model::ggml::Gpu::kind),
+        crate::llama::available(),
+        libs_dir(),
+        cuda_dir(),
+    )
+}
+
+#[allow(dead_code)] // Wired by the image task.
+fn vision_dir_from(
+    loaded: Option<Kind>,
+    llama_available: bool,
+    libs: PathBuf,
+    cuda: PathBuf,
+) -> PathBuf {
+    match loaded {
+        Some(Kind::Cuda) => cuda,
+        None if llama_available => cuda,
+        _ => libs,
+    }
+}
+
+/// Ensures every DLL in [`VISION`] is present in `dir`, downloading only the missing ones so
+/// an already-loaded DLL is never overwritten.
+#[allow(dead_code)] // Wired by the image task.
+pub fn fetch_vision(dir: &Path) -> Result<()> {
+    let why = crate::transfers::Why::new(crate::transfers::Purpose::Libraries, "vision");
+    fetch_vision_with(
+        dir,
+        VISION,
+        std::env::var_os("IAMULE_LLAMA_DLL").is_some(),
+        std::env::var_os("IAMULE_GGML_DIR").is_some() && same_dir(dir, &libs_dir()),
+        &cuda_dir(),
+        |file| crate::models::download_shown(file, dir, "", &why),
+    )
+}
+
+#[allow(dead_code)] // Wired by the image task.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+#[allow(dead_code)] // Wired by the image task.
+fn fetch_vision_with(
+    dir: &Path,
+    package: Option<Archive<'_>>,
+    user_build: bool,
+    user_ggml: bool,
+    cuda: &Path,
+    download: impl FnMut(&crate::models::ModelFile) -> Result<()>,
+) -> Result<()> {
+    let Some(package) = package else {
+        bail!("{VISION_UNSUPPORTED}");
+    };
+    let todo: Vec<_> = package
+        .dlls
+        .iter()
+        .copied()
+        .filter(|dll| crate::cuda_libs::dll_missing(dir, dll))
+        .collect();
+    if todo.is_empty() {
+        return Ok(());
+    }
+    if user_build && same_dir(dir, cuda) {
+        bail!(
+            "cannot download vision libraries into {}: IAMULE_LLAMA_DLL points to your own build",
+            dir.display()
+        );
+    }
+    if user_ggml && todo.iter().any(|dll| dir.join(dll.name()).exists()) {
+        bail!(
+            "cannot download vision libraries into {}: IAMULE_GGML_DIR holds your own libraries",
+            dir.display()
+        );
+    }
+    let partial = [Archive {
+        archive: package.archive,
+        dlls: &todo,
+    }];
+    crate::cuda_libs::fetch(dir, &partial, download)
+}
 
 /// The folder of `IAMULE_LLAMA_DLL`, or `llama-cuda` next to the executable.
 pub fn cuda_dir() -> PathBuf {
@@ -480,6 +594,152 @@ mod tests {
         for other in ["", "cpu", "cuda", "gpu", "vulkan "] {
             assert!(!asks_for_vulkan(Some(other)), "{other:?}");
         }
+    }
+
+    #[test]
+    fn the_vision_package_is_pinned() {
+        if cfg!(all(windows, target_arch = "x86_64")) {
+            let vision = VISION.expect("Windows x64 vision package");
+            assert_eq!(vision.archive.size, 25_372_411);
+            assert_eq!(
+                vision.archive.sha256,
+                "be1493ce6ea53672105edf5a821ea2dc7c812a8e596e1aa31347313699afb3e7"
+            );
+            assert!(vision.archive.url.starts_with("https://"));
+            let mut names = Vec::new();
+            for dll in vision.dlls {
+                assert_eq!(dll.sha256.len(), 64, "{}", dll.entry);
+                assert!(dll.size > 0 && !dll.entry.contains('/'), "{}", dll.entry);
+                assert!(!names.contains(&dll.entry), "{} twice", dll.entry);
+                names.push(dll.entry);
+            }
+            assert_eq!(names.len(), 7);
+            for needed in [
+                "libomp.dll",
+                "ggml-base.dll",
+                "ggml.dll",
+                "ggml-cpu-haswell.dll",
+                "ggml-cpu-x64.dll",
+                "llama.dll",
+                "mtmd.dll",
+            ] {
+                assert!(names.contains(&needed), "{needed}");
+            }
+            assert!(!names.contains(&"ggml-rpc.dll"));
+        } else {
+            assert!(VISION.is_none());
+        }
+    }
+
+    #[test]
+    fn the_vision_folder_follows_the_loaded_or_available_engine() {
+        let libs = PathBuf::from("libs");
+        let cuda = PathBuf::from("cuda");
+        assert_eq!(
+            vision_dir_from(Some(Kind::Vulkan), true, libs.clone(), cuda.clone()),
+            libs
+        );
+        assert_eq!(
+            vision_dir_from(Some(Kind::Cuda), false, libs.clone(), cuda.clone()),
+            cuda
+        );
+        assert_eq!(
+            vision_dir_from(None, true, libs.clone(), cuda.clone()),
+            cuda
+        );
+        assert_eq!(
+            vision_dir_from(None, false, libs.clone(), cuda.clone()),
+            libs
+        );
+    }
+
+    #[test]
+    fn fetch_vision_refuses_unsupported_platforms_and_user_builds_and_keeps_present_dlls() {
+        use crate::cuda_libs::Dll;
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let err =
+            fetch_vision_with(dir.path(), None, false, false, dir.path(), |_| Ok(())).unwrap_err();
+        assert_eq!(format!("{err:#}"), VISION_UNSUPPORTED);
+
+        let a_bytes = b"already-here".to_vec();
+        let b_bytes = b"missing-dll!".to_vec();
+        let sha = |b: &[u8]| crate::models::hex_of(Sha256::new_with_prefix(b));
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("a.dll", opts).unwrap();
+        zip.write_all(&a_bytes).unwrap();
+        zip.start_file("b.dll", opts).unwrap();
+        zip.write_all(&b_bytes).unwrap();
+        let zip_bytes = zip.finish().unwrap().into_inner();
+        let a_sha = sha(&a_bytes);
+        let b_sha = sha(&b_bytes);
+        let zip_sha = sha(&zip_bytes);
+        let dlls = [
+            Dll {
+                entry: "a.dll",
+                size: a_bytes.len() as u64,
+                sha256: &a_sha,
+            },
+            Dll {
+                entry: "b.dll",
+                size: b_bytes.len() as u64,
+                sha256: &b_sha,
+            },
+        ];
+        let pkg = Some(Archive {
+            archive: crate::models::ModelFile {
+                name: "vision-test.zip",
+                url: "https://example.invalid/vision-test.zip",
+                size: zip_bytes.len() as u64,
+                sha256: &zip_sha,
+            },
+            dlls: &dlls,
+        });
+
+        // Pre-populate a.dll with same size; it must not be overwritten.
+        let a_path = dir.path().join("a.dll");
+        let sentinel = b"LOADED-KEEP!";
+        assert_eq!(sentinel.len(), a_bytes.len());
+        std::fs::write(&a_path, sentinel).unwrap();
+
+        // Refuses to write into user's IAMULE_LLAMA_DLL dir when a DLL is missing.
+        let err = fetch_vision_with(dir.path(), pkg, true, false, dir.path(), |_| {
+            panic!("must not download into user build")
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("IAMULE_LLAMA_DLL"), "{err:#}");
+
+        // Never replaces a DLL of another size in the user's own IAMULE_GGML_DIR.
+        std::fs::write(dir.path().join("b.dll"), b"own build").unwrap();
+        let err = fetch_vision_with(dir.path(), pkg, false, true, Path::new("other"), |_| {
+            panic!("must not overwrite the user's DLL")
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("IAMULE_GGML_DIR"), "{err:#}");
+        std::fs::remove_file(dir.path().join("b.dll")).unwrap();
+
+        // Downloads and extracts only missing b.dll, leaving a.dll untouched.
+        let mut downloads = 0;
+        fetch_vision_with(dir.path(), pkg, false, false, Path::new("other"), |file| {
+            downloads += 1;
+            std::fs::write(dir.path().join(file.name), &zip_bytes)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(downloads, 1);
+        assert_eq!(std::fs::read(&a_path).unwrap(), sentinel);
+        assert_eq!(std::fs::read(dir.path().join("b.dll")).unwrap(), b_bytes);
+
+        // When everything is present, nothing is downloaded (even with IAMULE_LLAMA_DLL set).
+        fetch_vision_with(dir.path(), pkg, true, true, dir.path(), |_| {
+            panic!("nothing missing")
+        })
+        .unwrap();
     }
 
     #[test]
