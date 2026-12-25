@@ -815,6 +815,38 @@ pub const GLM53_FLASH_TOKENIZER: ModelFile = ModelFile {
     sha256: "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
 };
 
+/// OpenAI's Whisper small (Apache-2.0), used for speech to text on the CPU.
+/// Every file is prefixed with `whisper-small-` so it can live beside the other
+/// models' weights, configs and tokenizers without a name clash.
+/// Sizes and hashes are those of Hugging Face revision
+/// `973afd24965f72e36ca33b3055d56a652f456b4d`.
+pub const WHISPER_SMALL: [ModelFile; 4] = [
+    ModelFile {
+        name: "whisper-small-config.json",
+        url: "https://huggingface.co/openai/whisper-small/resolve/main/config.json",
+        size: 1_967,
+        sha256: "e6a2b489da1b5aed65a8eb8d1e7466fa867ad5643a8bc138ba708bd56b2875c4",
+    },
+    ModelFile {
+        name: "whisper-small-tokenizer.json",
+        url: "https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json",
+        size: 2_480_466,
+        sha256: "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566",
+    },
+    ModelFile {
+        name: "whisper-small-preprocessor_config.json",
+        url: "https://huggingface.co/openai/whisper-small/resolve/main/preprocessor_config.json",
+        size: 184_990,
+        sha256: "9b5cd03a36fbb8a627c64d98a5b5b126ead95a77720723944487311f0110b666",
+    },
+    ModelFile {
+        name: "whisper-small-model.safetensors",
+        url: "https://huggingface.co/openai/whisper-small/resolve/main/model.safetensors",
+        size: 966_995_080,
+        sha256: "1d7734884874f1a1513ed9aa760a4f8e97aaa02fd6d93a3a85d27b2ae9ca596b",
+    },
+];
+
 /// An orientative rating, 1 to 4 stars, of what a model does; `None` is no data.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Stars {
@@ -1464,6 +1496,7 @@ pub fn catalogue_file_names() -> std::collections::BTreeSet<&'static str> {
     for model in <ModelId as clap::ValueEnum>::value_variants() {
         names.extend(model.mmproj().map(|file| file.name));
     }
+    names.extend(WHISPER_SMALL.iter().map(|file| file.name));
     names
 }
 
@@ -1557,13 +1590,17 @@ pub(crate) fn first_ok<S: std::fmt::Display, T>(
 }
 
 /// `huggingface.co/<owner>/<repo>/resolve/main/<file>` as ModelScope serves it. Zhipu's
-/// organisation is `zai-org` on Hugging Face and `ZhipuAI` on ModelScope.
+/// organisation is `zai-org` on Hugging Face and `ZhipuAI` on ModelScope; Whisper small
+/// lives at `openai-mirror/whisper-small` on ModelScope.
 fn modelscope_mirror(url: &str) -> Option<String> {
     let path = url.strip_prefix("https://huggingface.co/")?;
     let (owner_repo, file) = path.split_once("/resolve/main/")?;
-    let owner_repo = owner_repo
-        .strip_prefix("zai-org/")
-        .map_or_else(|| owner_repo.to_string(), |name| format!("ZhipuAI/{name}"));
+    let owner_repo = match owner_repo {
+        "openai/whisper-small" => "openai-mirror/whisper-small".to_string(),
+        _ => owner_repo
+            .strip_prefix("zai-org/")
+            .map_or_else(|| owner_repo.to_string(), |name| format!("ZhipuAI/{name}")),
+    };
     Some(format!(
         "https://www.modelscope.cn/models/{owner_repo}/resolve/master/{file}"
     ))
@@ -2169,6 +2206,7 @@ mod tests {
     fn mirrors_map_urls_to_their_sources() {
         let hf = "https://huggingface.co/Qwen/Qwen3-14B-GGUF/resolve/main/Qwen3-14B-Q4_K_M.gguf";
         let zai = "https://huggingface.co/zai-org/GLM-4.7-Flash/resolve/main/model-00048-of-00048.safetensors";
+        let whisper = WHISPER_SMALL[0].url;
         let cuda = crate::cuda_libs::LIBS[0].archive.url;
         let local = "http://127.0.0.1:1234/file";
         for (url, want) in [
@@ -2186,10 +2224,34 @@ mod tests {
                     "https://www.modelscope.cn/models/ZhipuAI/GLM-4.7-Flash/resolve/master/model-00048-of-00048.safetensors",
                 ],
             ),
+            (
+                whisper,
+                vec![
+                    whisper,
+                    "https://www.modelscope.cn/models/openai-mirror/whisper-small/resolve/master/config.json",
+                ],
+            ),
             (local, vec![local]),
             (cuda, vec![cuda]),
         ] {
             assert_eq!(mirrors(url), want, "{url}");
+        }
+    }
+
+    /// The Hugging Face API on 2026-12-25 confirmed the URL, size and LFS SHA-256
+    /// of `model.safetensors`; the other three are pinned by their downloaded bytes.
+    #[test]
+    fn whisper_small_files_are_pinned_and_catalogued() {
+        let catalogue = catalogue_file_names();
+        for file in WHISPER_SMALL {
+            assert!(file.name.starts_with("whisper-small-"));
+            assert!(
+                file.url
+                    .starts_with("https://huggingface.co/openai/whisper-small/resolve/main/")
+            );
+            assert!(crate::manifest::is_sha256_hex(file.sha256), "{}", file.name);
+            assert!(catalogue.contains(file.name), "{}", file.name);
+            assert_eq!(mirrors(file.url).len(), 2, "{}", file.url);
         }
     }
 

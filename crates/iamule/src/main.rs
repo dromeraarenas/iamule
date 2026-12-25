@@ -7,6 +7,8 @@ mod agents;
 mod api;
 mod ask;
 mod asker;
+#[allow(dead_code)] // Wired by the audio task.
+mod audio;
 mod audit;
 mod auto;
 mod backends;
@@ -54,6 +56,8 @@ mod store;
 #[cfg(test)]
 mod testserver;
 mod tools;
+#[allow(dead_code)] // Wired by the audio task.
+mod transcribe;
 mod transfers;
 mod ui;
 mod ui_network;
