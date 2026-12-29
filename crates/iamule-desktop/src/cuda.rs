@@ -97,12 +97,7 @@ fn run(node_exe: &Path, action: &str) -> Command {
         .args(["cuda-libs", action])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    iamule_control::without_window(&mut command);
     command
 }
 

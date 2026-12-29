@@ -7,7 +7,7 @@
 //! goes there.
 
 use std::cell::{Cell, RefCell};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{self, Cursor, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -18,12 +18,15 @@ use anyhow::anyhow;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use clap::Args;
+use iamule_control::{
+    AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, MAX_PDF_BYTES, THUMB_SIDE, VIDEO_EXTENSIONS,
+};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{ImageFormat, ImageReader, RgbImage};
 use serde::Serialize;
-use symphonia::core::io::MediaSourceStream;
 
+use crate::local_gguf::open_lock;
 use crate::models::{self, ModelFile, PPOCR, WHISPER_SMALL};
 use crate::ocr::{self, Ocr};
 use crate::pdf_images::{PageKind, PdfImages};
@@ -35,16 +38,10 @@ use crate::{audio, images, library, local_gguf, memory, models_dir, video};
 const MAX_IMAGE_FILE: u64 = 64 << 20;
 /// The longest side of a picture that is sent.
 const MAX_SIDE: u32 = 1568;
-/// The longest side of a thumbnail.
-const THUMB_SIDE: u32 = 96;
 const JPEG_QUALITY: u8 = 88;
-/// The largest PDF file that is read, as in the app.
-const MAX_PDF_FILE: u64 = 32 << 20;
 /// The most pixels of a PDF page that is sent: one row of the model per 32×32 of them, so
 /// a larger page would only be shrunk again by the model.
 const PAGE_PIXELS: u64 = images::MAX_IMAGE_ROWS as u64 * 32 * 32;
-/// The most bytes of pictures a request carries.
-const REQUEST_BYTES: usize = 12 << 20;
 /// The most bytes of text read from the pages of a PDF, as for an attachment in the app.
 const MAX_TEXT: usize = 4 << 20;
 /// The part of the progress of a PDF that opening it takes.
@@ -63,23 +60,23 @@ pub struct ReadMediaArgs {
     /// The model that will answer reads images: give the frames of a video too.
     #[arg(long)]
     see: bool,
+    #[command(flatten)]
+    room: Room,
+}
+
+// What is asked of the pages of a PDF: what still fits in the question as pictures, and
+// which ones to read, all if `only` is empty. Not a doc comment: clap would take it for
+// the help of the command it is flattened into.
+#[derive(Debug, Clone, Args)]
+struct Room {
     /// The most pages of a PDF to give: what still fits in the question.
     #[arg(long, default_value_t = images::MAX_IMAGES)]
     pages: usize,
     /// The most bytes of page pictures to give.
-    #[arg(long, default_value_t = REQUEST_BYTES)]
+    #[arg(long, default_value_t = images::MAX_IMAGES_BYTES)]
     bytes: usize,
     /// The only pages of a PDF to read, from 1: those without text of their own.
     #[arg(long, value_delimiter = ',')]
-    only: Vec<usize>,
-}
-
-/// What is asked of the pages of a PDF: what still fits in the question as pictures, and
-/// which ones to read, all if `only` is empty.
-#[derive(Debug, Clone)]
-struct Room {
-    pages: usize,
-    bytes: usize,
     only: Vec<usize>,
 }
 
@@ -196,13 +193,8 @@ pub fn run(args: ReadMediaArgs) -> anyhow::Result<()> {
     });
     let mut out = io::stdout();
     let report = Reporter::new(&mut out);
-    let room = Room {
-        pages: args.pages,
-        bytes: args.bytes,
-        only: args.only,
-    };
     let result = catch_unwind(AssertUnwindSafe(|| {
-        read(&args.path, args.see, room, &report, hear, look)
+        read(&args.path, args.see, args.room, &report, hear, look)
     }))
     .unwrap_or(Err(Code::Failed));
     match result {
@@ -219,12 +211,15 @@ pub fn run(args: ReadMediaArgs) -> anyhow::Result<()> {
 
 fn kind_of(path: &Path) -> Option<Kind> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    match extension.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" => Some(Kind::Image),
-        "wav" | "mp3" | "m4a" | "ogg" | "oga" | "opus" => Some(Kind::Audio),
-        "mp4" | "mov" => Some(Kind::Video),
-        "pdf" => Some(Kind::Pdf),
-        _ => None,
+    let is = |known: &[&str]| known.contains(&extension.as_str());
+    if is(&IMAGE_EXTENSIONS) {
+        Some(Kind::Image)
+    } else if is(&AUDIO_EXTENSIONS) {
+        Some(Kind::Audio)
+    } else if is(&VIDEO_EXTENSIONS) {
+        Some(Kind::Video)
+    } else {
+        is(&["pdf"]).then_some(Kind::Pdf)
     }
 }
 
@@ -247,7 +242,7 @@ fn read(
         Kind::Image => MAX_IMAGE_FILE,
         Kind::Audio => audio::MAX_BYTES as u64,
         Kind::Video => video::MAX_BYTES,
-        Kind::Pdf => MAX_PDF_FILE,
+        Kind::Pdf => MAX_PDF_BYTES,
     };
     if meta.len() > limit {
         return Err(Code::TooBig);
@@ -651,10 +646,8 @@ fn soundtrack(path: &Path) -> anyhow::Result<Option<audio::Sound>> {
     // The decoders read untrusted files: a panic in one is a bad file, not a crash.
     catch_unwind(AssertUnwindSafe(
         || -> anyhow::Result<Option<audio::Sound>> {
-            let file = File::open(path)?;
-            let stream = MediaSourceStream::new(Box::new(file), Default::default());
-            let extension = path.extension().and_then(|e| e.to_str());
-            audio::read_soundtrack(stream, extension, &|| true)
+            let stream = video::open_stream(path)?;
+            audio::read_soundtrack(stream, video::extension(path), &|| true)
         },
     ))
     .map_err(|_| anyhow!("the file could not be decoded"))?
@@ -763,12 +756,7 @@ fn model_dir(
     fs::create_dir_all(target).map_err(|e| download_code(&e.into()))?;
     // One reader at a time downloads: two would write the same partial file. Held until
     // the return; a file system without locks goes on without it.
-    let lock = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(target.join("media.lock"))
-        .ok();
+    let lock = open_lock(&target.join("media.lock")).ok();
     if let Some(lock) = &lock {
         let _ = lock.lock();
     }
@@ -816,7 +804,7 @@ mod tests {
 
     const FULL: Room = Room {
         pages: images::MAX_IMAGES,
-        bytes: REQUEST_BYTES,
+        bytes: images::MAX_IMAGES_BYTES,
         only: Vec::new(),
     };
 

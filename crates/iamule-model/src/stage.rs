@@ -3954,10 +3954,7 @@ impl GreedyLm for Stage {
         let mut seen = std::mem::take(&mut self.lm_tokens);
         let device = self.device.clone();
         let result = computing_on(&device, || {
-            let older = cache.hold_marks(offset)?;
-            let predicted = self.run_in_chunks(tokens, offset, &mut cache, &mut seen)?;
-            cache.join_marks(older)?;
-            Ok::<_, anyhow::Error>(predicted)
+            self.run_in_chunks(tokens, offset, &mut cache, &mut seen)
         });
         self.lm_cache = cache;
         self.lm_tokens = seen;
@@ -3999,6 +3996,8 @@ impl Stage {
     /// predictions of the last chunk, as [`GreedyLm::argmax`] gives them.
     /// `seen` are the tokens of the conversation up to `offset` (a model with
     /// a PLE needs them to embed): the call's tokens replace what follows.
+    /// A cache told how far it may go back ([`GreedyLm::keep_from`]) keeps the
+    /// marks of earlier calls.
     fn run_in_chunks(
         &self,
         tokens: &[u32],
@@ -4007,6 +4006,7 @@ impl Stage {
         seen: &mut Vec<u32>,
     ) -> Result<Vec<u32>> {
         self.remember(seen, tokens, offset)?;
+        let older = cache.hold_marks(offset)?;
         let mut h = None;
         for (i, chunk) in tokens.chunks(CHUNK).enumerate() {
             let at = offset + i * CHUNK;
@@ -4017,6 +4017,7 @@ impl Stage {
             bail!("nothing to compute")
         };
         let predicted = self.predict(&h)?;
+        cache.join_marks(older)?;
         Ok(predicted)
     }
 }
@@ -4053,6 +4054,10 @@ impl GreedyLm for SharedLm {
         computing_on(stage.device(), || {
             stage.run_in_chunks(tokens, offset, &mut self.cache, &mut self.seen)
         })
+    }
+
+    fn keep_from(&mut self, position: usize) {
+        self.cache.keep_from(position);
     }
 }
 
@@ -4488,28 +4493,40 @@ mod tests {
     /// gives what never computing what it drops gives.
     #[test]
     fn a_hybrid_draft_goes_back_over_several_calls() {
-        let file = TempFile::new("hybrid-rewind", &crate::testing::tiny_qwen35_dense_gguf());
+        goes_back_over_several_calls("hybrid-rewind", tiny_full);
+    }
+
+    /// The same for a conversation of a shared stage, which the client drafts with.
+    #[test]
+    fn a_shared_hybrid_draft_goes_back_over_several_calls() {
+        goes_back_over_several_calls("hybrid-rewind-shared", |file| {
+            SharedLm::new(Arc::new(tiny_full(file)))
+        });
+    }
+
+    fn goes_back_over_several_calls<L: GreedyLm>(name: &str, load: impl Fn(&TempFile) -> L) {
+        let file = TempFile::new(name, &crate::testing::tiny_qwen35_dense_gguf());
         let tokens: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % 32).collect();
         // A prompt of 10, then one token per call up to `end`.
-        let drafted = |stage: &mut Stage, end: usize| {
-            block_on(stage.argmax(&tokens[..10], 0)).unwrap();
+        let drafted = |lm: &mut L, end: usize| {
+            block_on(lm.argmax(&tokens[..10], 0)).unwrap();
             for at in 10..end {
-                block_on(stage.argmax(&tokens[at..=at], at)).unwrap();
+                block_on(lm.argmax(&tokens[at..=at], at)).unwrap();
             }
         };
-        let mut plain = tiny_full(&file);
+        let mut plain = load(&file);
         drafted(&mut plain, 18);
         let err = block_on(plain.argmax(&tokens[12..13], 12))
             .unwrap_err()
             .to_string();
         assert!(err.contains(crate::kv::BEYOND_LAST_CALL), "{err}");
 
-        let mut draft = tiny_full(&file);
+        let mut draft = load(&file);
         draft.keep_from(10);
         // Far enough for the window to slide past the first of them.
         drafted(&mut draft, 30);
         for back in [28, 21, 15] {
-            let mut fresh = tiny_full(&file);
+            let mut fresh = load(&file);
             let want = block_on(fresh.argmax(&tokens[..=back], 0)).unwrap();
             let got = block_on(draft.argmax(&tokens[back..=back], back)).unwrap();
             assert_eq!(got.last(), want.last(), "back to {back}");

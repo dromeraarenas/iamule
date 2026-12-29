@@ -30,7 +30,7 @@ use crate::chain::{
     COVERAGE_WAIT, Chain, ChainFinder, Cooling, LeftOut, Missing, NO_CHAIN_ADVICE, NoChain,
     Uncovered, first_only,
 };
-use crate::conversation::{Conversation, Draft, Hidden, Live, Origin, Pool};
+use crate::conversation::{Conversation, Draft, Hidden, Live, Origin, Pool, align};
 use crate::draft_vocab;
 use crate::follow::{NetworkModel, turn_model};
 use crate::image_encoder::{self, BadImage, ImageReader, MtmdEncoder, Places};
@@ -1390,8 +1390,9 @@ impl ModelParts {
     /// Writes `prompt` with the tokens a pooled conversation of `owner` holds
     /// for the same text, so that its caches serve again.
     fn go_on_as_held(&self, owner: Origin, prompt: &mut Prompt) {
-        let pool = lock(&self.pool);
-        let Some(tokens) = pool.align(owner, &self.tokenizer, &prompt.text, &prompt.tokens) else {
+        // Copied out: decoding them takes a while, too long to hold the pool.
+        let held = lock(&self.pool).held(owner);
+        let Some(tokens) = align(&self.tokenizer, &prompt.text, &prompt.tokens, &held) else {
             return;
         };
         if !prompt.media.is_empty() {
@@ -2083,11 +2084,18 @@ impl ChatClient {
                 continue;
             }
             let prompted = p.prompt_off_runtime(messages(p.id)).await.ok();
-            let goes_on = (prompted.as_ref()).is_some_and(|(_, prompt)| {
-                let mut held = prompt.clone();
-                p.go_on_as_held(owner, &mut held);
-                lock(&p.pool).goes_on(owner, &held.tokens)
-            });
+            // Decoding the conversations held takes a while: off the runtime's threads.
+            let goes_on = match &prompted {
+                Some((_, prompt)) => {
+                    let (parts, mut held) = (p.clone(), prompt.clone());
+                    let looked = tokio::task::spawn_blocking(move || {
+                        parts.go_on_as_held(owner, &mut held);
+                        lock(&parts.pool).goes_on(owner, &held.tokens)
+                    });
+                    looked.await.unwrap_or(false)
+                }
+                None => false,
+            };
             tried.push((p.id, prompted));
             if goes_on {
                 own = Some(p.id);

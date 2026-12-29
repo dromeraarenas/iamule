@@ -1,7 +1,7 @@
 //! The review of the models the person already has, with the node on the network.
 
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::ladder::{ALL_RUNGS, Ceiling, Ladder};
-use crate::local_gguf::{Shelf, Stopped};
+use crate::local_gguf::{Shelf, Stopped, open_lock};
 use crate::peers::PeerTable;
 use crate::store::PieceStore;
 
@@ -39,12 +39,7 @@ pub(crate) fn progress_file(status_file: &Path) -> PathBuf {
 /// The right to write `progress`, held while a review runs: `None` if another
 /// process has it.
 fn owner_lock(progress: &Path) -> Option<File> {
-    let lock = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(progress.with_extension("lock"))
-        .ok()?;
+    let lock = open_lock(&progress.with_extension("lock")).ok()?;
     lock.try_lock().ok()?;
     Some(lock)
 }

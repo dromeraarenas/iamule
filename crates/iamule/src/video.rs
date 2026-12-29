@@ -83,33 +83,6 @@ pub struct Video {
     pub notices: Vec<Notice>,
 }
 
-/// A piece of what a model reads.
-#[derive(Debug, PartialEq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub enum Part {
-    Text(String),
-    /// An index into [`Video::frames`].
-    Frame(usize),
-}
-
-/// The order a model reads a video in: each frame after its timestamp, then the transcript.
-/// `frames` is false for a model without vision, which only gets the sound as text.
-///
-/// The timestamps are those of the Qwen3-VL processor, which every model with vision here
-/// declares.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn layout(video: &Video, transcript: Option<&Transcript>, frames: bool) -> Vec<Part> {
-    let mut parts = Vec::new();
-    if frames {
-        for (i, frame) in video.frames.iter().enumerate() {
-            parts.push(Part::Text(format!("<{:.1} seconds>", frame.seconds)));
-            parts.push(Part::Frame(i));
-        }
-    }
-    parts.extend(transcript.and_then(transcript_text).map(Part::Text));
-    parts
-}
-
 /// What is heard, each segment after its times; `None` when nothing is.
 pub fn transcript_text(transcript: &Transcript) -> Option<String> {
     if transcript.segments.is_empty() {
@@ -314,12 +287,12 @@ fn decode_frames(
     Ok(frames)
 }
 
-fn open_stream(path: &Path) -> Result<MediaSourceStream<'static>> {
+pub(crate) fn open_stream(path: &Path) -> Result<MediaSourceStream<'static>> {
     let file = File::open(path).context("could not open the video file")?;
     Ok(MediaSourceStream::new(Box::new(file), Default::default()))
 }
 
-fn extension(path: &Path) -> Option<&str> {
+pub(crate) fn extension(path: &Path) -> Option<&str> {
     path.extension().and_then(|e| e.to_str())
 }
 
@@ -878,19 +851,7 @@ mod tests {
     }
 
     #[test]
-    fn frames_go_after_their_timestamps() {
-        let at = |seconds| Frame {
-            seconds,
-            width: 1,
-            height: 1,
-            rgb: vec![0; 3],
-        };
-        let video = Video {
-            seconds: 100.0,
-            frames: vec![at(0.5), at(75.25)],
-            sound: None,
-            notices: Vec::new(),
-        };
+    fn the_transcript_says_each_segment_after_its_times() {
         let segment = |start, end, text: &str| Segment {
             start,
             end,
@@ -904,21 +865,10 @@ mod tests {
             ],
             skipped: Vec::new(),
         };
-        let text = |t: &str| Part::Text(t.into());
         let said = "Audio transcript (es):\n[00:00 - 00:08] vivir, vivo\n[01:01 - 1:02:05] fin";
-        assert_eq!(
-            layout(&video, Some(&transcript), true),
-            [
-                text("<0.5 seconds>"),
-                Part::Frame(0),
-                text("<75.2 seconds>"),
-                Part::Frame(1),
-                text(said),
-            ]
-        );
-        assert_eq!(layout(&video, Some(&transcript), false), [text(said)]);
+        assert_eq!(transcript_text(&transcript).as_deref(), Some(said));
         transcript.segments.clear();
-        assert!(layout(&video, Some(&transcript), false).is_empty());
+        assert!(transcript_text(&transcript).is_none());
     }
 
     fn ffmpeg(args: &[&str], out: &Path) -> bool {
@@ -979,9 +929,7 @@ mod tests {
             .run(video.sound.as_ref().unwrap(), &|_| true)
             .unwrap();
         println!("transcribed in {:.1} s", started.elapsed().as_secs_f32());
-        for part in layout(&video, Some(&transcript), true) {
-            println!("{part:?}");
-        }
+        println!("{:?}", transcript_text(&transcript));
         assert_eq!(transcript.language, "es");
         let text: String = transcript
             .segments

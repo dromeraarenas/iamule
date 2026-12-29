@@ -1108,8 +1108,8 @@ fn room_to_read(model: ModelId, loaded: u64, meter: &dyn Meter) -> Result<(), Re
 /// before, which the apps of earlier versions translate.
 fn reading_images(at: usize, of: usize) -> String {
     match of {
-        1 => "reading the images".to_owned(),
-        _ => format!("reading the images ({at} of {of})"),
+        1 => iamule_control::READING_IMAGES.to_owned(),
+        _ => format!("{} ({at} of {of})", iamule_control::READING_IMAGES),
     }
 }
 

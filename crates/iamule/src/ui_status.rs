@@ -192,6 +192,10 @@ impl Versions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelState {
     pub chosen: Option<String>,
+    /// The model an `auto` request with images would go to now; `None` when Auto does
+    /// not choose or no model that sees is ready.
+    #[serde(default)]
+    pub chosen_images: Option<String>,
     pub ladder: Vec<LadderEntry>,
     /// What the nodes offer each catalogue model against what it needs.
     #[serde(default)]
@@ -1001,6 +1005,8 @@ pub(crate) fn snapshot(
         versions: Versions::here(node_text("newer_network"), node_text("newer_app")),
         model: ModelState {
             chosen,
+            // Filled by the API, which knows what Auto sends each request to.
+            chosen_images: None,
             ladder: ladder_entries(ladder),
             fits,
             upgrade,
@@ -1639,6 +1645,7 @@ pub fn offline_status() -> Status {
         models_dir: models_dir::current().clone(),
         model: ModelState {
             chosen: None,
+            chosen_images: None,
             ladder: ladder_entries(Ladder::builtin()),
             fits: Vec::new(),
             upgrade: None,
@@ -2461,6 +2468,7 @@ mod tests {
             models_dir: models_dir::current().clone(),
             model: ModelState {
                 chosen: Some("qwen3-4b".into()),
+                chosen_images: None,
                 ladder: ladder_entries(Ladder::builtin()),
                 fits: Vec::new(),
                 upgrade: None,

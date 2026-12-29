@@ -30,9 +30,6 @@ pub(crate) const STARTING: [&str; 4] = [
     "no node is connected yet",
 ];
 pub(crate) const CUT_OFF: &str = "the answer was cut off";
-/// In the API's refusal while the node that answers gets what reads images (see
-/// `Preparing` in the `iamule` crate's `image_encoder.rs`).
-pub(crate) const PREPARING_IMAGES: &str = "still preparing to read images";
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 
@@ -99,12 +96,7 @@ impl From<&str> for Failure {
     }
 }
 
-/// What the API says when no node that is connected can read images, with the model
-/// after it or not.
-pub const NOBODY_SEES: &str = "no connected node can read images";
-
-/// What the API says when the nodes did not answer and the model is not ready here.
-pub const STILL_LOADING: &str = "the model is still loading";
+pub use iamule_control::{NOBODY_SEES, PREPARING_IMAGES, STILL_LOADING};
 
 /// Whether `why` is a refusal for lack of memory on the nodes or on this PC.
 pub fn no_memory(why: &str) -> bool {

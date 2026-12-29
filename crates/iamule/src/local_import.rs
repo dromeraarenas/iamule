@@ -5,7 +5,7 @@
 //! another process than the import.
 
 use std::cell::RefCell;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -133,12 +133,7 @@ impl Import {
     /// Waits for the other reader, if any, until `cancel` is set, and takes its
     /// place. A store folder that cannot hold the lock file is imported without it.
     pub(crate) fn begin(dir: &Path, model: &str, cancel: &AtomicBool) -> Result<Self> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join(LOCK_FILE))
-            .ok();
+        let lock = crate::local_gguf::open_lock(&dir.join(LOCK_FILE)).ok();
         if let Some(lock) = &lock {
             let mut said = Instant::now();
             let mut waiting = false;

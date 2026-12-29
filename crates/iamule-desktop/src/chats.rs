@@ -233,7 +233,13 @@ impl ChatStore {
                 let head: Head = serde_json::from_slice(&file).ok()?;
                 let queue = Vec::<Queued>::deserialize(head.queue).unwrap_or_default();
                 waiting.extend(queue.into_iter().map(|question| (id, question)));
-                let body: Body = serde_json::from_slice(&file).unwrap_or_default();
+                // Parsed only when the bytes can hold an answer in flight.
+                let mark: &[u8] = b"\"asking\":";
+                let asking = file.windows(mark.len()).any(|bytes| bytes == mark);
+                let body: Body = asking
+                    .then(|| serde_json::from_slice(&file).ok())
+                    .flatten()
+                    .unwrap_or_default();
                 if body.messages.iter().any(|m| m.asking.is_some()) {
                     unfinished.push(id);
                 }

@@ -26,11 +26,15 @@ pub fn loading() -> String {
 fn preparing_images() -> String {
     tr("The computer that answers is getting ready to read images (only the first time)")
 }
-/// Seconds between one ask and the next of that wait: each sends the pictures again.
 /// Seconds between saves of the answer being written.
 const SAVE_EVERY: u64 = 5;
+/// The same for a chat with more than [`HEAVY_BYTES`] of attachments: each save
+/// writes them all again.
+const HEAVY_SAVE_EVERY: u64 = 30;
+const HEAVY_BYTES: usize = 2 << 20;
 /// Seconds a question with a photo waits for a node that can read it.
 const NOBODY_PATIENCE: u64 = 20;
+/// Seconds between one ask and the next of that wait: each sends the pictures again.
 const PREPARING_EVERY: u64 = 10;
 /// Seconds the chat waits for it: up to about 1 GB is downloaded.
 const PREPARING_PATIENCE: u64 = 600;
@@ -75,7 +79,7 @@ fn one_copy(text: &str) -> &str {
 
 /// The note under a video's name while its pictures, the frames, are read.
 fn watching(note: &str) -> Option<String> {
-    let rest = note.strip_prefix("reading the images")?;
+    let rest = note.strip_prefix(iamule_control::READING_IMAGES)?;
     Some(match attempts(rest) {
         Some((at, of)) => fill(
             &tr("Watching the video: moment {} of {}"),
@@ -203,7 +207,7 @@ fn say(text: &str, code: Option<&str>) -> String {
         );
     }
     // One picture alone, or an earlier version's note, has no numbers: matched below.
-    if let Some((at, of)) = text.strip_prefix("reading the images").and_then(attempts) {
+    if let Some((at, of)) = (text.strip_prefix(iamule_control::READING_IMAGES)).and_then(attempts) {
         return fill(
             &tr("Reading the images: {} of {}"),
             &[&at.to_string(), &of.to_string()],
@@ -217,7 +221,7 @@ fn say(text: &str, code: Option<&str>) -> String {
     }
     match text {
         "waiting for a turn" => tr("Waiting for a turn…"),
-        "reading the images" => tr("Reading the images…"),
+        iamule_control::READING_IMAGES => tr("Reading the images…"),
         "the nodes are working on it" => tr("The nodes are working on it…"),
         "writing the answer" => tr("A computer is writing the answer…"),
         "writing on this machine" => tr("Writing on this machine…"),
@@ -881,6 +885,10 @@ impl ChatSession {
         self.sight = sight;
     }
 
+    pub fn sight(&self) -> &Sight {
+        &self.sight
+    }
+
     /// Why the pending files cannot go with a question to the chat's model, if so.
     fn unsendable(&self) -> Option<String> {
         if attach::too_many_images(&self.pending_files) {
@@ -888,9 +896,14 @@ impl ChatSession {
                 "The question was not sent: it has too many images. Remove one of its files.",
             ));
         }
-        let blind = self.pending_files.iter().any(|file| file.sight_only)
-            && !self.sight.sees(self.open.model.as_deref());
+        let blind = self.blind_to(&self.pending_files, self.open.model.as_deref());
         blind.then(|| self.sight.blind())
+    }
+
+    /// Whether `files` have something that only reaches a model that sees, and `model`
+    /// does not.
+    fn blind_to(&self, files: &[Attachment], model: Option<&str>) -> bool {
+        files.iter().any(|file| file.sight_only) && !self.sight.sees(model)
     }
 
     /// Whether files of the open chat are being read.
@@ -1160,9 +1173,7 @@ impl ChatSession {
         let at = self.next_index()?;
         // Its model cannot see what it is about: it stays, and its queue waits.
         let next = &self.waiting[at];
-        if next.question.attachments.iter().any(|f| f.sight_only)
-            && !self.sight.sees(next.question.model.as_deref())
-        {
+        if self.blind_to(&next.question.attachments, next.question.model.as_deref()) {
             let chat = next.chat;
             self.paused.insert(chat);
             let why = self.sight.blind();
@@ -1321,9 +1332,10 @@ impl ChatSession {
             return None;
         }
         let at = self.open.messages.iter().rposition(|m| m.role == "user")?;
-        if (self.open.messages[at].attachments.iter()).any(|f| f.sight_only)
-            && !self.sight.sees(self.open.model.as_deref())
-        {
+        if self.blind_to(
+            &self.open.messages[at].attachments,
+            self.open.model.as_deref(),
+        ) {
             self.file_notice = self.sight.blind();
             return None;
         }
@@ -1426,8 +1438,9 @@ impl ChatSession {
                         self.notice.clear();
                     }
                 }
-                // Kept in case the app is closed: not at every word.
-                if now >= self.partial_saved + SAVE_EVERY {
+                // Kept in case the app is closed: not at every word. A question asked
+                // again is written with what it had, so there is nothing new to keep.
+                if self.replaced.is_none() && now >= self.partial_saved + self.save_every() {
                     self.partial_saved = now;
                     self.save_answered();
                 }
@@ -1449,6 +1462,19 @@ impl ChatSession {
             Event::Done => self.finish(now),
         }
         true
+    }
+
+    /// Seconds between saves of the answer being written.
+    fn save_every(&self) -> u64 {
+        let attached: usize = (self.answered().messages.iter())
+            .flat_map(|m| &m.attachments)
+            .map(|file| file.text.len() + file.images.iter().map(|i| i.len()).sum::<usize>())
+            .sum();
+        if attached > HEAVY_BYTES {
+            HEAVY_SAVE_EVERY
+        } else {
+            SAVE_EVERY
+        }
     }
 
     /// The answer ended. If it is a call to search the web that is allowed, the answer
@@ -1553,9 +1579,20 @@ impl ChatSession {
             self.retry_at = Some(now);
             return;
         }
+        // By its code; a node of an earlier version gives none, only the text.
+        let code = why.code.as_deref();
+        let is = |wanted: &str, text: &str| {
+            code.map_or_else(|| why.message.contains(text), |code| code == wanted)
+        };
+        // Nobody reading them yet, one of them getting ready, is waited for.
+        let preparing = is(
+            iamule_control::IMAGES_PREPARING_CODE,
+            chat::PREPARING_IMAGES,
+        );
         let blind = self.raw.is_empty()
-            && (why.message.contains(chat::NOBODY_SEES)
-                || why.message.contains("cannot read images for"));
+            && !preparing
+            && (is(iamule_control::NOBODY_SEES_CODE, chat::NOBODY_SEES)
+                || (code.is_none() && why.message.contains("cannot read images for")));
         // Only earlier messages have photos: the question goes without them, at once.
         if blind && !self.unpictured && self.only_earlier_pictures() {
             self.unpictured = true;
@@ -1567,7 +1604,7 @@ impl ChatSession {
             return;
         }
         // The first pictures make the node that answers download what reads them.
-        if self.raw.is_empty() && why.message.contains(chat::PREPARING_IMAGES) {
+        if self.raw.is_empty() && preparing {
             let since = *self.preparing_since.get_or_insert(now);
             if now < since + PREPARING_PATIENCE {
                 self.retry_at = Some(now + PREPARING_EVERY);
@@ -1579,7 +1616,7 @@ impl ChatSession {
         let changing = chat::changing(&why.message);
         self.changing_seen |= changing;
         // The node of the model just chosen is starting: waited for as any load.
-        let not_yet = why.message.contains(chat::STILL_LOADING);
+        let not_yet = is(iamule_control::MODEL_LOADING_CODE, chat::STILL_LOADING);
         let waits = self.warming || changing || not_yet;
         // A node that just started is not yet known to read images, but not for long.
         if blind && waits {
@@ -1975,12 +2012,9 @@ mod tests {
             include_str!("../../iamule/src/outward.rs"),
         );
         for (written, text) in [
+            ("NOBODY_SEES", "no connected node can read images right now"),
             (
-                "no connected node can read images right now",
-                "no connected node can read images right now",
-            ),
-            (
-                "no connected node can read images for {} right now",
+                "NOBODY_SEES",
                 "no connected node can read images for qwen3-4b right now (12D3KooW: this \
                  machine cannot read images for qwen3-4b)",
             ),
@@ -3352,6 +3386,68 @@ mod tests {
             100 + PREPARING_PATIENCE,
         );
         assert!(!session.busy() && !session.messages()[0].failed.is_empty());
+    }
+
+    #[test]
+    fn nobody_seeing_while_one_gets_ready_keeps_the_photos() {
+        let old = "no connected node can read images for qwen3.5-9b right now (a: still \
+                   preparing to read images for qwen3.5-9b: try again in a while)";
+        for (why, code) in [
+            (old, None),
+            ("reworded", Some(iamule_control::IMAGES_PREPARING_CODE)),
+        ] {
+            let (_dir, mut session) = session();
+            session.set_sight(Sight {
+                auto: true,
+                ..seeing()
+            });
+            session.attach(picture("cat.png", 1));
+            let (g, _) = session.send("what?", 1).unwrap();
+            answer(&mut session, g, "a cat");
+            let (g, _) = session.send("and now?", 100).unwrap();
+            let failure = chat::Failure {
+                message: why.into(),
+                code: code.map(str::to_string),
+            };
+            session.on_event(g, Event::Failed(failure), 100);
+            assert!(session.due_retry(109).is_none());
+            let (_, request) = session.due_retry(110).unwrap();
+            assert!(request.sees);
+        }
+    }
+
+    /// What is saved of the answer in flight.
+    fn saved_so_far(dir: &tempfile::TempDir, session: &ChatSession) -> String {
+        let chat = store(dir).load(session.open().id).unwrap();
+        let asking = chat.messages.iter().find_map(|m| m.asking.as_ref());
+        asking.map_or_else(String::new, |asking| asking.answer.clone())
+    }
+
+    #[test]
+    fn a_chat_with_heavy_attachments_is_saved_less_often() {
+        let (dir, mut session) = session();
+        session.attach(Attachment {
+            text: "x".repeat(HEAVY_BYTES + 1).into(),
+            ..file("big.txt")
+        });
+        let (g, _) = session.send("read it", 1).unwrap();
+        session.on_event(g, Event::Text("a".into()), 100);
+        session.on_event(g, Event::Text("b".into()), 100 + SAVE_EVERY);
+        assert_eq!(saved_so_far(&dir, &session), "a");
+        session.on_event(g, Event::Text("c".into()), 100 + HEAVY_SAVE_EVERY);
+        assert_eq!(saved_so_far(&dir, &session), "abc");
+    }
+
+    #[test]
+    fn a_question_asked_again_is_not_saved_while_it_is_answered() {
+        let (dir, mut session) = session();
+        let (g, _) = session.send("q", 1).unwrap();
+        answer(&mut session, g, "first");
+        let (g, _) = session.retry(2).unwrap();
+        let before = store(&dir).load(session.open().id).unwrap();
+        std::fs::remove_dir_all(dir.path().join(crate::chats::CHATS_DIR)).unwrap();
+        session.on_event(g, Event::Text("second".into()), 100);
+        assert!(store(&dir).load(before.id).is_none());
     }
 
     #[test]

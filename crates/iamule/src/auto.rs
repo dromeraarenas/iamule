@@ -1609,6 +1609,13 @@ fn fits_in_ram(
     footprint.piece_budget(target, caches.saturating_add(cache)) >= in_ram + moved
 }
 
+/// Whether the linear blocks on the GPU keep ggml's state: as the trunk loaded there
+/// says (`whole`, its parts' [`Stage::cache_is_whole`]: ggml may not have started, and
+/// candle stood in), and before any load as `predicted`.
+fn state_in_ggml(whole: impl Iterator<Item = bool>, predicted: bool) -> bool {
+    whole.reduce(|a, b| a || b).unwrap_or(predicted)
+}
+
 /// The GPU cache memory to publish, only when layers actually run on the GPU
 /// and it has readings. Caches of a CPU-only trunk belong to RAM; a stale GPU
 /// memory would keep trimming caches that no longer live there.
@@ -1783,9 +1790,15 @@ impl Adjuster {
             full.saturating_sub(table),
         );
         if let Some(gpu) = &mut self.gpu {
+            let held = current(&self.shared);
             let ggml_state = iamule_model::ggml::get()
                 .and_then(|_| ModelConfig::from_metadata(&layout.metadata).ok())
-                .filter(|config| config.linear.is_some() && config.ggml_admits())
+                .filter(|config| {
+                    let loaded = (held.trunk.iter())
+                        .filter(|stage| stage.on_gpu() && stage.config() == config)
+                        .map(Stage::cache_is_whole);
+                    config.linear.is_some() && state_in_ggml(loaded, config.ggml_admits())
+                })
                 .map(|config| config.ggml_state_bytes(0..config.num_layers));
             gpu.leave_beside(&model, self.coordinator_room, ggml_state);
         }
@@ -9752,6 +9765,15 @@ mod tests {
         assert_eq!(gpu::coordinator_room(0, 1360, 0, 1360), 1360);
         assert_eq!(gpu::coordinator_room(1360, 0, 0, 1360), 1360);
         assert_eq!(gpu::coordinator_room(0, 0, 5000, 1360), 1700);
+    }
+
+    /// A trunk ggml could not bring up is candle's, which needs room for its marks.
+    #[test]
+    fn the_loaded_trunk_says_whose_state_the_gpu_holds() {
+        assert!(state_in_ggml([].into_iter(), true));
+        assert!(!state_in_ggml([].into_iter(), false));
+        assert!(!state_in_ggml([false].into_iter(), true));
+        assert!(state_in_ggml([true].into_iter(), false));
     }
 
     /// Qwen3.5-9B coordinating on the 8 GB card measured (7096 MiB free): with the

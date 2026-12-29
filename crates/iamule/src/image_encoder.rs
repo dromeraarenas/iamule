@@ -84,7 +84,8 @@ impl std::fmt::Display for Preparing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "still preparing to read images for {}: try again in a while",
+            "{} for {}: try again in a while",
+            iamule_control::PREPARING_IMAGES,
             self.0
         )
     }

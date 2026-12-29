@@ -194,9 +194,13 @@ fn the_picked_files_share_one_time_limit() {
     let dir = tempfile::tempdir().unwrap();
     let notes = dir.path().join("notes.txt");
     fs::write(&notes, "hi").unwrap();
-    let read = attach::read_all(
+    let impatient = Readers {
+        pdf: none_left,
+        ..readers(false, 0)
+    };
+    let read = picked(
         &[fixture("text.pdf"), notes, fixture("form.pdf")],
-        &none_left,
+        &impatient,
     );
     let slow = |name: &str| Refused::SlowPdf.text(name);
     assert_eq!(read[0], Err(slow("text.pdf")));
@@ -206,7 +210,10 @@ fn the_picked_files_share_one_time_limit() {
 
 #[test]
 fn each_picked_file_is_attached_or_said() {
-    let read = attach::read_all(&[fixture("text.pdf"), fixture("scanned.pdf")], &reader());
+    // A scanned one needs the node's executable: without the list of models it is said.
+    let mut unknown = readers(false, 0);
+    unknown.listed = false;
+    let read = picked(&[fixture("text.pdf"), fixture("scanned.pdf")], &unknown);
     assert_eq!(read.len(), 2);
     assert!(read[0].is_ok());
     assert!(read[1].as_ref().unwrap_err().contains("scanned.pdf"));
@@ -252,9 +259,13 @@ fn readers(sees: bool, used: usize) -> Readers {
     }
 }
 
-fn pick(readers: &Readers) -> Vec<Result<Attachment, String>> {
+fn picked(paths: &[PathBuf], readers: &Readers) -> Vec<Result<Attachment, String>> {
     let cancel = AtomicBool::new(false);
-    attach::read_picked(&[fixture("scanned.pdf")], readers, &cancel, &mut |_| {})
+    attach::read_picked(paths, readers, &cancel, &mut |_| {})
+}
+
+fn pick(readers: &Readers) -> Vec<Result<Attachment, String>> {
+    picked(&[fixture("scanned.pdf")], readers)
 }
 
 #[test]

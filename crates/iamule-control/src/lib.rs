@@ -35,6 +35,25 @@ pub const PANEL_ORIGIN: &str = "http://127.0.0.1:4666";
 /// The `code` of the API's error for a question this machine cannot ask: it lacks a part
 /// of the model and may not download it.
 pub const NOT_DOWNLOADED_CODE: &str = "model_not_downloaded";
+/// Codes of the API's errors for refusals the app waits out or explains.
+pub const IMAGES_PREPARING_CODE: &str = "images_preparing";
+pub const NOBODY_SEES_CODE: &str = "nobody_sees";
+pub const MODEL_LOADING_CODE: &str = "model_loading";
+pub const MODEL_CANNOT_SEE_CODE: &str = "model_cannot_see";
+/// Starts of texts of a node or the API that the app recognises: all it has from a node
+/// of an earlier version, which gives no code.
+pub const PREPARING_IMAGES: &str = "still preparing to read images";
+pub const NOBODY_SEES: &str = "no connected node can read images";
+pub const STILL_LOADING: &str = "the model is still loading";
+pub const READING_IMAGES: &str = "reading the images";
+/// The extensions of the media files that are read, in lower case.
+pub const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+pub const AUDIO_EXTENSIONS: [&str; 6] = ["wav", "mp3", "m4a", "ogg", "oga", "opus"];
+pub const VIDEO_EXTENSIONS: [&str; 2] = ["mp4", "mov"];
+/// The longest side of the thumbnail of a picture or a video.
+pub const THUMB_SIDE: u32 = 96;
+/// The largest PDF file that is read.
+pub const MAX_PDF_BYTES: u64 = 32 << 20;
 /// Set on the children a supervisor starts: the token that tells their status file is theirs.
 pub const CONTROL_ENV: &str = "IAMULE_CONTROL";
 
@@ -46,6 +65,17 @@ pub fn loopback_addr(var: &str, value: Option<&str>, default: &str) -> Result<So
         .ok()
         .filter(|a| a.ip().is_loopback())
         .ok_or_else(|| format!("{var} must be a loopback ip:port, got {raw}"))
+}
+
+/// Keeps `command` from opening a console window on Windows; nothing elsewhere.
+pub fn without_window(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(command, CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
 }
 
 /// Where the API listens, from [`API_ENV`] or [`API_HTTP`].

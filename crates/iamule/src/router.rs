@@ -172,17 +172,15 @@ pub struct Pick {
 /// the best waits its turn: a smaller model answers worse, and may be one this PC
 /// alone serves, slowly.
 pub fn pick(ready: &[ModelId], saturated: impl Fn(ModelId) -> bool) -> Option<Pick> {
-    let preferred = ready;
-    let first = *preferred.first()?;
-    Some(match preferred.iter().position(|&m| !saturated(m)) {
-        Some(0) | None => Pick {
-            model: first,
-            skipped: None,
-        },
-        Some(at) => Pick {
-            model: preferred[at],
-            skipped: Some(first),
-        },
+    let first = *ready.first()?;
+    let model = ready
+        .iter()
+        .copied()
+        .find(|&m| !saturated(m))
+        .unwrap_or(first);
+    Some(Pick {
+        model,
+        skipped: (model != first).then_some(first),
     })
 }
 

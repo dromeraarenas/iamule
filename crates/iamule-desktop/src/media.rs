@@ -21,13 +21,9 @@ use crate::pdftext::{Watch, Watched};
 /// Memory the child is allowed: audio and video take models and frames.
 const MEMORY: u64 = 4 << 30;
 
-/// The longest side of a thumbnail.
-pub const THUMB_SIDE: u32 = 96;
 /// The hidden command of the node's executable.
 pub const CHILD_COMMAND: &str = "read-media";
-pub const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
-pub const AUDIO_EXTENSIONS: [&str; 6] = ["wav", "mp3", "m4a", "ogg", "oga", "opus"];
-pub const VIDEO_EXTENSIONS: [&str; 2] = ["mp4", "mov"];
+pub use iamule_control::{AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, THUMB_SIDE, VIDEO_EXTENSIONS};
 /// How often a cancel is looked for while the child says nothing.
 const POLL: Duration = Duration::from_millis(100);
 /// The most that is read from the child.
@@ -195,11 +191,7 @@ impl MediaReader {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
-        }
+        iamule_control::without_window(&mut command);
         let mut child = command.spawn().map_err(|_| Failure::failed())?;
         // Never written: it closes when this process ends, which ends the child.
         let stdin = child.stdin.take();

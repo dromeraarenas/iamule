@@ -67,11 +67,7 @@ impl PdfReader {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
-        }
+        iamule_control::without_window(&mut command);
         let mut child = command.spawn().map_err(|_| Refused::Unreadable)?;
         let output = child.stdout.take().ok_or(Refused::Unreadable)?;
         let limit = self.max_text;

@@ -1370,9 +1370,12 @@ pub fn sight(library: Option<&Library>, status: Option<&Status>) -> Sight {
         .flat_map(|library| &library.models)
         .filter(|m| m.images && m.role != "draft")
         .collect();
+    // With images Auto may go to another model than without them.
+    let pictured = (status.and_then(|s| s.model.chosen_images.as_deref()))
+        .or_else(|| chat_model_of(None, status));
     Sight {
         listed: library.is_some(),
-        auto: chat_model_of(None, status).is_some_and(|id| seeing.iter().any(|m| m.id == id)),
+        auto: pictured.is_some_and(|id| seeing.iter().any(|m| m.id == id)),
         models: seeing.iter().map(|m| m.id.clone()).collect(),
         names: (seeing.iter())
             .map(|m| model_name(&m.label).to_string())
@@ -2527,6 +2530,21 @@ mod tests {
     fn downloads_fixture() -> Downloads {
         serde_json::from_str(include_str!("../tests/fixtures/downloads.json"))
             .expect("the fixture is what the API serializes")
+    }
+
+    #[test]
+    fn auto_sees_by_the_model_it_picks_for_pictures() {
+        let mut library = library_fixture();
+        for model in &mut library.models {
+            model.images = false;
+        }
+        library.models[1].images = true;
+        library.models[1].role = "ladder".into();
+        let mut status = Status::default();
+        status.model.chosen = Some(library.models[0].id.clone());
+        assert!(!sight(Some(&library), Some(&status)).auto);
+        status.model.chosen_images = Some(library.models[1].id.clone());
+        assert!(sight(Some(&library), Some(&status)).auto);
     }
 
     #[test]

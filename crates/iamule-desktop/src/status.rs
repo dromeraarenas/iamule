@@ -68,6 +68,8 @@ impl Status {
 #[serde(default)]
 pub struct ModelState {
     pub chosen: Option<String>,
+    /// The model Auto would send a question with images to. Absent in an earlier API.
+    pub chosen_images: Option<String>,
     /// A more capable model the network could serve, waiting for a yes.
     pub upgrade: Option<String>,
 }

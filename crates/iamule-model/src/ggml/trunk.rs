@@ -102,6 +102,7 @@ impl Geometry {
     }
 
     /// Whether any layer of the trunk keeps a fixed state.
+    #[cfg(test)]
     fn recurrent(&self) -> bool {
         (0..self.layers).any(|i| self.is_linear(i))
     }
@@ -431,14 +432,9 @@ impl Cache {
         let shape = (sys::TYPE_F16, [geom.head_dim, geom.kv_heads, capacity]);
         let full = (0..geom.layers).filter(|&i| !geom.is_linear(i)).count();
         let made = Store::new(self.gpu, &vec![shape; full * 2])?;
-        if let Some((_, tensors)) = &made {
-            let zero = vec![0u8; geom.bytes_per_key() * capacity];
-            // SAFETY: the buffer has room for all the tensors of the context.
-            unsafe {
-                for &t in tensors {
-                    (self.gpu.ggml.api.tensor_set)(t, zero.as_ptr().cast(), 0, zero.len());
-                }
-            }
+        if let Some((store, _)) = &made {
+            // SAFETY: the buffer is alive and holds only these tensors.
+            unsafe { (self.gpu.ggml.api.buffer_clear)(store.buffer, 0) };
         }
         Ok(made)
     }
@@ -743,11 +739,6 @@ impl Trunk {
                 "ssm_beta.weight",
                 "ssm_alpha.weight",
                 "ssm_out.weight",
-                // From here on, what the kernels read as f32.
-                "ssm_conv1d.weight",
-                "ssm_dt.bias",
-                "ssm_a",
-                "ssm_norm.weight",
             ]
         } else {
             &[
@@ -760,6 +751,16 @@ impl Trunk {
             ]
         };
         parts.extend_from_slice(own);
+        // What the kernels read as f32, after the rest of a linear block.
+        const F32_ONLY: [&str; 4] = [
+            "ssm_conv1d.weight",
+            "ssm_dt.bias",
+            "ssm_a",
+            "ssm_norm.weight",
+        ];
+        if linear {
+            parts.extend_from_slice(&F32_ONLY);
+        }
         // Reading the GGUF can fetch a file from disk or the network: do it before taking
         // the device lock, so another conversation can keep computing meanwhile.
         let mut weights = parts
@@ -767,13 +768,7 @@ impl Trunk {
             .map(|part| {
                 let key = format!("blk.{layer}.{part}");
                 let mut q = source.tensor(&key)?;
-                let f32_only = [
-                    "ssm_conv1d.weight",
-                    "ssm_dt.bias",
-                    "ssm_a",
-                    "ssm_norm.weight",
-                ];
-                if f32_only.contains(&part) && q.dtype() != GgmlDType::F32 {
+                if F32_ONLY.contains(&part) && q.dtype() != GgmlDType::F32 {
                     q = QTensor::quantize(&q.dequantize(&Device::Cpu)?, GgmlDType::F32)?;
                 }
                 Ok((key, q))

@@ -70,6 +70,7 @@ use crate::client::{
 };
 use crate::clients;
 use crate::image_clean;
+use crate::image_encoder::Preparing;
 use crate::images;
 use crate::ladder::{LADDER_UP_MARGIN, Ladder, Offer, Rung, offer_bytes};
 use crate::library;
@@ -907,7 +908,10 @@ async fn status(State(state): State<Shared>) -> Response {
 async fn snapshot(api: Arc<Api>) -> std::result::Result<ui_status::Status, Response> {
     tokio::task::spawn_blocking(move || {
         let turns = api.turns.load(Ordering::Relaxed);
-        ui_status::snapshot(&api.asker, turns, &api.clients, &api.status_file)
+        let mut status = ui_status::snapshot(&api.asker, turns, &api.clients, &api.status_file);
+        let images = auto_pick(&api, true, false, Instant::now());
+        status.model.chosen_images = images.map(|pick| pick.model.to_string());
+        status
     })
     .await
     .map_err(|_| {
@@ -2409,6 +2413,13 @@ fn error(status: StatusCode, message: String) -> Response {
     (status, Json(error_body(status, message))).into_response()
 }
 
+/// [`error`] with the `code` the app tells this refusal by.
+fn coded_error(status: StatusCode, message: String, code: &str) -> Response {
+    let mut body = error_body(status, message);
+    body["error"]["code"] = code.into();
+    (status, Json(body)).into_response()
+}
+
 async fn chat_completions(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Shared>,
@@ -2469,9 +2480,10 @@ async fn chat_completions(
     let sees = images.iter().any(|images| !images.is_empty());
     let chosen = asked.or(api.asker.fixed());
     if sees && let Some(model) = chosen.filter(|model| !model.sees_images()) {
-        return error(
+        return coded_error(
             StatusCode::BAD_REQUEST,
             format!("{model} cannot read images"),
+            iamule_control::MODEL_CANNOT_SEE_CODE,
         );
     }
     let max_tokens = request.max_completion_tokens.or(request.max_tokens);
@@ -2487,9 +2499,10 @@ async fn chat_completions(
     };
     // Auto with images goes only where they can be read.
     if sees && routed.is_none() && chosen.is_none() && !api.local {
-        return error(
+        return coded_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "no connected node can read images right now".into(),
+            format!("{} right now", iamule_control::NOBODY_SEES),
+            iamule_control::NOBODY_SEES_CODE,
         );
     }
     // `routed` is the model Auto chose for the network.
@@ -2666,19 +2679,11 @@ fn routed(
     max_tokens: Option<usize>,
     now: Instant,
 ) -> Option<(ModelId, activity::Route)> {
-    if asked.is_some() || api.local || api.asker.fixed().is_some() {
+    if asked.is_some() {
         return None;
     }
     let weight = router::weigh(&shape(request, max_tokens));
-    let mut ready = api.asker.ready_for(&api.offered, sees);
-    if sees {
-        ready.retain(|model| model.sees_images());
-    }
-    // Tools offered go only to a model that can call them.
-    if request.offered_tools().is_some() {
-        ready.retain(|&model| tools::dialect(model).is_some());
-    }
-    let pick = router::pick(&ready, |model| api.load.saturated(model, now))?;
+    let pick = auto_pick(api, sees, request.offered_tools().is_some(), now)?;
     Some((
         pick.model,
         activity::Route {
@@ -2686,6 +2691,23 @@ fn routed(
             skipped: pick.skipped.map(|m| m.to_string()),
         },
     ))
+}
+
+/// The model Auto picks now for a question with images (`sees`) or tools offered
+/// (`tools`). `None` when Auto does not choose (see [`routed`]).
+fn auto_pick(api: &Api, sees: bool, tools: bool, now: Instant) -> Option<router::Pick> {
+    if api.local || api.asker.fixed().is_some() {
+        return None;
+    }
+    let mut ready = api.asker.ready_for(&api.offered, sees);
+    if sees {
+        ready.retain(|model| model.sees_images());
+    }
+    // Tools offered go only to a model that can call them.
+    if tools {
+        ready.retain(|&model| tools::dialect(model).is_some());
+    }
+    router::pick(&ready, |model| api.load.saturated(model, now))
 }
 
 /// Marks `flight` when the first text of the answer comes.
@@ -2772,7 +2794,11 @@ async fn ask(api: Arc<Api>, turn: Turn) -> Response {
             }
             let client = api.asker.local();
             if !stands_in(&client, turn.asked) {
-                return error(StatusCode::SERVICE_UNAVAILABLE, STILL_LOADING.into());
+                return coded_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    still_loading(),
+                    iamule_control::MODEL_LOADING_CODE,
+                );
             }
             tracing::warn!("{e}: this machine takes over");
             // This machine answers with another model: stop holding the
@@ -2850,7 +2876,11 @@ async fn ask_streamed(api: Arc<Api>, turn: Turn) -> Response {
             }
             let client = api.asker.local();
             if !stands_in(&client, turn.asked) {
-                return error(StatusCode::SERVICE_UNAVAILABLE, STILL_LOADING.into());
+                return coded_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    still_loading(),
+                    iamule_control::MODEL_LOADING_CODE,
+                );
             }
             tracing::warn!("no node can coordinate {model}: this machine takes over");
             let mut turn = turn;
@@ -2897,7 +2927,7 @@ async fn ask_streamed(api: Arc<Api>, turn: Turn) -> Response {
             Err(e) if !turn.images && is_left_to_this_machine(&e) => {
                 let client = api.asker.local();
                 if !stands_in(&client, turn.asked) {
-                    return Err(anyhow::anyhow!(STILL_LOADING));
+                    return Err(anyhow::anyhow!(still_loading()));
                 }
                 tracing::warn!("{e}: this machine takes over");
                 let _ = pieces.send(waiting("this machine answers itself"));
@@ -2933,7 +2963,12 @@ async fn ask_streamed(api: Arc<Api>, turn: Turn) -> Response {
 }
 
 /// What is said when the nodes did not answer and this machine cannot in their place.
-const STILL_LOADING: &str = "the model is still loading: ask again in a few seconds";
+fn still_loading() -> String {
+    format!(
+        "{}: ask again in a few seconds",
+        iamule_control::STILL_LOADING
+    )
+}
 
 /// Whether this machine can answer in a coordinator's place: with the model asked for.
 fn stands_in(client: &ChatClient, asked: Option<ModelId>) -> bool {
@@ -3291,8 +3326,8 @@ async fn joined(answer: &mut JoinHandle<Result<Completion>>) -> Result<Completio
 fn failure(e: &anyhow::Error, otherwise: StatusCode) -> (StatusCode, Json<Value>) {
     let Some(message) = client::unfit(e) else {
         let mut body = error_body(otherwise, format!("{e:#}"));
-        if e.downcast_ref::<client::NotDownloaded>().is_some() {
-            body["error"]["code"] = iamule_control::NOT_DOWNLOADED_CODE.into();
+        if let Some(code) = error_code(e) {
+            body["error"]["code"] = code.into();
         }
         return (otherwise, Json(body));
     };
@@ -3303,6 +3338,29 @@ fn failure(e: &anyhow::Error, otherwise: StatusCode) -> (StatusCode, Json<Value>
         "code": "context_length_exceeded",
     }});
     (StatusCode::BAD_REQUEST, Json(body))
+}
+
+/// The `code` of a failure the app acts on, if `e` is one.
+fn error_code(e: &anyhow::Error) -> Option<&'static str> {
+    if e.downcast_ref::<client::NotDownloaded>().is_some() {
+        return Some(iamule_control::NOT_DOWNLOADED_CODE);
+    }
+    if e.downcast_ref::<Preparing>().is_some() {
+        return Some(iamule_control::IMAGES_PREPARING_CODE);
+    }
+    // One that is getting ready will read them: that one is waited for.
+    if let Some(nobody) = e.downcast_ref::<NobodySees>() {
+        let preparing =
+            (nobody.failures.iter()).any(|why| why.contains(iamule_control::PREPARING_IMAGES));
+        return Some(match preparing {
+            true => iamule_control::IMAGES_PREPARING_CODE,
+            false => iamule_control::NOBODY_SEES_CODE,
+        });
+    }
+    if e.downcast_ref::<client::CannotSee>().is_some() {
+        return Some(iamule_control::NOBODY_SEES_CODE);
+    }
+    (e.to_string() == still_loading()).then_some(iamule_control::MODEL_LOADING_CODE)
 }
 
 /// Why the answer ended, as OpenAI says it.
@@ -3465,6 +3523,34 @@ mod tests {
         );
         assert_eq!(client.pieces, pieces);
         assert!(client.total < whole.total);
+    }
+
+    #[test]
+    fn the_refusals_the_app_waits_out_have_their_codes() {
+        let nobody = |why: &str| {
+            anyhow::Error::from(NobodySees {
+                model: ModelId::Qwen35_4b,
+                failures: vec![why.into()],
+            })
+        };
+        for (e, code) in [
+            (
+                anyhow::Error::from(Preparing(ModelId::Qwen35_4b)),
+                iamule_control::IMAGES_PREPARING_CODE,
+            ),
+            (
+                nobody(&format!("a peer: {}", Preparing(ModelId::Qwen35_4b))),
+                iamule_control::IMAGES_PREPARING_CODE,
+            ),
+            (nobody("a peer: no"), iamule_control::NOBODY_SEES_CODE),
+            (
+                anyhow::anyhow!(still_loading()),
+                iamule_control::MODEL_LOADING_CODE,
+            ),
+        ] {
+            let (_, Json(body)) = failure(&e, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["error"]["code"], code, "{body}");
+        }
     }
 
     #[test]
@@ -7948,6 +8034,12 @@ mod tests {
             let body = user_says(json!([image_part(&picture_url())]));
             let request: ChatRequest = serde_json::from_value(body.clone()).unwrap();
             let chosen = routed(&api, None, &request, true, None, Instant::now());
+            // What the app is told Auto would pick for a question with images.
+            let status = snapshot(api.clone()).await.expect("a status");
+            assert_eq!(
+                status.model.chosen_images.as_deref(),
+                vision.then_some("qwen3.5-4b")
+            );
             if vision {
                 assert_eq!(chosen.map(|(model, _)| model), Some(ModelId::Qwen35_4b));
                 let response = chat_with(&shared(&api), HeaderMap::new(), body).await;

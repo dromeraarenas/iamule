@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -271,12 +272,16 @@ fn rejected_line(line: &str) -> Option<Rejected<'_>> {
 /// The lock file of the reviews of this PC, in `own`, created if missing.
 pub(crate) fn review_lock(own: &Path) -> Option<File> {
     fs::create_dir_all(own).ok()?;
+    open_lock(&own.join(REVIEW_LOCK)).ok()
+}
+
+/// The lock file at `path`, created if missing and left as it is otherwise.
+pub(crate) fn open_lock(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(own.join(REVIEW_LOCK))
-        .ok()
+        .open(path)
 }
 
 /// `Err(Stopped)` once `cancel` is set.

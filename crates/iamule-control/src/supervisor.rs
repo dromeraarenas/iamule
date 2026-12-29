@@ -365,12 +365,7 @@ impl Supervisor {
         let mut command = Command::new(&self.exe);
         command.args(args).env(CONTROL_ENV, token);
         if self.hidden {
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                command.creation_flags(CREATE_NO_WINDOW);
-            }
+            crate::without_window(&mut command);
             let log = open_log(&beside(&self.identity, log))?;
             command
                 .stdin(Stdio::null())

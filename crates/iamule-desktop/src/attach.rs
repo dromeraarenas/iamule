@@ -68,21 +68,7 @@ impl Refused {
 }
 
 /// The largest PDF file that is read; its text has the limit of any other attachment.
-pub const MAX_PDF_BYTES: u64 = 32 * 1024 * 1024;
-
-/// Reads the picked files: each one attached, or the notice saying why not. The PDF files
-/// among them share the reader's time limit.
-pub fn read_all(paths: &[PathBuf], reader: &PdfReader) -> Vec<Result<Attachment, String>> {
-    let deadline = Instant::now() + reader.patience;
-    paths
-        .iter()
-        .map(|path| {
-            (read_by(path, reader, deadline))
-                .map(without_breaks)
-                .map_err(|why| why.text(&file_name(path)))
-        })
-        .collect()
-}
+pub use iamule_control::MAX_PDF_BYTES;
 
 /// What reading the picked files takes.
 pub struct Readers {
@@ -98,9 +84,10 @@ pub struct Readers {
     pub used: (usize, usize),
 }
 
-/// [`read_all`] with pictures, audio, video and scanned PDFs too. What there is to say about a file
-/// that was attached follows it as an `Err`. `cancel` ends the reading: what was read
-/// before stays.
+/// Reads the picked files: each one attached, or the notice saying why not. The PDF files
+/// among them share the text reader's time limit. What there is to say about a file that
+/// was attached follows it as an `Err`. `cancel` ends the reading: what was read before
+/// stays.
 pub fn read_picked(
     paths: &[PathBuf],
     readers: &Readers,

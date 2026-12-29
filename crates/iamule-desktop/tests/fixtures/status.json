@@ -88,6 +88,7 @@
   "importing": null,
   "model": {
     "chosen": "qwen3-4b",
+    "chosen_images": null,
     "fits": [],
     "ladder": [
       {

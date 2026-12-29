@@ -408,6 +408,25 @@ impl<T: Rebuild, D: Draft> Conversation<T, D> {
     }
 }
 
+/// `tokens`, the tokenizing of `text`, as the tokens one of the conversations
+/// `held` spell it ([`go_on_from`]), if that shares more with it.
+pub fn align(
+    tokenizer: &Tokenizer,
+    text: &str,
+    tokens: &[u32],
+    held: &[Vec<u32>],
+) -> Option<Vec<u32>> {
+    let canonical = held.iter().map(|h| common_prefix(tokens, h)).max()?;
+    held.iter()
+        .filter_map(|h| {
+            let new = go_on_from(tokenizer, text, tokens, h)?;
+            Some((common_prefix(&new, h), new))
+        })
+        .max_by_key(|(common, _)| *common)
+        .filter(|(common, _)| *common > canonical)
+        .map(|(_, new)| new)
+}
+
 /// Whose question a conversation is, and the session it keeps on the nodes.
 /// A coordinator passes the asking PC and the id the client chose; a client
 /// answering here is its own asker and starts a session of its own. Its caches
@@ -456,28 +475,12 @@ impl<C: Live> Pool<C> {
         Some(self.live.remove(best))
     }
 
-    /// `tokens`, the tokenizing of `text`, as the tokens a conversation of
-    /// `owner` holds spell it ([`go_on_from`]), if that shares more with one.
-    pub fn align(
-        &self,
-        owner: Origin,
-        tokenizer: &Tokenizer,
-        text: &str,
-        tokens: &[u32],
-    ) -> Option<Vec<u32>> {
-        let own: Vec<&C> = (self.live.iter()).filter(|c| c.owner() == owner).collect();
-        let canonical = own
-            .iter()
-            .map(|c| common_prefix(tokens, c.tokens()))
-            .max()?;
-        own.iter()
-            .filter_map(|c| {
-                let new = go_on_from(tokenizer, text, tokens, c.tokens())?;
-                Some((common_prefix(&new, c.tokens()), new))
-            })
-            .max_by_key(|(common, _)| *common)
-            .filter(|(common, _)| *common > canonical)
-            .map(|(_, new)| new)
+    /// The tokens of each conversation of `owner`, for [`align`].
+    pub fn held(&self, owner: Origin) -> Vec<Vec<u32>> {
+        (self.live.iter())
+            .filter(|c| c.owner() == owner)
+            .map(|c| c.tokens().to_vec())
+            .collect()
     }
 
     /// Whether `prompt` goes on a conversation of the pool, as [`Pool::take`] sees it.
@@ -961,12 +964,12 @@ mod tests {
             bytes: 0,
             asker: None,
         });
-        let aligned = pool.align(owner, &tokenizer, &text, &prompt).unwrap();
+        let aligned = align(&tokenizer, &text, &prompt, &pool.held(owner)).unwrap();
         assert_eq!(aligned, [held, vec![2, 2]].concat());
         // Another text is read again.
         let other = "c".repeat(40) + "addd";
         let prompt = crate::client::tokenize(&tokenizer, &other).unwrap();
-        let aligned = pool.align(owner, &tokenizer, &other, &prompt);
+        let aligned = align(&tokenizer, &other, &prompt, &pool.held(owner));
         assert_eq!(aligned, None);
     }
 

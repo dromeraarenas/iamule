@@ -2472,17 +2472,17 @@ fn run(
             state.read_sight();
             state.session.borrow_mut().set_reading(true);
             state.show_chat(&window, &models);
-            let sight = view::sight(
-                state.library.borrow().as_ref(),
-                state.status.borrow().as_ref(),
-            );
-            let readers = Readers {
-                pdf: PdfReader::new(app_exe.clone()),
-                media: MediaReader::new(node_exe(&app_exe)),
-                sees: sight.sees(state.session.borrow().open().model.as_deref()),
-                seeing: sight.names,
-                listed: sight.listed,
-                used: attach::images_of(state.session.borrow().attached()),
+            let readers = {
+                let session = state.session.borrow();
+                let sight = session.sight();
+                Readers {
+                    pdf: PdfReader::new(app_exe.clone()),
+                    media: MediaReader::new(node_exe(&app_exe)),
+                    sees: sight.sees(session.open().model.as_deref()),
+                    seeing: sight.names.clone(),
+                    listed: sight.listed,
+                    used: attach::images_of(session.attached()),
+                }
             };
             let cancel = Arc::new(AtomicBool::new(false));
             *state.cancel_reading.borrow_mut() = cancel.clone();
@@ -3225,9 +3225,12 @@ fn run(
                         let taken = state.session.borrow_mut().on_event(generation, event, now);
                         chat_changed |= taken;
                     }
+                    // Only its text: the rest of the chat is as it was.
                     FromApi::Reading(note) => {
+                        window
+                            .global::<ChatModelState>()
+                            .set_reading_text(note.as_str().into());
                         state.session.borrow_mut().set_reading_note(note);
-                        chat_changed = true;
                     }
                     FromApi::Attached(files) => {
                         let added = state.session.borrow_mut().add_files(files);

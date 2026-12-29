@@ -235,12 +235,7 @@ pub fn models_folders(node_exe: &Path) -> Option<Vec<PathBuf>> {
         .args(["models", "--dir"])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    iamule_control::without_window(&mut command);
     let out = command.output().ok().filter(|o| o.status.success())?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut folders: Vec<PathBuf> = (text.lines().rev().map(str::trim))

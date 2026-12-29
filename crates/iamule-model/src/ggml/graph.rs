@@ -197,34 +197,26 @@ impl Compiled {
                     "the positions input",
                 )?;
             }
-            if weights.iter().any(|w| matches!(w.mixer, Mixer::Full(_))) {
-                // One mask input per distinct window. All share the same padded width (the
-                // K/V view reads the whole cache); the mask does the hiding.
-                for (i, w) in weights.iter().enumerate() {
-                    let span = self.windows[i];
-                    if matches!(w.mixer, Mixer::Full(_))
-                        && !self.masks.iter().any(|(seen, _)| *seen == span)
-                    {
-                        let mask = input(
-                            (api.new_tensor_4d)(
-                                ctx,
-                                sys::TYPE_F16,
-                                window as i64,
-                                rows as i64,
-                                1,
-                                1,
-                            ),
-                            "the mask input",
-                        )?;
-                        self.masks.push((span, mask));
-                    }
+            // One mask input per distinct window. All share the same padded width (the
+            // K/V view reads the whole cache); the mask does the hiding.
+            for (i, w) in weights.iter().enumerate() {
+                let span = self.windows[i];
+                if matches!(w.mixer, Mixer::Full(_))
+                    && !self.masks.iter().any(|(seen, _)| *seen == span)
+                {
+                    let mask = input(
+                        (api.new_tensor_4d)(ctx, sys::TYPE_F16, window as i64, rows as i64, 1, 1),
+                        "the mask input",
+                    )?;
+                    self.masks.push((span, mask));
                 }
-                if self.key.write == KvWrite::SetRows {
-                    self.slots = Some(input(
-                        (api.new_tensor_1d)(ctx, sys::TYPE_I64, rows as i64),
-                        "the K/V slots input",
-                    )?);
-                }
+            }
+            // A mask means some layer attends, and so writes K/V.
+            if !self.masks.is_empty() && self.key.write == KvWrite::SetRows {
+                self.slots = Some(input(
+                    (api.new_tensor_1d)(ctx, sys::TYPE_I64, rows as i64),
+                    "the K/V slots input",
+                )?);
             }
             if let Some(dims) = geom.linear
                 && weights.iter().any(|w| matches!(w.mixer, Mixer::Linear(_)))
@@ -413,7 +405,11 @@ impl Compiled {
             let head = head_dim * heads * 4;
             let kv_head = kv_dim * 4;
             // A f32 projection seen as [dim, heads, rows]; RoPE reads `positions` in dimension 2.
-            let heads_view = |t: GgmlTensor, n_heads: usize, stride: usize, what: &str| {
+            let heads_view = |t: GgmlTensor,
+                              n_heads: usize,
+                              [head_stride, row_stride]: [usize; 2],
+                              offset: usize,
+                              what: &str| {
                 checked(
                     (api.view_3d)(
                         ctx,
@@ -421,32 +417,18 @@ impl Compiled {
                         head_dim as i64,
                         n_heads as i64,
                         rows as i64,
-                        row,
-                        stride,
-                        0,
+                        head_stride,
+                        row_stride,
+                        offset,
                     ),
                     what,
                 )
             };
             // With an output gate the q projection holds each head's query and then its gate.
             let gated = if geom.output_gate.is_some() { 2 } else { 1 };
-            let q_part = |offset: usize, what: &str| {
-                checked(
-                    (api.view_3d)(
-                        ctx,
-                        q,
-                        head_dim as i64,
-                        heads as i64,
-                        rows as i64,
-                        row * gated,
-                        head * gated,
-                        offset,
-                    ),
-                    what,
-                )
-            };
-            let q_view = q_part(0, "the query view")?;
-            let k_view = heads_view(k, kv_heads, kv_head, "the key view")?;
+            let q_strides = [row * gated, head * gated];
+            let q_view = heads_view(q, heads, q_strides, 0, "the query view")?;
+            let k_view = heads_view(k, kv_heads, [row, kv_head], 0, "the key view")?;
             let q_n = checked((api.rms_norm)(ctx, q_view, eps), "the query norm")?;
             let q_norm = checked((api.mul)(ctx, q_n, f.q_norm), "the query norm weight")?;
             let k_n = checked((api.rms_norm)(ctx, k_view, eps), "the key norm")?;
@@ -484,7 +466,7 @@ impl Compiled {
                     }
                 }
                 KvWrite::ViewCopy { offset } => {
-                    let v_view = heads_view(v, kv_heads, kv_head, "the value view")?;
+                    let v_view = heads_view(v, kv_heads, [row, kv_head], 0, "the value view")?;
                     let k_f16 = checked((api.cast)(ctx, k_rope, sys::TYPE_F16), "the key cast")?;
                     let v_f16 = checked((api.cast)(ctx, v_view, sys::TYPE_F16), "the value cast")?;
                     let row_f16 = head_dim * 2;
@@ -536,7 +518,7 @@ impl Compiled {
             )?;
             let flat = match geom.output_gate {
                 Some(kind) => {
-                    let part = q_part(head_dim * 4, "the gate view")?;
+                    let part = heads_view(q, heads, q_strides, head_dim * 4, "the gate view")?;
                     let part = checked((api.cont)(ctx, part), "the gate contiguity")?;
                     let part = checked(
                         (api.reshape_2d)(ctx, part, (head_dim * heads) as i64, rows as i64),

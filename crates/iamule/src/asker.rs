@@ -189,7 +189,8 @@ impl std::fmt::Display for NobodySees {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "no connected node can read images for {} right now",
+            "{} for {} right now",
+            iamule_control::NOBODY_SEES,
             self.model
         )?;
         if !self.failures.is_empty() {
