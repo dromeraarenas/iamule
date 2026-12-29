@@ -1,11 +1,11 @@
 # Plataformas (matriz viva)
 
-Última actualización: 2026-12-05. Diseño: `docs/superpowers/specs/2026-11-29-plataformas-design.md`.
+Última actualización: 2026-12-29. Diseño: `docs/superpowers/specs/2026-11-29-plataformas-design.md`.
 
 Un backend por plataforma, elegido por el propio binario: NVIDIA con CUDA 12.8 (relevo a `iamule-cuda12`), otra GPU (NVIDIA sin CUDA, AMD, Intel) con Vulkan, y CPU en cualquier otro caso. Desde la issue #71 el archivo de release lleva todas las librerías (`cuda\` y `ggml\`) y **ninguna variable es obligatoria**: sin `IAMULE_DEVICE`, si este proceso no calcula en CUDA, la carpeta `ggml` está entera y hay una GPU NVIDIA/AMD/Intel, una sonda en un proceso hijo (`iamule vulkan-probe`, plazo de 60 s) arranca el controlador; si muere, se cuelga o da una gráfica integrada o por software, se calcula en CPU con un aviso; nunca se descarga nada sin pedirlo. `IAMULE_DEVICE=cpu|cuda|vulkan` solo fuerza (`vulkan` descarga el paquete si falta y es un error si falla). En Windows x64 con NVIDIA, `bench` ofrece además el paquete CUDA de llama.cpp (`llama-cuda`, que el archivo no lleva) para medir con `llama.dll`; `IAMULE_ENGINE=candle|llama|ggml` elige motor (issue #35). Vulkan en AMD/Intel sigue **sin verificar** (no hay esa GPU): ver `docs/2026-12-05-issue-71-verificacion.md`.
 
 «Escrito» = el código está en el repo pero no se ha compilado ni probado en esa plataforma.
-Windows x64 y Linux x86-64 (en WSL2) se han compilado y probado; macOS y el resto siguen escritos sin verificar.
+Windows x64 y Linux x86-64 (en WSL2) se han compilado y probado; macOS (Apple Silicon) se ha compilado y probado en parte (nodo y app, ver su fila); el resto sigue escrito sin verificar.
 
 | Plataforma | Target | Backend | GPU | Estado |
 |---|---|---|---|---|
@@ -13,7 +13,7 @@ Windows x64 y Linux x86-64 (en WSL2) se han compilado y probado; macOS y el rest
 | Linux x86-64 | `x86_64-unknown-linux-gnu` | CPU AVX2 | relevo a `iamule-cuda12` con `cuda/` empaquetado (precarga por ruta); Vulkan con `ggml/` empaquetado | **verificado en WSL2** (issue #71, `docs/2026-12-05-issue-71-e2e-linux.txt`): `.tar.gz` de 738.706.032 bytes con CUDA y Vulkan, `test-install.sh` pasa (19 comprobaciones) con `dash` y con `bash`, instalar copia `cuda/` y `ggml/`, app abierta, 4B descargado, chat por la API; **pendiente**: CUDA estable en WSL2 (`CUDA_ERROR_UNKNOWN` en la tercera pasada), detección de la GPU de WSL2 (sin PCI), Vulkan en un Linux nativo |
 | Windows ARM | `aarch64-pc-windows-msvc` | CPU NEON | ninguna | **escrito, sin verificar**: `release-arm64.bat`; `crt-static` en `.cargo/config.toml` **pendiente** (receta abajo) |
 | Linux aarch64 | `aarch64-unknown-linux-gnu` | CPU NEON | ninguna | **escrito, sin verificar**: `release.sh` |
-| macOS Apple Silicon | `aarch64-apple-darwin` | CPU NEON (Metal por medir) | Metal tras puerta de medida | `release.sh` + `packaging/macos/make-app.sh` (`IAMule.app` en un `.dmg`, CPU) **escritos, solo comprobada la forma del bundle**; **`memory.rs` pendiente** (receta abajo, sin Mac no se escribe); Metal sin medir |
+| macOS Apple Silicon | `aarch64-apple-darwin` | CPU NEON (Metal por medir) | Metal tras puerta de medida | `release.sh` + `packaging/macos/make-app.sh` (`IAMule.app` en un `.dmg`, CPU) **escritos, solo comprobada la forma del bundle**; **`memory.rs` escrito y probado** en un M4 Max (2026-12-29): el nodo automático arranca, sirve Qwen3-4B y responde, también repartido entre dos nodos del mismo Mac; bundle e instalador sin probar; Metal sin medir |
 
 ## Instalador (issue #48)
 
@@ -25,14 +25,14 @@ Cada archivo de release lleva su instalador por usuario (sin administrador; ver 
 | Windows ARM | igual | **escrito, sin verificar** (receta abajo) |
 | Linux x86-64 | `install.sh` / `uninstall.sh` | **verificado** con el binario real en WSL2 (Ubuntu 24.04, glibc 2.39): `test-install.sh` pasa (19 comprobaciones) con `dash` y con `bash`, instala `cuda/` y `ggml/`, y deja constancia en `docs/2026-12-05-issue-71-e2e-linux.txt`; después `download`, `ask`, panel/API, desinstalar, reinstalar y `--purge-models`. Sin probar en distribuciones con glibc antigua ni con `iamule-cuda12` |
 | Linux aarch64 | igual | **escrito, sin verificar** (receta abajo) |
-| macOS | `IAMule.app` en un `.dmg` (`packaging/macos/`), o `install.sh` / `uninstall.sh` con el `.tar.gz` | **escrito, sin verificar**: no hay Mac ni se ha ejecutado ninguna rama `Darwin` (receta abajo) |
+| macOS | `IAMule.app` en un `.dmg` (`packaging/macos/`), o `install.sh` / `uninstall.sh` con el `.tar.gz` | **escrito, sin verificar**: no se ha ejecutado en un Mac (receta abajo) |
 
 Recetas de lo pendiente:
 
 - **Windows ARM:** en un Windows ARM, `release-arm64.bat`; descomprimir el zip, `install.cmd`, y `powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\test-install.ps1 -Binary <iamule.exe>` (esperado `PASS: 51 checks`); después, con una terminal nueva, `iamule status`, `iamule download --model-id qwen3-4b` y chatear (`iamule ask`), y `uninstall.ps1 [-PurgeModels]`.
 - **Linux (x86-64 y aarch64):** en un Linux o contenedor `rust:<versión>-bullseye` (por digest; `linux/arm64` con QEMU para aarch64), clonando dentro: `bash release.sh` (sin `CUDA_PATH` hace el archivo solo de CPU), `sh packaging/unix/test-install.sh dist/iamule` (esperado `PASS: 19 checks`; repetir con `dash`), descomprimir `dist/iamule-<ver>-linux-<arch>.tar.gz`, `sh install.sh`, y con `HOME` limpio `iamule status` (línea `Models: …/.local/share/iamule/models (default…)`), `iamule download --model-id qwen3-4b -y`, nodo + `iamule ask`, y comprobar que instala `cuda/` y `ggml/`; `sh uninstall.sh` (los modelos siguen) y `--purge-models`.
-- **macOS, bundle (#71):** en un Mac, tras el `memory.rs` pendiente: `bash release.sh` (deja `dist/iamule-<ver>-macos-arm64.tar.gz` y `dist/IAMule-<ver>-macos-arm64.dmg`), abrir el `.dmg`, arrastrar `IAMule.app` a Aplicaciones y abrirla con doble clic (clic derecho → Abrir la primera vez: firmada ad hoc, sin notarizar), descargar el 4B, preguntar, y `IAMule.app/Contents/Resources/uninstall.command [--purge-models]`. **Escrito, pendiente sin probar**: compilación (no hay SDK de Apple en este PC y `cargo check --target aarch64-apple-darwin` no puede enlazar), bundle, `.dmg`, Gatekeeper y Metal.
-- **macOS:** en un Mac, tras el `memory.rs` pendiente de #5: `bash release.sh`, `sh packaging/unix/test-install.sh dist/iamule`, y comprobar `~/Applications/IAMule.command`, `~/.zprofile` (bloque `# >>> IAMule >>>`), que no queda la cuarentena (`xattr -l`), que `current_exe` resuelve bien a través del enlace `~/.local/bin/iamule` y la ruta `~/Library/Application Support/IAMule/models`.
+- **macOS, bundle (#71):** en un Mac: `bash release.sh` (deja `dist/iamule-<ver>-macos-arm64.tar.gz` y `dist/IAMule-<ver>-macos-arm64.dmg`), abrir el `.dmg`, arrastrar `IAMule.app` a Aplicaciones y abrirla con doble clic (clic derecho → Abrir la primera vez: firmada ad hoc, sin notarizar), descargar el 4B, preguntar, y `IAMule.app/Contents/Resources/uninstall.command [--purge-models]`. La compilación está probada (M4 Max, 2026-12-29). **Escrito, pendiente sin probar**: bundle, `.dmg`, Gatekeeper y Metal.
+- **macOS:** en un Mac: `bash release.sh`, `sh packaging/unix/test-install.sh dist/iamule`, y comprobar `~/Applications/IAMule.command`, `~/.zprofile` (bloque `# >>> IAMule >>>`), que no queda la cuarentena (`xattr -l`), que `current_exe` resuelve bien a través del enlace `~/.local/bin/iamule` y la ruta `~/Library/Application Support/IAMule/models`.
 - **Windows limpio con rutas por defecto:** descomprimir el zip, doble clic en `install.cmd`, abrir una terminal nueva y ejecutar `iamule status` e `iamule models --dir` por nombre; comprobar el menú Inicio → IAMule y *Aplicaciones instaladas → IAMule*; desinstalar desde ahí.
 
 ## Qué hay que ejecutar para verificar cada fila (sin verificar)
@@ -74,16 +74,12 @@ Recetas de lo pendiente:
   `gcc-aarch64-linux-gnu`: `bash release.sh` y `cargo test --release -- --skip models::tests`;
   `file dist/…` debe decir aarch64. Texto greedy de 48 tokens con el 0.6B frente a x86-64:
   si difiere, se documenta (no se arregla).
-- **macOS:** en un Mac, primero escribir `memory.rs` (hoy `sys` cae en el `bail!` de
-  «sistema desconocido» y `statvfs` solo compila en Linux). Receta: ampliar `disk` a
-  `any(linux, macos)` y añadir un `mod sys` con `cfg(target_os = "macos")` que use
-  (crate `libc`, `#[allow(deprecated)]` por las llamadas mach):
-  - `free_ram`: `host_statistics64(mach_host_self(), HOST_VM_INFO64, …)`; suma de
-    `free_count + inactive_count + purgeable_count` por `sysconf(_SC_PAGESIZE)`.
-  - `total_ram`: `sysctlbyname("hw.memsize")` (u64).
-  - `own_ram`: `task_info(mach_task_self(), MACH_TASK_BASIC_INFO, …)`, `resident_size`.
-  - `free_disk`: `disk::free`.
-  Después `cargo build --release`, las tres comprobaciones,
+- **macOS:** `memory.rs` ya está (`host_statistics64`, `hw.memsize`, `proc_pid_rusage`, `statvfs`).
+  La memoria libre suma las páginas libres, las de ficheros y las purgables, no las
+  inactivas: macOS tiene ahí cerca de la mitad de la memoria en uso, buena parte de
+  programas abiertos, y el nodo no la soltaría cuando el Mac la necesita. La propia es la
+  huella física, que cuenta también lo que el sistema ha comprimido.
+  Queda: `cargo build --release`, las tres comprobaciones,
   `cargo test --release -p iamule memory`, `iamule status` con cifras creíbles frente a
   «Monitor de Actividad», y `bash release.sh`. Medir Metal según el plan del diseño
   (candle descuantiza en CPU en Metal). Binario firmado ad hoc, sin notarizar:
@@ -97,7 +93,7 @@ Recetas de lo pendiente:
   `NAME` es `iamule-cuda12.exe` en Windows y `iamule-cuda12` en el resto (con test).
   La variante bajada recibe el bit de ejecución en Unix.
 - `main.rs`: el relevo se compila solo en x86-64 de Windows o Linux y sin `cuda`.
-- `memory.rs`: `sys` propio de Linux (`/proc`, `statvfs`); macOS pendiente (receta arriba).
+- `memory.rs`: `sys` propio de Linux (`/proc`, `statvfs`) y, desde el 2026-12-29, de macOS.
 - `llama.rs` (solo `bench`): nombres de librería por sistema.
 - `cuda_libs.rs`: `LIBS` por sistema (vacío fuera de Windows); precarga en Linux por ruta absoluta de las librerías de `cuda/` (#71). `cuda::DRIVER` es `nvcuda` en Windows y `cuda` en Linux (antes se pedía `libnvcuda.so`, que no existe).
 - `release.bat` deja `iamule-<ver>-windows-x64.zip` y `SHA256SUMS`; `release.sh`,
@@ -119,5 +115,5 @@ Recetas de lo pendiente:
 - Se compila con `-p iamule-desktop` (binario `iamule-app`) y los scripts `release.*` la incluyen en el archivo junto a `iamule`. En Windows es un exe de subsistema GUI (sin consola); los hijos (nodo y API) van ocultos y escriben en `iamule-node.log` / `iamule-api.log`.
 - **Windows x64:** verificado (`packaging/windows/test-app.ps1`, ver `docs/2026-12-04-issue-60-verificacion.md`).
 - **Linux:** paquetes de compilación probables: `libfontconfig1-dev`, `libxkbcommon-dev`, `libwayland-dev`, `libxcb1-dev`, `libx11-dev`. La bandeja necesita StatusNotifierItem (GNOME sin extensión no la muestra). **Sin compilar ni probar** salvo que se indique lo contrario en la verificación.
-- **macOS:** sin Mac; **sin verificar**. `install.sh` enlaza `IAMule.command` a la app.
+- **macOS:** compilada con `cargo build --release`, abre, arranca el nodo y responde en el chat (M4 Max, 2026-12-29); el bundle, **sin verificar**. `install.sh` enlaza `IAMule.command` a la app.
 - Windows ARM: `release-arm64.bat` la incluye, sin verificar.
