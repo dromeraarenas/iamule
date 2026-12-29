@@ -37,6 +37,7 @@ of each tag are its section below.
 
 ### Fixed
 
+- macOS: an automatic node starts. It read neither the memory nor the free disk of a Mac and stopped with "free memory is not known on this system".
 - An answer that falls into a loop, the same stretch over and over, is stopped and says so, instead of going on up to the length limit; this works with every model, on the node that generates it. The desktop app keeps one copy of the repeated stretch.
 - Desktop chat: switching chats starts the new one from empty rows, at its end, so nothing of the other one is left on screen.
 - Desktop chat: the reason why a question failed is shown whole when it takes several lines, and one saved by an earlier version is shown in the person's language.

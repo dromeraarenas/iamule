@@ -113,13 +113,15 @@ const MIN_MEASURED: u64 = 64 << 20;
 const FACTOR_RANGE: (f64, f64) = (1.0, 5.0);
 
 /// Physical memory free for programs to use, in bytes: `ullAvailPhys` of
-/// `GlobalMemoryStatusEx` on Windows, `MemAvailable` of `/proc/meminfo` on Linux.
+/// `GlobalMemoryStatusEx` on Windows, `MemAvailable` of `/proc/meminfo` on Linux, the
+/// free pages and those of files of `host_statistics64` on macOS.
 pub fn free_ram() -> Result<u64> {
     sys::free_ram()
 }
 
 /// The memory this process really takes, in bytes: its working set on Windows
-/// (`GetProcessMemoryInfo`), its resident set (`/proc/self/statm`) elsewhere.
+/// (`GetProcessMemoryInfo`), its resident set on Linux (`/proc/self/statm`), its
+/// physical footprint on macOS (`proc_pid_rusage`).
 pub fn own_ram() -> Result<u64> {
     sys::own_ram()
 }
@@ -130,7 +132,8 @@ pub fn free_disk(dir: &Path) -> Result<u64> {
 }
 
 /// Total physical memory of the machine, in bytes: `ullTotalPhys` of
-/// `GlobalMemoryStatusEx` on Windows, `MemTotal` of `/proc/meminfo` elsewhere.
+/// `GlobalMemoryStatusEx` on Windows, `MemTotal` of `/proc/meminfo` on Linux,
+/// `hw.memsize` on macOS.
 pub fn total_ram() -> Result<u64> {
     sys::total_ram()
 }
@@ -896,8 +899,8 @@ mod sys {
     }
 }
 
-/// Free disk space on Linux (`statvfs`).
-#[cfg(target_os = "linux")]
+/// Free disk space on Linux and macOS (`statvfs`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod disk {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -968,7 +971,105 @@ mod sys {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+mod sys {
+    use std::ffi::CStr;
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    use anyhow::{Result, bail};
+
+    /// What the system can give without compressing or swapping: the free pages, those
+    /// of files and the purgeable ones. The inactive pages are no measure of it: macOS
+    /// keeps about half of the memory in use there, much of it of running programs.
+    pub fn free_ram() -> Result<u64> {
+        // SAFETY: an all-zero vm_statistics64 is a valid value to be overwritten.
+        let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        // SAFETY: `stats` is writable and `count` is its size in `integer_t`s.
+        let status = unsafe {
+            libc::host_statistics64(
+                host(),
+                libc::HOST_VM_INFO64,
+                (&raw mut stats).cast(),
+                &mut count,
+            )
+        };
+        if status != libc::KERN_SUCCESS {
+            bail!("host_statistics64 failed: {status}");
+        }
+        // The speculative pages are counted both as free and as pages of files.
+        let free = u64::from(stats.free_count).saturating_sub(stats.speculative_count.into());
+        let pages = free + u64::from(stats.external_page_count) + u64::from(stats.purgeable_count);
+        // Not sysconf: under Rosetta it gives the 4 KiB pages of Intel, and these are
+        // the system's.
+        Ok(pages * sysctl(c"vm.pagesize")?)
+    }
+
+    /// The port of this machine, asked for once: each call to `mach_host_self` takes
+    /// one more reference to it.
+    fn host() -> libc::mach_port_t {
+        static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
+        // SAFETY: mach_host_self has no preconditions.
+        #[allow(deprecated)] // libc points to the mach2 crate.
+        *HOST.get_or_init(|| unsafe { libc::mach_host_self() })
+    }
+
+    pub fn total_ram() -> Result<u64> {
+        sysctl(c"hw.memsize")
+    }
+
+    /// The number `name` of the system, of 4 or 8 bytes (every Mac is little-endian).
+    fn sysctl(name: &CStr) -> Result<u64> {
+        let mut value = 0u64;
+        let mut size = size_of::<u64>();
+        // SAFETY: `name` is NUL-terminated, and `value` is writable and `size` long.
+        let status = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&raw mut value).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 {
+            bail!(
+                "sysctl {name:?} failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(value)
+    }
+
+    /// The physical footprint: unlike the resident size, it still counts the pages of
+    /// this process that the system compressed.
+    pub fn own_ram() -> Result<u64> {
+        // SAFETY: an all-zero rusage_info_v2 is a valid value to be overwritten.
+        let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        // SAFETY: `usage` is writable and of the version asked for.
+        let status = unsafe {
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V2,
+                (&raw mut usage).cast(),
+            )
+        };
+        if status != 0 {
+            bail!(
+                "proc_pid_rusage failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(usage.ri_phys_footprint)
+    }
+
+    pub fn free_disk(dir: &Path) -> Result<u64> {
+        super::disk::free(dir)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod sys {
     use std::path::Path;
 
