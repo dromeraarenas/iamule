@@ -58,10 +58,65 @@ fn an_encrypted_pdf_is_said_to_need_a_password() {
 
 #[test]
 fn a_pdf_that_kills_its_reader_is_only_refused() {
-    // The library panics on the second and overflows its stack on the third.
-    for name in ["broken.pdf", "no-media-box.pdf", "self-drawing.pdf"] {
+    // The library overflows its stack on the second.
+    for name in ["broken.pdf", "self-drawing.pdf"] {
         assert_eq!(read(name), Err(Refused::BrokenPdf), "{name}");
     }
+}
+
+#[test]
+fn a_page_the_library_cannot_take_is_left_to_be_read_as_scanned() {
+    // It panics on the only page of this one.
+    assert_eq!(read("no-media-box.pdf"), Err(Refused::ScannedPdf));
+    let dir = tempfile::tempdir().unwrap();
+    // And on a font with one of the encodings of Chinese that PDF defines.
+    let page = |font: u8, content: u8| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] \
+             /Resources << /Font << /F1 {font} 0 R >> >> /Contents {content} 0 R >>"
+        )
+    };
+    let content = |shown: &str| {
+        let drawn = format!("BT /F1 12 Tf 72 700 Td {shown} Tj ET");
+        format!("<< /Length {} >>\nstream\n{drawn}\nendstream", drawn.len())
+    };
+    let (latin, chinese) = (content("(Plain page.)"), content("<4F60597D>"));
+    let fonts = [
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        "<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H \
+         /DescendantFonts [9 0 R] >>",
+        "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /DW 1000 /CIDSystemInfo \
+         << /Registry (Adobe) /Ordering (GB1) /Supplement 2 >> >>",
+    ];
+    let write = |name: &str, kids: &str, count: u8| {
+        let pages = format!("<< /Type /Pages /Kids [{kids}] /Count {count} >>");
+        let (first, second) = (page(7, 5), page(8, 6));
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            &pages,
+            &first,
+            &second,
+            &latin,
+            &chinese,
+            fonts[0],
+            fonts[1],
+            fonts[2],
+        ];
+        let path = dir.path().join(name);
+        write_pdf(&path, &objects.map(str::as_bytes));
+        path
+    };
+    let path = write("mixed.pdf", "3 0 R 4 0 R", 2);
+    let mixed = attach::read(&path, &reader()).unwrap();
+    assert!(mixed.text.contains("Plain page."), "{mixed:?}");
+    // With nobody to read the other page yet, it is said that it does not go.
+    let mut unknown = readers(false, 0);
+    unknown.listed = false;
+    let read = picked(&[path], &unknown);
+    assert!(read[0].is_ok());
+    assert!(read[1].as_ref().unwrap_err().contains("mixed.pdf"));
+    let only = write("only.pdf", "4 0 R", 1);
+    assert_eq!(attach::read(&only, &reader()), Err(Refused::ScannedPdf));
 }
 
 #[test]
@@ -130,6 +185,11 @@ fn bomb(path: &Path, size: usize) {
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R >>",
         &stream,
     ];
+    write_pdf(path, &objects);
+}
+
+/// A PDF of `objects`, numbered from 1, the first one its catalog.
+fn write_pdf(path: &Path, objects: &[&[u8]]) {
     let mut data = b"%PDF-1.5\n".to_vec();
     let mut offsets = Vec::new();
     for (n, body) in objects.iter().enumerate() {
@@ -139,11 +199,13 @@ fn bomb(path: &Path, size: usize) {
         data.extend(b"\nendobj\n");
     }
     let xref = data.len();
-    data.extend(b"xref\n0 5\n0000000000 65535 f \n");
+    let size = objects.len() + 1;
+    data.extend(format!("xref\n0 {size}\n0000000000 65535 f \n").bytes());
     for offset in offsets {
         data.extend(format!("{offset:010} 00000 n \n").bytes());
     }
-    data.extend(format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes());
+    let trailer = format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+    data.extend(trailer.bytes());
     fs::write(path, data).unwrap();
 }
 

@@ -122,8 +122,13 @@ pub fn read_picked(
                         Kind::Pdf
                     }
                     text => {
+                        let partial =
+                            (text.as_ref()).is_ok_and(|file| !unread_pages(&file.text).is_empty());
                         let text = text.map(without_breaks);
                         read.push(text.map_err(|why| why.text(&name)));
+                        if partial {
+                            read.push(Err(unread_text(&name)));
+                        }
                         continue;
                     }
                 }
@@ -195,16 +200,20 @@ pub fn read_picked(
             Err(Failure::Code(code)) => match own {
                 // What it has of its own still goes.
                 Some(own) => {
-                    let why =
-                        tr("{}: its pages without text could not be read, so they do not go.");
                     read.push(Ok(without_breaks(own)));
-                    read.push(Err(fill(&why, &[&name])));
+                    read.push(Err(unread_text(&name)));
                 }
                 None => read.push(Err(failure_text(&code, &name))),
             },
         }
     }
     read
+}
+
+/// The notice for a PDF that goes without some of its pages.
+fn unread_text(name: &str) -> String {
+    let why = tr("{}: its pages without text could not be read, so they do not go.");
+    fill(&why, &[&name])
 }
 
 /// The pages of a PDF's text that have none, numbered from 1.

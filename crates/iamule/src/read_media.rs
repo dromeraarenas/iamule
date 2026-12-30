@@ -272,8 +272,10 @@ fn pdf(
     })
     .map_err(|_| Code::Unreadable)?;
     let count = doc.pages().len();
+    // Asked for all, the app got no text from any: a page that seems to have some is in a
+    // font it could not take, and is read as well.
     let mut wanted = if room.only.is_empty() {
-        doc.candidates()
+        (1..=count).collect()
     } else {
         room.only.clone()
     };
@@ -874,6 +876,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = save(dir.path(), "a.pdf", &drawings(1));
         assert_eq!(deaf(&path, false).unwrap_err(), Code::NoOcr);
+    }
+
+    #[test]
+    fn a_page_of_text_the_app_could_not_take_is_read() {
+        let page = include_bytes!("../tests/data/chinese-without-its-font.pdf");
+        let reading = scanned(page, false, FULL, &[("read", false)]).unwrap();
+        assert!(reading.ocr);
+        assert!(reading.text.ends_with("[Page 1]\nread"), "{}", reading.text);
     }
 
     #[test]

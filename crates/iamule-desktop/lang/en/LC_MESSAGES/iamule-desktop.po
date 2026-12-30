@@ -1740,6 +1740,10 @@ msgctxt "rust"
 msgid "The PDF could not be made with the fonts of this PC."
 msgstr "The PDF could not be made with the fonts of this PC."
 
+msgctxt "rust"
+msgid "The PDF was saved, but no font of this PC has these characters: {}"
+msgstr "The PDF was saved, but no font of this PC has these characters: {}"
+
 msgid "Open without scripts"
 msgstr "Open without scripts"
 

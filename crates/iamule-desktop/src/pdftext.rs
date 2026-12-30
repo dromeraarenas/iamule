@@ -3,6 +3,7 @@
 //! and only a process of its own can be stopped from outside and dies alone.
 
 use std::io::{Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
@@ -180,9 +181,14 @@ fn text_of(path: &Path) -> Result<String, i32> {
     }
     let mut pages = Vec::new();
     for number in document.get_pages().into_keys() {
-        let mut text = String::new();
-        let mut output = PlainTextOutput::new(&mut text);
-        pdf_extract::output_doc_page(&document, &mut output, number).map_err(|_| BROKEN)?;
+        // The library panics on fonts it does not know: that page is left without text,
+        // to be read as a scanned one, and the others keep theirs.
+        let text = catch_unwind(AssertUnwindSafe(|| {
+            let mut text = String::new();
+            let mut output = PlainTextOutput::new(&mut text);
+            pdf_extract::output_doc_page(&document, &mut output, number).map(|()| text)
+        }));
+        let text = text.ok().and_then(Result::ok).unwrap_or_default();
         pages.push(text.replace(['\0', PAGE_BREAK], ""));
     }
     if pages.iter().all(|page| page.trim().is_empty()) {

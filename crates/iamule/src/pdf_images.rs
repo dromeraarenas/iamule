@@ -1,21 +1,20 @@
 //! Scanned and illustrated PDF pages, drawn as images for the vision models.
 //!
 //! [`PdfImages`] opens a PDF and classifies every page without decoding any
-//! image; [`PdfImages::candidates`] says which ones need drawing and
-//! [`PdfImages::render`] draws them, one at a time.
+//! image; [`PdfImages::render`] draws the ones asked for, one at a time.
 //!
 //! Sizes of the file and of each drawn page are bounded, but decoding the images
 //! inside a page is not: run this in a process that can be killed, never in the
 //! node's.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use hayro::hayro_interpret::font::GlyphRun;
-use hayro::hayro_interpret::hayro_cmap::BfString;
+use hayro::hayro_interpret::font::{FontData, FontQuery, GlyphRun};
+use hayro::hayro_interpret::hayro_cmap::{BfString, CidFamily};
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{
     BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
@@ -141,6 +140,7 @@ impl PdfImages {
     }
 
     /// The `Scan` and `Mixed` pages, in order, numbered from 1.
+    #[cfg(test)]
     pub fn candidates(&self) -> Vec<usize> {
         (1..)
             .zip(&self.pages)
@@ -215,6 +215,7 @@ fn draw<'a>(
                 flag.store(true, Ordering::Relaxed);
             }
         }),
+        font_resolver: Arc::new(font_for),
         ..InterpreterSettings::default()
     };
     let pixmap = hayro::render(
@@ -243,6 +244,57 @@ fn draw<'a>(
         height: pixmap.height().into(),
         rgb,
     })
+}
+
+/// The font drawn for one that the PDF names and does not carry. The stand-ins of hayro
+/// have no Chinese, Japanese or Korean and would draw other signs: those come from this
+/// PC or are not drawn.
+fn font_for(query: &FontQuery) -> Option<(FontData, u32)> {
+    let query = match query {
+        FontQuery::Standard(font) => return Some(font.get_font_data()),
+        FontQuery::Fallback(query) => query,
+    };
+    let family = query.character_collection.as_ref().map(|c| &c.family);
+    let Some(names) = family.and_then(east_asian) else {
+        return Some(query.pick_standard_font().get_font_data());
+    };
+    let data = system_fonts(names).find_map(|path| std::fs::read(path).ok())?;
+    Some((Arc::new(data), 0))
+}
+
+/// The files of Windows, macOS and Linux with the characters of `family`, best first;
+/// `None` if it is not an East Asian one.
+fn east_asian(family: &CidFamily) -> Option<&'static [&'static str]> {
+    Some(match family {
+        CidFamily::AdobeGB1 => &["msyh.ttc", "simsun.ttc", "STHeiti Light.ttc", NOTO_CJK],
+        CidFamily::AdobeCNS1 => &["msjh.ttc", "mingliub.ttc", "STHeiti Light.ttc", NOTO_CJK],
+        CidFamily::AdobeJapan1 => &[
+            "YuGothR.ttc",
+            "msgothic.ttc",
+            "ヒラギノ角ゴシック W3.ttc",
+            NOTO_CJK,
+        ],
+        CidFamily::AdobeKorea1 => &["malgun.ttf", "AppleSDGothicNeo.ttc", NOTO_CJK],
+        _ => return None,
+    })
+}
+
+const NOTO_CJK: &str = "NotoSansCJK-Regular.ttc";
+
+/// Where each file of `names` may be, in their order.
+fn system_fonts(names: &'static [&'static str]) -> impl Iterator<Item = PathBuf> {
+    let windows = std::env::var_os("SystemRoot").map(|root| Path::new(&root).join("Fonts"));
+    let others = [
+        "/System/Library/Fonts",
+        "/usr/share/fonts/opentype/noto",
+        "/usr/share/fonts/noto-cjk",
+        "/usr/share/fonts/google-noto-cjk",
+    ];
+    let dirs: Vec<PathBuf> = windows
+        .into_iter()
+        .chain(others.map(PathBuf::from))
+        .collect();
+    (names.iter()).flat_map(move |name| dirs.iter().map(|dir| dir.join(name)).collect::<Vec<_>>())
 }
 
 fn load(data: &Arc<Vec<u8>>) -> Result<Pdf> {
@@ -543,6 +595,25 @@ mod tests {
         let doc = doc(&[sheet(LOGO)]);
         assert_eq!(doc.pages()[0].kind, PageKind::Text);
         assert!(doc.candidates().is_empty());
+    }
+
+    #[test]
+    fn chinese_without_its_font_is_drawn_with_one_of_this_pc_or_not_at_all() {
+        let bytes = include_bytes!("../tests/data/chinese-without-its-font.pdf");
+        let doc = PdfImages::from_bytes(bytes.to_vec(), &go).unwrap();
+        let mut dark = 0;
+        doc.render(&[1], &go, &mut |page| {
+            dark = page.rgb.chunks(3).filter(|pixel| pixel[0] < 128).count();
+            Ok(())
+        })
+        .unwrap();
+        let names = east_asian(&CidFamily::AdobeGB1).unwrap();
+        if system_fonts(names).any(|path| path.is_file()) {
+            // Its 20 characters, not a stray sign or two.
+            assert!(dark > 2000, "{dark}");
+        } else {
+            assert_eq!(dark, 0);
+        }
     }
 
     #[test]

@@ -2845,7 +2845,10 @@ impl Adjuster {
         let current = climb.ladder.current.clone();
         let served = climb.ladder.models[rung].clone();
         let drain = lock(&self.peers).drain();
-        if before.is_some() && serving == Some(rung) {
+        // What it holds, not the last choice: one that was forgotten leaves the node
+        // serving, with answers to protect.
+        let serves = !self.mine.tramos.is_empty() || !self.mine.disk.is_empty();
+        if (before.is_some() || serves) && serving == Some(rung) {
             current.store(rung, Ordering::Relaxed);
             if self.moving.take().is_some() {
                 drain.open_after_switch();
@@ -2859,8 +2862,7 @@ impl Adjuster {
             drain.close_to_switch();
             lock(&self.peers).publish_startup();
         }
-        // A first choice, or a node that serves no layer, has no answer to protect.
-        let serves = before.is_some() && !self.mine.tramos.is_empty();
+        // A node that serves no layer has no answer to protect.
         if serves && drain.busy() && waiting.is_none_or(|until| now < until) {
             if waiting.is_none() {
                 self.moving = Some(now + self.timing.drain_patience);
@@ -7556,6 +7558,39 @@ mod tests {
         until_closed(&drain, false).await;
         assert!(!told_of(&mut steps, TINY));
         assert_eq!(rungs.current.load(Ordering::Relaxed), 0);
+        drop(question);
+        task.abort();
+    }
+
+    /// The local copy a node waited to change to turns out to be another file: it goes
+    /// back to the model it serves without letting go of it under the answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_choice_forgotten_while_waiting_keeps_what_is_served() {
+        let mut rungs = two_rungs();
+        let ceiling = Arc::new(Ceiling::new(1, 0b01));
+        rungs.ceiling = Some(ceiling.clone());
+        let dial = dial_of(SHORT);
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let drain = peers.lock().unwrap().drain();
+        let (task, mut steps, ..) = start_ladder_with(
+            &rungs,
+            dial.clone(),
+            None,
+            &[],
+            quick_waits(),
+            peers.clone(),
+        )
+        .await;
+        switches_to(&mut steps, TINY).await;
+        let question = drain.question().expect("open");
+        dial.free.store(ROOMY, Ordering::Relaxed);
+        until_closed(&drain, true).await;
+        ceiling.reviewed(0, false);
+        until_closed(&drain, false).await;
+        let let_go = std::iter::from_fn(|| steps.try_recv().ok())
+            .any(|step| matches!(step, Step::Announced(h) if h.tramos.is_empty()));
+        assert!(!let_go, "it let go of its layers with a question");
+        assert_eq!(rungs.current.load(Ordering::Relaxed), 1);
         drop(question);
         task.abort();
     }

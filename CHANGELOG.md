@@ -37,6 +37,12 @@ of each tag are its section below.
 
 ### Fixed
 
+- An automatic node that was about to change to a model of this PC, and finds that its file is another one, no longer drops the answers under way: it goes on with the model it serves.
+- Desktop chat: a PDF with a page or a font its reader does not know, as in some Chinese and Japanese ones, is no longer refused as damaged. That page is read as a scanned one and the others keep their text. Chinese, Japanese and Korean text whose font the PDF does not carry is drawn with one of the PC.
+- Desktop chat: a question with a picture asked while the model loads no longer fails as soon as the load ends.
+- A node that serves layers only from disk lets the answers under way end before it changes model.
+- Desktop chat: attaching audio, video or a scanned PDF no longer waits for the review of a large model on disk.
+- Desktop chat: an answer saved as PDF writes Chinese, Japanese, Korean and symbols with another font of the PC instead of empty boxes, and says which characters no font has.
 - macOS: an automatic node starts. It read neither the memory nor the free disk of a Mac and stopped with "free memory is not known on this system".
 - An answer that falls into a loop, the same stretch over and over, is stopped and says so, instead of going on up to the length limit; this works with every model, on the node that generates it. The desktop app keeps one copy of the repeated stretch.
 - Desktop chat: switching chats starts the new one from empty rows, at its end, so nothing of the other one is left on screen.

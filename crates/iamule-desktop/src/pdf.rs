@@ -1,5 +1,6 @@
 //! A PDF of an answer, with the fonts of this PC: none is carried in the executable.
 
+use std::collections::BTreeSet;
 use std::panic::AssertUnwindSafe;
 
 use fontdb::{Database, Family, Query, Weight};
@@ -9,7 +10,7 @@ use krilla::metadata::Metadata;
 use krilla::page::PageSettings;
 use krilla::text::{Font, TextDirection};
 
-use crate::i18n::tr;
+use crate::i18n::{fill, tr};
 use crate::markdown::{self, Block};
 
 // A4 with margins of 20 mm, in points.
@@ -39,6 +40,28 @@ const MONO: [&str; 5] = [
     "Liberation Mono",
     "Courier New",
 ];
+
+/// The faces looked in first, after those of [`SANS`], for what the face of a style
+/// lacks: Chinese, Japanese, Korean, symbols and emoji. Any other face comes after.
+const SPARE: [&str; 13] = [
+    "Microsoft YaHei",
+    "Yu Gothic",
+    "Malgun Gothic",
+    "Segoe UI Symbol",
+    "Segoe UI Emoji",
+    "PingFang SC",
+    "Hiragino Sans",
+    "Apple SD Gothic Neo",
+    "Apple Symbols",
+    "Noto Sans CJK SC",
+    "Noto Sans Symbols2",
+    "Noto Emoji",
+    "Noto Sans",
+];
+/// Faces with a glyph for everything that draws nothing of use.
+const BLANK: [&str; 2] = ["LastResort", "Adobe Blank"];
+/// The most characters named in the notice of those that could not be written.
+const NAMED: usize = 10;
 
 #[derive(Debug, Clone, Copy)]
 enum Style {
@@ -72,14 +95,83 @@ impl<'a> Typeface<'a> {
 
     /// The width of `text` at `size`, without kerning.
     fn width(&self, text: &str, size: f32) -> f32 {
-        let units: u32 = text
-            .chars()
-            .map(|c| {
-                let glyph = self.metrics.glyph_index(c).unwrap_or_default();
-                u32::from(self.metrics.glyph_hor_advance(glyph).unwrap_or_default())
-            })
-            .sum();
-        units as f32 * size / f32::from(self.metrics.units_per_em())
+        let seen = text.chars().filter(|c| !unseen(*c));
+        seen.map(|c| self.advance(c)).sum::<f32>() * size
+    }
+
+    /// The width of `c` for each point of its size.
+    fn advance(&self, c: char) -> f32 {
+        let glyph = self.metrics.glyph_index(c).unwrap_or_default();
+        let units = self.metrics.glyph_hor_advance(glyph).unwrap_or_default();
+        f32::from(units) / f32::from(self.metrics.units_per_em())
+    }
+}
+
+/// Whether a face has something to draw for `c`: glyph 0 is the empty box.
+fn has(face: &ttf_parser::Face, c: char) -> bool {
+    face.glyph_index(c).is_some_and(|glyph| glyph.0 != 0)
+}
+
+/// Whether `c` only changes how its neighbours are drawn (a joiner, a variation of an
+/// emoji): it goes with them, whatever the face.
+fn unseen(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+}
+
+/// Whether a line is read from right to left: its first letter is Hebrew or Arabic.
+fn right_to_left(text: &str) -> bool {
+    let first = text.chars().find(|c| c.is_alphabetic());
+    let hebrew_or_arabic =
+        |c| matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}');
+    first.is_some_and(hebrew_or_arabic)
+}
+
+/// The face of a style, and those of the characters it lacks.
+struct Faces<'a> {
+    own: Typeface<'a>,
+    spare: &'a [Typeface<'a>],
+}
+
+impl<'a> Faces<'a> {
+    fn of(&self, c: char) -> &Typeface<'a> {
+        if has(&self.own.metrics, c) {
+            return &self.own;
+        }
+        let spare = self.spare.iter().find(|face| has(&face.metrics, c));
+        spare.unwrap_or(&self.own)
+    }
+
+    /// The width of `text` at `size`, without kerning.
+    fn width(&self, text: &str, size: f32) -> f32 {
+        let seen = text.chars().filter(|c| !unseen(*c));
+        seen.map(|c| self.of(c).advance(c)).sum::<f32>() * size
+    }
+
+    /// `text` in stretches of one face each, as they go on the paper from left to right.
+    /// A space stays with what it follows.
+    fn runs<'t>(&self, text: &'t str) -> Vec<(&Typeface<'a>, &'t str)> {
+        let mut runs: Vec<(&Typeface, &str)> = Vec::new();
+        let mut start = 0;
+        for (at, c) in text.char_indices() {
+            let end = at + c.len_utf8();
+            match runs.last_mut() {
+                Some((face, run))
+                    if unseen(c)
+                        || (c.is_whitespace() && has(&face.metrics, c))
+                        || std::ptr::eq(*face, self.of(c)) =>
+                {
+                    *run = &text[start..end];
+                }
+                _ => {
+                    start = at;
+                    runs.push((self.of(c), &text[at..end]));
+                }
+            }
+        }
+        if right_to_left(text) {
+            runs.reverse();
+        }
+        runs
     }
 
     /// `text` cut wherever it no longer fits.
@@ -145,6 +237,41 @@ fn face_data(
     fonts.with_face_data(id, |data, index| (data.to_vec(), index))
 }
 
+/// Faces of this PC that have between them the characters of `missing`, taking out of it
+/// those they have.
+fn spare_data(fonts: &Database, missing: &mut BTreeSet<char>) -> Vec<(Vec<u8>, u32)> {
+    let named = SANS.iter().chain(&SPARE).filter_map(|name| {
+        fonts.query(&Query {
+            families: &[Family::Name(name)],
+            ..Query::default()
+        })
+    });
+    let blank = |name: &str| BLANK.iter().any(|blank| name.contains(blank));
+    let any = (fonts.faces())
+        .filter(|face| !face.families.iter().any(|(name, _)| blank(name)))
+        .map(|face| face.id);
+    let mut found = Vec::new();
+    for id in named.chain(any) {
+        if missing.is_empty() {
+            break;
+        }
+        let taken = fonts.with_face_data(id, |data, index| {
+            let face = ttf_parser::Face::parse(data, index).ok()?;
+            let had: Vec<char> = missing.iter().copied().filter(|c| has(&face, *c)).collect();
+            // One that cannot be embedded is of no use.
+            if had.is_empty() || Font::new(data.to_vec().into(), index).is_none() {
+                return None;
+            }
+            Some((had, (data.to_vec(), index)))
+        });
+        if let Some((had, data)) = taken.flatten() {
+            missing.retain(|c| !had.contains(c));
+            found.push(data);
+        }
+    }
+    found
+}
+
 /// A tab as spaces, and no control characters: a font has nothing to draw for them.
 fn printable(line: &str) -> String {
     line.replace('\t', "    ")
@@ -188,7 +315,7 @@ fn linked(line: &str) -> String {
 
 /// The blocks as the window shows them, cut into lines. Inline Markdown goes as plain
 /// text.
-fn layout(blocks: &[Block], faces: &[Typeface; 3]) -> Vec<Line> {
+fn layout(blocks: &[Block], faces: &[Faces; 3]) -> Vec<Line> {
     let mut lines = Vec::new();
     for block in blocks {
         let mut gap = GAP;
@@ -262,7 +389,8 @@ fn paginate(lines: &[Line]) -> Vec<Vec<(f32, &Line)>> {
 }
 
 /// The PDF of an answer cut into `blocks`; `title` goes in the document's properties.
-pub fn render(blocks: &[Block], title: &str) -> Result<Vec<u8>, String> {
+/// With it, what to tell the person if some characters could not be written.
+pub fn render(blocks: &[Block], title: &str) -> Result<(Vec<u8>, Option<String>), String> {
     let mut fonts = Database::new();
     fonts.load_system_fonts();
     render_with(&fonts, blocks, title)
@@ -277,7 +405,11 @@ pub fn guarded(work: impl FnOnce() -> Result<(), String>) -> Result<(), String> 
     })
 }
 
-fn render_with(fonts: &Database, blocks: &[Block], title: &str) -> Result<Vec<u8>, String> {
+fn render_with(
+    fonts: &Database,
+    blocks: &[Block],
+    title: &str,
+) -> Result<(Vec<u8>, Option<String>), String> {
     let no_font = || tr("No font was found on this PC to write the PDF.");
     let data = [
         face_data(fonts, &SANS, Family::SansSerif, Weight::NORMAL),
@@ -287,11 +419,31 @@ fn render_with(fonts: &Database, blocks: &[Block], title: &str) -> Result<Vec<u8
     let [Some(body), Some(bold), Some(code)] = &data else {
         return Err(no_font());
     };
-    let faces = [
+    let own = [
         Typeface::new(body).ok_or_else(no_font)?,
         Typeface::new(bold).ok_or_else(no_font)?,
         Typeface::new(code).ok_or_else(no_font)?,
     ];
+    let mut missing: BTreeSet<char> = (blocks.iter())
+        .flat_map(|block| match block {
+            Block::Heading { text, .. } | Block::Text(text) | Block::Code { text, .. } => {
+                text.chars()
+            }
+        })
+        .filter(|c| !c.is_control() && !unseen(*c))
+        .filter(|c| !own.iter().all(|face| has(&face.metrics, *c)))
+        .collect();
+    let spare = spare_data(fonts, &mut missing);
+    let spare: Vec<Typeface> = spare.iter().filter_map(Typeface::new).collect();
+    let faces = own.map(|own| Faces { own, spare: &spare });
+    let lost = (!missing.is_empty()).then(|| {
+        let mut named: Vec<String> = missing.iter().take(NAMED).map(char::to_string).collect();
+        if missing.len() > NAMED {
+            named.push("…".into());
+        }
+        let why = tr("The PDF was saved, but no font of this PC has these characters: {}");
+        fill(&why, &[&named.join(" ")])
+    });
     let lines = layout(blocks, &faces);
     let size = PageSettings::from_wh(PAGE_WIDTH, PAGE_HEIGHT).expect("A4 is a page size");
     let mut document = Document::new();
@@ -307,20 +459,25 @@ fn render_with(fonts: &Database, blocks: &[Block], title: &str) -> Result<Vec<u8
             let face = &faces[line.style as usize];
             let text = line.text.trim_start();
             let indent = &line.text[..line.text.len() - text.len()];
-            surface.draw_text(
-                Point::from_xy(MARGIN + face.width(indent, line.size), baseline),
-                face.font.clone(),
-                line.size,
-                text,
-                false,
-                TextDirection::Auto,
-            );
+            let mut x = MARGIN + face.width(indent, line.size);
+            for (typeface, run) in face.runs(text) {
+                surface.draw_text(
+                    Point::from_xy(x, baseline),
+                    typeface.font.clone(),
+                    line.size,
+                    run,
+                    false,
+                    TextDirection::Auto,
+                );
+                x += typeface.width(run, line.size);
+            }
         }
         surface.finish();
         page.finish();
     }
     document
         .finish()
+        .map(|bytes| (bytes, lost))
         .map_err(|_| tr("The PDF could not be made with the fonts of this PC."))
 }
 
@@ -399,7 +556,8 @@ mod tests {
     fn the_pdf_holds_the_text_of_the_answer() {
         let answer = "# Informe anual\n\nEl **año** que viene será más largo.\n\n\
                       - uno\n- dos\n\n```rust\nfn main() {\n\tprintln!();\n}\n```";
-        let bytes = render(&blocks(answer), "chat").unwrap();
+        let (bytes, lost) = render(&blocks(answer), "chat").unwrap();
+        assert_eq!(lost, None);
         assert!(bytes.starts_with(b"%PDF-"));
         let (text, pages) = read_back(&bytes);
         assert_eq!(pages, 1);
@@ -424,7 +582,7 @@ mod tests {
             .map(|n| format!("Paragraph number {n}."))
             .collect::<Vec<_>>()
             .join("\n\n");
-        let (text, pages) = read_back(&render(&blocks(&answer), "chat").unwrap());
+        let (text, pages) = read_back(&render(&blocks(&answer), "chat").unwrap().0);
         assert!(pages > 2, "{pages}");
         assert!(letters(&text).contains(&letters("Paragraph number 149.")));
     }
@@ -433,7 +591,7 @@ mod tests {
     fn a_long_line_of_code_is_wrapped_not_cut() {
         let line = format!("let x = \"{}END\";", "abcdefghij".repeat(40));
         let answer = format!("```\n{line}\n```");
-        let bytes = render(&blocks(&answer), "chat").unwrap();
+        let (bytes, _) = render(&blocks(&answer), "chat").unwrap();
         let (text, _) = read_back(&bytes);
         assert!(letters(&text).contains(&letters(&line)), "{text:?}");
         assert!(drawn_lines(&bytes) > 3);
@@ -442,7 +600,7 @@ mod tests {
     #[test]
     fn a_long_paragraph_is_wrapped_by_words() {
         let paragraph = "palabra ".repeat(100);
-        let bytes = render(&blocks(&paragraph), "chat").unwrap();
+        let (bytes, _) = render(&blocks(&paragraph), "chat").unwrap();
         let (text, _) = read_back(&bytes);
         assert_eq!(text.matches("palabra").count(), 100, "{text:?}");
         assert!(drawn_lines(&bytes) > 3);
@@ -450,8 +608,55 @@ mod tests {
 
     #[test]
     fn a_character_no_font_has_does_not_stop_the_pdf() {
-        let (text, _) = read_back(&render(&blocks("Hola 🙂 \u{10ffff} adiós"), "chat").unwrap());
+        let (bytes, lost) = render(&blocks("Hola 🙂 \u{10ffff} adiós"), "chat").unwrap();
+        let (text, _) = read_back(&bytes);
         assert!(text.contains("Hola") && text.contains("adiós"), "{text:?}");
+        let lost = lost.expect("it is said");
+        assert!(lost.contains('\u{10ffff}') && !lost.contains('H'), "{lost}");
+    }
+
+    #[test]
+    fn a_line_goes_the_way_of_its_first_letter() {
+        assert!(right_to_left("1. مرحبا 👋 بالعالم"));
+        assert!(right_to_left("// שלום world"));
+        assert!(!right_to_left("Hola مرحبا"));
+        assert!(!right_to_left("👋 123"));
+    }
+
+    #[test]
+    fn the_stretches_of_a_line_from_right_to_left_are_turned_round() {
+        let mut fonts = Database::new();
+        fonts.load_system_fonts();
+        let data = face_data(&fonts, &SANS, Family::SansSerif, Weight::NORMAL).unwrap();
+        let mut missing = BTreeSet::from(['你', 'م']);
+        let spare = spare_data(&fonts, &mut missing);
+        let spare: Vec<Typeface> = spare.iter().filter_map(Typeface::new).collect();
+        let own = Typeface::new(&data).unwrap();
+        let faces = Faces { own, spare: &spare };
+        let said =
+            |text| -> Vec<&str> { faces.runs(text).into_iter().map(|(_, run)| run).collect() };
+        assert_eq!(said("hola").concat(), "hola");
+        // Without a font for both on this PC there is nothing to turn round.
+        if missing.is_empty() {
+            assert_eq!(said("hola 你 a"), ["hola ", "你 ", "a"]);
+            assert_eq!(said("م 你 م"), ["م", "你 ", "م "]);
+        }
+    }
+
+    #[test]
+    fn what_the_font_lacks_is_written_with_another_or_said() {
+        let mut fonts = Database::new();
+        fonts.load_system_fonts();
+        let mut missing = BTreeSet::from(['你', '好']);
+        spare_data(&fonts, &mut missing);
+        let (bytes, lost) = render(&blocks("Hola 你好 adiós"), "chat").unwrap();
+        let (text, _) = read_back(&bytes);
+        assert_eq!(lost.is_none(), missing.is_empty(), "{lost:?}");
+        assert_eq!(
+            letters(&text).contains("Hola你好adiós"),
+            missing.is_empty(),
+            "{text:?}"
+        );
     }
 
     #[test]

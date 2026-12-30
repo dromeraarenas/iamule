@@ -2406,8 +2406,10 @@ fn run(
             let failed = failed.clone();
             std::thread::spawn(move || {
                 let made = pdf::guarded(|| {
-                    let bytes = pdf::render(&markdown::blocks(&text), &title)?;
-                    export::write(&path, bytes)
+                    let (bytes, lost) = pdf::render(&markdown::blocks(&text), &title)?;
+                    export::write(&path, bytes)?;
+                    // Saved, but not whole: it is said in the same place.
+                    lost.map_or(Ok(()), Err)
                 });
                 if let Err(why) = made {
                     let _ = failed.send(FromApi::PdfFailed(why));

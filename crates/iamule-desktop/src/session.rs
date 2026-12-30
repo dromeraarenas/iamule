@@ -492,6 +492,9 @@ pub struct ChatSession {
     /// While the model loads: when to ask again, and since when the question waits.
     retry_at: Option<u64>,
     waiting_since: Option<u64>,
+    /// Since when nobody reads the images of the question, apart from the load: that
+    /// may have taken longer than the patience for this.
+    blind_since: Option<u64>,
     /// A node said it is changing models during this wait.
     changing_seen: bool,
     /// Whether the person lets the chat search the web now (the switch of Settings).
@@ -566,6 +569,7 @@ impl ChatSession {
             warming: false,
             retry_at: None,
             waiting_since: None,
+            blind_since: None,
             changing_seen: false,
             search: false,
             searches: 0,
@@ -1620,7 +1624,7 @@ impl ChatSession {
         let waits = self.warming || changing || not_yet;
         // A node that just started is not yet known to read images, but not for long.
         if blind && waits {
-            let since = *self.waiting_since.get_or_insert(now);
+            let since = *self.blind_since.get_or_insert(now);
             if now < since + NOBODY_PATIENCE {
                 self.retry_at = Some(now + RETRY_EVERY);
                 self.progress = tr("Waiting for a computer that can read images…");
@@ -1792,6 +1796,7 @@ impl ChatSession {
     fn stop_waiting(&mut self) {
         self.retry_at = None;
         self.waiting_since = None;
+        self.blind_since = None;
         self.changing_seen = false;
         self.preparing_since = None;
     }
@@ -2875,6 +2880,27 @@ mod tests {
         assert!(!session.file_notice().is_empty());
         let saved = store(&dir).load(session.open().id).unwrap();
         assert_eq!(saved.messages[0].attachments, [picture("cat.png", 1)]);
+    }
+
+    #[test]
+    fn a_new_photo_waits_for_its_reader_also_after_a_long_load() {
+        let (_dir, mut session) = session();
+        session.set_sight(Sight {
+            auto: true,
+            ..seeing()
+        });
+        session.set_warming(true);
+        session.attach(picture("cat.png", 1));
+        let (g, _) = session.send("what?", 1).unwrap();
+        session.on_event(g, Event::Failed(chat::STILL_LOADING.into()), 2);
+        let loaded = 2 + 2 * NOBODY_PATIENCE;
+        let (g, _) = session.due_retry(loaded).unwrap();
+        let why = "no connected node can read images right now";
+        session.on_event(g, Event::Failed(why.into()), loaded);
+        assert!(session.busy(), "it did not wait");
+        let (g, _) = session.due_retry(loaded + RETRY_EVERY).unwrap();
+        session.on_event(g, Event::Failed(why.into()), loaded + NOBODY_PATIENCE);
+        assert!(!session.busy());
     }
 
     #[test]

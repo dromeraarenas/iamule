@@ -198,13 +198,14 @@ impl Shelf {
         matches!(taken, Ok(Some(())))
     }
 
-    /// The right to read a file, waited for until `cancel` is set; without a
-    /// place for the lock the file is read without it.
-    fn turn(&self, cancel: &AtomicBool) -> Result<Option<File>> {
+    /// The right to read a file, waited for until `cancel` is set, or only asked for
+    /// if not `waits`; without a place for the lock the file is read without it.
+    fn turn(&self, cancel: &AtomicBool, waits: bool) -> Result<Option<File>> {
         let lock = self.own.as_deref().and_then(review_lock);
         loop {
             go_on(cancel)?;
             match lock.as_ref().map(File::try_lock) {
+                Some(Err(TryLockError::WouldBlock)) if !waits => return Ok(None),
                 Some(Err(TryLockError::WouldBlock)) => {
                     std::thread::sleep(Duration::from_millis(200));
                 }
@@ -309,7 +310,7 @@ pub(crate) fn find_on(
     cancel: &AtomicBool,
 ) -> Result<Option<PathBuf>> {
     shelf.walk(file, skip, |path, meta| {
-        match check(path, meta, file, shelf, cancel, |_| {}) {
+        match check(path, meta, file, shelf, cancel, true, |_| {}) {
             Ok(exact) => Ok(exact.then(|| path.to_path_buf())),
             Err(e) if e.is::<Stopped>() => Err(e),
             Err(e) => {
@@ -329,12 +330,13 @@ fn check(
     file: &ModelFile,
     shelf: &Shelf,
     cancel: &AtomicBool,
+    waits: bool,
     mut on_read: impl FnMut(u64),
 ) -> Result<bool> {
     if let Some(known) = known(path, meta, file, shelf) {
         return Ok(known);
     }
-    let _turn = shelf.turn(cancel)?;
+    let turn = shelf.turn(cancel, waits)?;
     // Whoever had the turn may have read this very file.
     if let Some(known) = known(path, meta, file, shelf) {
         return Ok(known);
@@ -364,7 +366,10 @@ fn check(
     }
     info!(path = %path.display(), size = file.size, sha256 = %hash,
         expected = %file.sha256, "rejected a local GGUF with a different hash");
-    shelf.reject(path, meta, &hash);
+    // Read out of turn, whoever has it may be writing the list.
+    if waits || turn.is_some() {
+        shelf.reject(path, meta, &hash);
+    }
     Ok(false)
 }
 
@@ -567,6 +572,10 @@ pub(crate) fn is_exact(path: &Path, file: &ModelFile) -> bool {
     exact_on(path, file, &Shelf::nowhere(), &AtomicBool::new(false)).unwrap_or(false)
 }
 
+/// A named file up to this size (Whisper, an `mmproj`) is read in seconds: it does not
+/// wait for the review of a model of tens of GB, which can take minutes.
+const OUT_OF_TURN: u64 = 1 << 30;
+
 /// [`is_exact`], counting what it reads on `shelf` and stopping once `cancel` is set.
 pub(crate) fn exact_on(
     path: &Path,
@@ -597,6 +606,7 @@ pub(crate) fn exact_on(
         file,
         shelf,
         cancel,
+        file.size > OUT_OF_TURN,
         crate::local_import::advance,
     )
 }
@@ -1064,7 +1074,7 @@ mod tests {
         let meta = fs::metadata(&path).unwrap();
         let cancel = AtomicBool::new(false);
         let mut blocks = 0;
-        let stopped = check(&path, &meta, &file, &shelf, &cancel, |_| {
+        let stopped = check(&path, &meta, &file, &shelf, &cancel, true, |_| {
             blocks += 1;
             cancel.store(true, Ordering::Relaxed);
         })
@@ -1089,6 +1099,30 @@ mod tests {
         let path = library.path().join("sha256-local");
         assert!(!exact_on(&path, &file, &shelf, &AtomicBool::new(false)).unwrap());
         assert_eq!(read_so_far(&shelf), file.size);
+    }
+
+    #[test]
+    fn a_small_file_does_not_wait_for_the_review_of_another() {
+        let (bytes, hash) = sample();
+        let (library, own) = (library_with(&bytes), tempfile::tempdir().unwrap());
+        let shelf = shelf(library.path(), own.path());
+        let path = library.path().join("sha256-local");
+        let lock = review_lock(own.path()).unwrap();
+        lock.lock().unwrap();
+        let (told, answer) = std::sync::mpsc::channel();
+        let (asked, file_hash) = (shelf.clone(), hash.clone());
+        let size = bytes.len() as u64;
+        std::thread::spawn(move || {
+            let file = ModelFile {
+                size,
+                ..declared(&[], &file_hash)
+            };
+            let _ = told.send(exact_on(&path, &file, &asked, &AtomicBool::new(false)).unwrap());
+        });
+        let answer = answer.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(answer, Ok(true), "it waited for the lock");
+        let largest = models::WHISPER_SMALL.iter().map(|file| file.size).max();
+        assert!(largest.unwrap() <= OUT_OF_TURN);
     }
 
     #[test]
