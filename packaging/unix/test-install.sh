@@ -330,9 +330,17 @@ sh "$archive/uninstall.sh" >/dev/null 2>&1
 check the_uninstaller_of_the_archive_finds_a_chosen_folder test ! -e "$custom"
 HOME="$saved_home"
 
-# With a person at the terminal, no options and Linux, the wizard of the program takes
-# over; a stand-in records what it is asked. `script` provides the terminal.
-if [ "$(uname -s)" = Linux ] && command -v script >/dev/null 2>&1; then
+# With a person at the terminal and no options, the wizard of the program takes over; a
+# stand-in records what it is asked. `script` provides the terminal, in its own words on
+# each system.
+at_terminal() { # command line
+    if [ "$(uname -s)" = Darwin ]; then
+        script -q /dev/null sh -c "$1" </dev/null >/dev/null 2>&1
+    else
+        script -qc "$1" /dev/null >/dev/null 2>&1
+    fi
+}
+if command -v script >/dev/null 2>&1; then
     asked="$work/asked"
     wizard="$work/wizard"
     mkdir -p "$wizard"
@@ -341,10 +349,26 @@ if [ "$(uname -s)" = Linux ] && command -v script >/dev/null 2>&1; then
     chmod +x "$wizard/iamule"
     HOME="$work/terminal"
     mkdir -p "$HOME"
-    script -qc "sh '$wizard/install.sh'" /dev/null >/dev/null 2>&1
-    check a_person_at_the_terminal_gets_the_wizard sh -c 'grep -qx "setup --installer $2/install.sh --program-dir $3" "$1"' _ "$asked" "$wizard" "$HOME/.local/share/iamule/bin"
+    case "$(uname -s)" in
+        Darwin) bin_in_home="$HOME/Library/Application Support/IAMule/bin" ;;
+        *) bin_in_home="$HOME/.local/share/iamule/bin" ;;
+    esac
+    at_terminal "sh '$wizard/install.sh'"
+    check a_person_at_the_terminal_gets_the_wizard sh -c 'grep -qx "setup --installer $2/install.sh --program-dir $3" "$1"' _ "$asked" "$wizard" "$bin_in_home"
     rm -f "$asked"
-    script -qc "sh '$wizard/install.sh' --models-dir '$work/m'" /dev/null >/dev/null 2>&1
+    # Already installed elsewhere: that folder is the one offered, to be updated there.
+    mkdir -p "$HOME/my iamule ñ" "$HOME/.local/bin"
+    cp "$wizard/iamule" "$HOME/my iamule ñ/iamule"
+    ln -s "$HOME/my iamule ñ/iamule" "$HOME/.local/bin/iamule"
+    # A build of one's own, without the uninstaller, is not an installation.
+    at_terminal "sh '$wizard/install.sh'"
+    check the_wizard_leaves_a_build_alone sh -c 'grep -qx "setup --installer $2/install.sh --program-dir $3" "$1"' _ "$asked" "$wizard" "$bin_in_home"
+    rm -f "$asked"
+    : > "$HOME/my iamule ñ/uninstall.sh"
+    at_terminal "sh '$wizard/install.sh'"
+    check the_wizard_is_offered_the_folder_iamule_is_in sh -c 'grep -qx "setup --installer $2/install.sh --program-dir $3" "$1"' _ "$asked" "$wizard" "$HOME/my iamule ñ"
+    rm -f "$asked" "$HOME/.local/bin/iamule"
+    at_terminal "sh '$wizard/install.sh' --models-dir '$work/m'"
     check with_options_there_is_no_wizard test ! -e "$asked"
     sh "$wizard/install.sh" </dev/null >/dev/null 2>&1
     check without_a_terminal_there_is_no_wizard test ! -e "$asked"

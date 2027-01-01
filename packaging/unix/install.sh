@@ -12,8 +12,9 @@
 #
 #   sh install.sh --check [--models-dir DIR] [--install-dir DIR]
 #
-# On Linux, with a person at the terminal and no options, it opens the program's wizard
-# (`iamule setup`), which asks for the folders and runs this script again with them.
+# With a person at the terminal and no options, it opens the program's wizard
+# (`iamule setup`), which asks for the folders (not when IAMule is already installed) and
+# runs this script again with them.
 #
 # With the app, the first installation that knows how makes it start on login, in the
 # background (XDG autostart; a LaunchAgent on macOS). A marker in the configuration says it
@@ -351,11 +352,12 @@ fi
 
 # A person at the terminal and nothing said: the wizard asks, then runs this script again
 # with the answers. It offers the folder IAMule is in now, if any.
-if [ "$options" -eq 0 ] && [ "$system" = Linux ] && [ -t 0 ] && [ -t 1 ]; then
+if [ "$options" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
     offered="$bin_dir"
     if [ -L "$HOME/.local/bin/iamule" ]; then
         target=$(readlink "$HOME/.local/bin/iamule")
-        if [ -x "$target" ]; then
+        # Only an installation, which has its uninstaller: not a build the link points to.
+        if [ -x "$target" ] && [ -f "$(dirname "$target")/uninstall.sh" ]; then
             offered=$(dirname "$target")
         fi
     fi

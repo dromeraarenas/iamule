@@ -6,6 +6,8 @@ import { Theme } from "theme.slint";
 component Choice inherits Rectangle {
     in property <string> label;
     in property <string> explanation;
+    in property <image> picture;
+    in property <length> picture-height;
     in property <bool> primary;
     callback clicked();
 
@@ -13,10 +15,20 @@ component Choice inherits Rectangle {
     background: Theme.surface;
     border-width: root.primary ? 2px : 1px;
     border-color: root.primary ? Theme.accent : Theme.border;
-    horizontal-stretch: 1;
     VerticalLayout {
         padding: Theme.space-l;
         spacing: Theme.space-m;
+        HorizontalLayout {
+            alignment: center;
+            Image {
+                // The shape of the drawings.
+                width: self.height * 470 / 210;
+                height: root.picture-height;
+                image-fit: fill;
+                source: root.picture;
+                accessible-role: none;
+            }
+        }
         Text {
             text: root.explanation;
             color: Theme.muted;
@@ -38,6 +50,10 @@ export component WelcomePage inherits Rectangle {
     // Whether the person set the box themself.
     in-out property <bool> touched;
     callback chosen(bool);
+    property <length> column: min(880px, root.width - 4 * Theme.space-xl);
+    property <length> card: (root.column - Theme.space-l) / 2;
+    // As wide as its card, unless the window is too low for that.
+    property <length> picture-height: min((root.card - 2 * Theme.space-l) * 210 / 470, root.height - 420px);
 
     background: Theme.background;
     // Takes the clicks, so none reaches what is underneath.
@@ -47,13 +63,14 @@ export component WelcomePage inherits Rectangle {
         HorizontalLayout {
             alignment: center;
             VerticalLayout {
-                width: 600px;
+                width: root.column;
                 spacing: Theme.space-l;
                 Text {
                     text: @tr("How do you want to use IAMule?");
                     color: Theme.text;
-                    font-size: Theme.font-title;
-                    font-weight: 700;
+                    font-family: Theme.font-display;
+                    font-size: Theme.font-greeting;
+                    font-weight: 600;
                     wrap: word-wrap;
                 }
                 Text {
@@ -65,6 +82,9 @@ export component WelcomePage inherits Rectangle {
                     spacing: Theme.space-l;
                     Choice {
                         label: "Internet";
+                        picture: @image-url("covers/use-internet.svg");
+                        picture-height: root.picture-height;
+                        width: root.card;
                         explanation: @tr("Connects to nodes all over the world. Other nodes will see your IP address and the app will try to open a port on your router. Whoever answers from the internet can read what you write.");
                         primary: true;
                         clicked => {
@@ -73,6 +93,9 @@ export component WelcomePage inherits Rectangle {
                     }
                     Choice {
                         label: @tr("Local only");
+                        picture: @image-url("covers/use-local.svg");
+                        picture-height: root.picture-height;
+                        width: root.card;
                         explanation: @tr("Only talks to the computers on your network. You will need a model downloaded here or on another computer of yours.");
                         clicked => {
                             root.chosen(false);

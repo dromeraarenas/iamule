@@ -1,0 +1,81 @@
+import { Theme } from "theme.slint";
+
+// What the home screen dresses itself with: the app says the time of the year and of the day.
+export global Cover {
+    // 0 spring, 1 summer, 2 autumn, 3 winter, 4 the nativity scene of Christmas.
+    in property <int> season: 3;
+    // 0 morning, 1 afternoon, 2 evening.
+    in property <int> moment;
+    out property <string> greeting: moment == 0 ? @tr("Good morning") : moment == 1 ? @tr("Good afternoon") : @tr("Good evening");
+    // Width over height of the drawings.
+    out property <float> ratio: 2.71;
+    // Drawings (SVG), so they are sharp at any size; only the one in use is read.
+    out property <image> dark: season == 0 ? @image-url("covers/spring-dark.svg")
+        : season == 1 ? @image-url("covers/summer-dark.svg")
+        : season == 2 ? @image-url("covers/autumn-dark.svg")
+        : season == 3 ? @image-url("covers/winter-dark.svg")
+        : @image-url("covers/nativity-dark.svg");
+    out property <image> light: season == 0 ? @image-url("covers/spring-light.svg")
+        : season == 1 ? @image-url("covers/summer-light.svg")
+        : season == 2 ? @image-url("covers/autumn-light.svg")
+        : season == 3 ? @image-url("covers/winter-light.svg")
+        : @image-url("covers/nativity-light.svg");
+}
+
+// The picture of an empty chat. Its foot fades into the background of the window.
+export component CoverImage inherits Rectangle {
+    clip: true;
+    // Whole, and cut by the box: cut by the image itself (`image-fit: cover`) it would be
+    // drawn at another size and stretched, with jagged edges.
+    Image {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        height: self.width / Cover.ratio;
+        image-fit: fill;
+        source: Theme.dark ? Cover.dark : Cover.light;
+        accessible-role: none;
+    }
+}
+
+// A suggestion of an empty chat.
+export component Chip inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+    height: 34px;
+    border-radius: self.height / 2;
+    background: touch.has-hover ? Theme.hover : Theme.surface;
+    border-width: focus.has-focus ? 2px : 1px;
+    border-color: focus.has-focus ? Theme.accent : Theme.border;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+    HorizontalLayout {
+        padding-left: Theme.space-l;
+        padding-right: Theme.space-l;
+        Text {
+            text: root.text;
+            color: Theme.text;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    focus := FocusScope {
+        width: 0px;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}

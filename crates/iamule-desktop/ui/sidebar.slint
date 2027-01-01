@@ -3,9 +3,8 @@ import { Theme } from "theme.slint";
 
 export enum Page { home, network, downloads, settings, about }
 
-// The label that appears beside a sidebar element while the pointer is over it; the user
-// places it (x: parent.width + 6px). It is drawn by whoever declares it, so the Sidebar
-// sits after the pages in the window to keep it on top.
+// The label that appears beside an element while the pointer is over it; the user places it
+// (x: parent.width + 6px).
 export component Hint inherits Rectangle {
     in property <string> text;
 
@@ -25,7 +24,8 @@ export component Hint inherits Rectangle {
     }
 }
 
-// One icon of the sidebar. It is a button for screen readers and for the tests.
+// One entry of the sidebar: its icon and its name. It is a
+// button for screen readers and for the tests.
 component NavButton inherits Rectangle {
     in property <image> icon;
     in property <string> label;
@@ -33,12 +33,12 @@ component NavButton inherits Rectangle {
     // A dot for something going on, told to screen readers too.
     in property <bool> badge;
     in property <string> badge-text;
+    in property <bool> primary;
     callback clicked();
 
-    width: 44px;
-    height: 44px;
+    height: 40px;
     border-radius: Theme.radius-m;
-    background: area.has-hover ? Theme.hover : transparent;
+    background: root.primary ? Theme.accent : area.has-hover || root.active ? Theme.hover : transparent;
     border-width: focus.has-focus ? 2px : 0px;
     border-color: Theme.accent;
     accessible-role: button;
@@ -56,22 +56,27 @@ component NavButton inherits Rectangle {
         background: Theme.accent;
     }
     Icon {
+        x: 11px;
         source: root.icon;
-        colorize: root.active ? Theme.accent : Theme.muted;
+        colorize: root.primary ? Theme.on-accent : root.active ? Theme.accent : Theme.muted;
         size: 22px;
     }
+    Text {
+        x: 44px;
+        width: parent.width - self.x - Theme.space-l;
+        text: root.label;
+        color: root.primary ? Theme.on-accent : Theme.text;
+        font-weight: root.primary ? 700 : 400;
+        overflow: elide;
+        accessible-role: none;
+    }
     if root.badge: Rectangle {
-        x: root.width - 14px;
-        y: 6px;
+        x: 30px;
+        y: 5px;
         width: 8px;
         height: 8px;
         border-radius: Theme.radius-s;
         background: Theme.accent;
-    }
-    if area.has-hover: Hint {
-        x: root.width + 6px;
-        y: (root.height - self.height) / 2;
-        text: root.label;
     }
     focus := FocusScope {
         key-pressed(event) => {
@@ -89,63 +94,90 @@ component NavButton inherits Rectangle {
     }
 }
 
+// The sidebar, the same on every screen. On Home the chats go between its head and its foot,
+// which their column leaves room for.
 export component Sidebar inherits Rectangle {
     in-out property <Page> page;
     // Something is downloading: the Downloads entry carries a dot.
     in property <bool> downloads-active;
     // A newer release or network version: the Settings entry carries a dot.
     in property <bool> update-waiting;
+    // What the head and the foot take, their margins included.
+    out property <length> head-height: head.preferred-height + 2 * Theme.space-nav;
+    out property <length> foot-height: foot.preferred-height + Theme.space-nav;
+    callback new-chat();
 
-    width: 56px;
-    background: Theme.sidebar;
-
-    VerticalLayout {
-        padding: Theme.space-s;
-        spacing: Theme.space-xs;
-        alignment: start;
-        NavButton {
-            icon: @image-url("icons/home.svg");
-            label: @tr("Home");
-            active: root.page == Page.home;
-            clicked => {
-                root.page = Page.home;
-            }
-        }
-        NavButton {
-            icon: @image-url("icons/network.svg");
-            label: @tr("Network");
-            active: root.page == Page.network;
-            clicked => {
-                root.page = Page.network;
-            }
-        }
-        NavButton {
-            icon: @image-url("icons/downloads.svg");
-            label: @tr("Downloads");
-            active: root.page == Page.downloads;
-            badge: root.downloads-active;
-            badge-text: @tr("A download is running");
-            clicked => {
-                root.page = Page.downloads;
-            }
-        }
-    }
+    width: 250px;
 
     VerticalLayout {
-        padding: Theme.space-s;
-        spacing: Theme.space-xs;
-        alignment: end;
-        NavButton {
-            icon: @image-url("icons/settings.svg");
-            label: @tr("Settings");
-            active: root.page == Page.settings;
-            badge: root.update-waiting;
-            badge-text: @tr("There is an update");
-            clicked => {
-                root.page = Page.settings;
+        padding: Theme.space-nav;
+        alignment: space-between;
+        // The mule, a new chat and the screens.
+        head := VerticalLayout {
+            spacing: Theme.space-xs;
+            Rectangle {
+                height: 40px;
+                Image {
+                    x: 4px;
+                    width: 36px;
+                    height: 36px;
+                    source: @image-url("covers/mule.svg");
+                    accessible-role: none;
+                }
+                Text {
+                    x: 50px;
+                    text: "IAMule";
+                    color: Theme.text;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                }
+            }
+            NavButton {
+                primary: true;
+                icon: @image-url("icons/plus.svg");
+                label: @tr("New chat");
+                clicked => {
+                    root.new-chat();
+                }
+            }
+            NavButton {
+                icon: @image-url("icons/home.svg");
+                label: @tr("Home");
+                active: root.page == Page.home;
+                clicked => {
+                    root.page = Page.home;
+                }
+            }
+            NavButton {
+                icon: @image-url("icons/network.svg");
+                label: @tr("Network");
+                active: root.page == Page.network;
+                clicked => {
+                    root.page = Page.network;
+                }
+            }
+            NavButton {
+                icon: @image-url("icons/downloads.svg");
+                label: @tr("Downloads");
+                active: root.page == Page.downloads;
+                badge: root.downloads-active;
+                badge-text: @tr("A download is running");
+                clicked => {
+                    root.page = Page.downloads;
+                }
+            }
+        }
+        foot := VerticalLayout {
+            NavButton {
+                icon: @image-url("icons/settings.svg");
+                label: @tr("Settings");
+                active: root.page == Page.settings;
+                badge: root.update-waiting;
+                badge-text: @tr("There is an update");
+                clicked => {
+                    root.page = Page.settings;
+                }
             }
         }
     }
 }
-
-

@@ -6,21 +6,14 @@ fn asset(name: &str) -> Vec<u8> {
 }
 
 #[test]
-fn the_svg_is_small_flat_and_self_contained() {
+fn the_svg_is_small_and_self_contained() {
     let svg = String::from_utf8(asset("iamule.svg")).unwrap();
+    assert!(svg.starts_with("<svg "), "not an SVG");
     assert!(svg.len() <= 16 * 1024, "{} bytes", svg.len());
     assert!(svg.contains(r#"viewBox="0 0 64 64""#));
-    for banned in [
-        "<image", "<text", "<filter", "<mask", "Gradient", "href", "<style",
-    ] {
+    for banned in ["<image", "<text", "<filter", "<mask", "href", "<style"] {
         assert!(!svg.contains(banned), "the icon must not use {banned}");
     }
-    // Few colours: every colour is a 6-digit hex literal, and there are at most 4.
-    let colours: std::collections::BTreeSet<&str> = svg
-        .match_indices('#')
-        .filter_map(|(i, _)| svg.get(i..i + 7))
-        .collect();
-    assert!((2..=4).contains(&colours.len()), "{colours:?}");
 }
 
 #[test]

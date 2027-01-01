@@ -165,25 +165,22 @@ fn the_window_opens_on_home_in_dark() {
 }
 
 #[test]
-fn hovering_a_sidebar_entry_shows_its_label_beside_the_bar() {
+fn the_sidebar_is_the_same_on_every_page() {
     let window = window();
-    let button = find(&window, "Descargas");
-    let (at, size) = (button.absolute_position(), button.size());
-    window
-        .window()
-        .dispatch_event(slint::platform::WindowEvent::PointerMoved {
-            position: slint::LogicalPosition::new(
-                at.x + size.width / 2.0,
-                at.y + size.height / 2.0,
-            ),
-        });
-    let labels: Vec<_> = ElementHandle::find_by_accessible_label(&window, "Descargas").collect();
-    assert_eq!(labels.len(), 2, "the button and its hint");
-    assert!(
-        labels
-            .iter()
-            .any(|label| label.absolute_position().x >= 56.0)
-    );
+    let place = || {
+        ["IAMule", "Nuevo chat", "Red", "Descargas", "Ajustes"].map(|label| {
+            // A page may have the same title as its entry, further right.
+            ElementHandle::find_by_accessible_label(&window, label)
+                .map(|entry| (entry.absolute_position(), entry.size()))
+                .find(|(at, _)| at.x < 250.0)
+        })
+    };
+    let home = place();
+    assert!(home.iter().all(Option::is_some), "{home:?}");
+    for page in [Page::Network, Page::Downloads, Page::Settings, Page::About] {
+        window.set_page(page);
+        assert_eq!(place(), home, "{page:?}");
+    }
 }
 
 #[test]
@@ -468,44 +465,94 @@ fn the_startup_page_lists_four_steps_and_offers_to_enter_only_with_a_problem() {
     assert_eq!(skips.get(), 1);
 }
 
+/// Four steps, with these marks; the note goes with the model, as the app does.
+fn startup_rows(marks: [StartupMark; 4], note: &str) -> slint::ModelRc<StartupRow> {
+    let labels = ["Arrancando", "Buscando nodos", "Cargando", "Calentando"];
+    let rows: Vec<StartupRow> = labels
+        .into_iter()
+        .zip(marks)
+        .enumerate()
+        .map(|(i, (label, mark))| StartupRow {
+            label: label.into(),
+            mark,
+            note: if i == 2 { note } else { "" }.into(),
+        })
+        .collect();
+    rows.as_slice().into()
+}
+
+/// The step under way is also the title: this is the one of the list, under it.
+fn startup_step(window: &AppWindow, label: &str) -> ElementHandle {
+    ElementHandle::find_by_accessible_label(window, label)
+        .last()
+        .unwrap_or_else(|| panic!("no step {label:?}"))
+}
+
 #[test]
 fn the_startup_steps_are_centred_and_stay_put_when_their_texts_change() {
+    use StartupMark::{Done, Pending, Running};
     let window = window();
-    let row = |label: &str, mark, note: &str| StartupRow {
-        label: label.into(),
-        mark,
-        note: note.into(),
-    };
-    let rows = |mark, note: &str| -> slint::ModelRc<StartupRow> {
-        [
-            row("Arrancando", StartupMark::Done, ""),
-            row("Cargando el modelo", mark, note),
-        ]
-        .as_slice()
-        .into()
-    };
-    window.set_startup_rows(rows(StartupMark::Pending, ""));
+    window.set_startup_rows(startup_rows([Done, Done, Pending, Pending], ""));
     window.set_startup_visible(true);
     for (width, height) in [(960, 600), (1920, 1040)] {
         window
             .window()
             .set_size(slint::PhysicalSize::new(width, height));
-        window.set_startup_rows(rows(StartupMark::Pending, ""));
-        let title = find(&window, "Preparando…").absolute_position();
-        let longest = find(&window, "Cargando el modelo");
-        let (at, size) = (longest.absolute_position(), longest.size());
-        // The label's box is its text's, not a column wider than what is seen.
-        assert!(size.width < 200.0, "{}", size.width);
-        // The title and the icons start the block; the longest label ends it.
-        let right = width as f32 - (at.x + size.width);
-        assert!((title.x - right).abs() <= 2.0, "{} and {right}", title.x);
-        let bottom = height as f32 - (at.y + size.height);
-        assert!((title.y - bottom).abs() <= 2.0, "{} and {bottom}", title.y);
-        window.set_startup_rows(rows(StartupMark::Running, "Una nota bastante larga"));
+        window.set_startup_rows(startup_rows([Done, Done, Pending, Pending], ""));
+        let first = startup_step(&window, "Arrancando").absolute_position();
+        let last = startup_step(&window, "Calentando");
+        let right = width as f32 - (last.absolute_position().x + last.size().width);
+        // The mark before the first label is all that sets them apart.
+        assert!(
+            first.x > right && first.x - right < 32.0,
+            "{} and {right}",
+            first.x
+        );
+        window.set_startup_rows(startup_rows([Done, Done, Running, Pending], "Una nota"));
+        window.set_startup_load("Qwen3 4B · 64 %".into());
         window.set_startup_problem("Está tardando".into());
-        assert_eq!(find(&window, "Preparando…").absolute_position(), title);
+        assert_eq!(
+            startup_step(&window, "Arrancando").absolute_position(),
+            first
+        );
+        // Everything fits under the road, even in the smallest window.
+        let enter = find(&window, "Entrar de todos modos");
+        let foot = enter.absolute_position().y + enter.size().height;
+        assert!(foot <= height as f32, "{foot} of {height}");
+        window.set_startup_load("".into());
         window.set_startup_problem("".into());
     }
+}
+
+#[test]
+fn the_startup_road_advances_with_the_steps() {
+    use StartupMark::{Done, Pending, Running, Skipped};
+    let window = window();
+    window.set_startup_visible(true);
+    let mut before = -1;
+    for (marks, fraction) in [
+        ([Running, Pending, Pending, Pending], 0.0),
+        ([Done, Running, Pending, Pending], 0.0),
+        ([Done, Done, Running, Pending], 0.0),
+        ([Done, Done, Running, Pending], 0.5),
+        ([Done, Done, Done, Running], 1.0),
+        ([Done, Done, Skipped, Skipped], 0.0),
+    ] {
+        window.set_startup_rows(startup_rows(marks, ""));
+        window.set_startup_fraction(fraction);
+        let value = find(&window, "Preparando…")
+            .accessible_value()
+            .expect("the road says how far it is");
+        let way: i32 = value
+            .parse()
+            .unwrap_or_else(|_| panic!("{value:?} is not a percentage"));
+        assert!(
+            way > before && way <= 100,
+            "{marks:?}: {way} after {before}"
+        );
+        before = way;
+    }
+    assert_eq!(before, 100);
 }
 
 #[test]
@@ -1380,6 +1427,30 @@ fn the_new_chat_button_and_a_chat_row_fire_their_callbacks() {
 }
 
 #[test]
+fn a_suggestion_of_the_empty_chat_writes_the_question_and_keeps_what_was_written() {
+    let window = window();
+    let attached = counter();
+    window.on_chat_attach({
+        let attached = attached.clone();
+        move || attached.set(attached.get() + 1)
+    });
+    let written = || find(&window, "Mensaje").accessible_value().unwrap();
+    click(&window, "Resumir un documento");
+    assert_eq!(attached.get(), 1);
+    assert_eq!(written(), "Resume este documento.");
+    click(&window, "Escribir un correo");
+    assert_eq!(written(), "Resume este documento.");
+}
+
+#[test]
+fn the_suggestions_leave_when_the_chat_has_messages() {
+    let (_dir, session) = session_answered();
+    let (window, _models) = home_shown(&session);
+    let chip = ElementHandle::find_by_accessible_label(&window, "Resumir un documento").next();
+    assert!(chip.is_none());
+}
+
+#[test]
 fn typing_a_message_and_sending_fires_chat_send_and_clears_the_input() {
     let (_dir, session) = session_answered();
     let (window, _models) = home_shown(&session);
@@ -1913,7 +1984,7 @@ fn a_new_chat_has_nothing_to_delete() {
     assert!(missing(&window, "Borrar chat: Chat nuevo"));
     find(
         &window,
-        "Escribe para empezar. El chat se guarda en este equipo, y quien responda puede leerlo.",
+        "El chat se guarda en este equipo, y quien responda puede leerlo.",
     );
 }
 

@@ -98,6 +98,10 @@ component Figure inherits Rectangle {
 // The home screen: the chats and the connected agents in a column, with the internet
 // switch, the computers and the credits below; the open chat, or the selected agent, in the middle.
 export component HomePage inherits Rectangle {
+    // The sidebar is drawn over the column, at its head and at its foot.
+    in property <length> head-height;
+    in property <length> foot-height;
+    in property <bool> web-search;
     in property <string> data-state;
     // The chats.
     in property <[ChatRow]> chats;
@@ -209,7 +213,10 @@ export component HomePage inherits Rectangle {
             width: 250px;
             background: Theme.surface;
             VerticalLayout {
-                padding: Theme.space-m;
+                padding-left: Theme.space-nav;
+                padding-right: Theme.space-nav;
+                padding-top: root.head-height + Theme.space-s;
+                padding-bottom: root.foot-height;
                 spacing: Theme.space-s;
                 if root.folder-hint: FolderHint {
                     picker-enabled: root.folder-picker-enabled;
@@ -218,25 +225,12 @@ export component HomePage inherits Rectangle {
                     }
                 }
                 HorizontalLayout {
-                    // Over the list, so that the hint of its button is not covered.
-                    z: 1;
-                    spacing: Theme.space-s;
+                    padding-left: Theme.space-s;
                     Text {
                         text: "Chats";
-                        color: Theme.text;
+                        color: Theme.muted;
+                        font-size: Theme.font-small;
                         font-weight: 700;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                    IconButton {
-                        label: @tr("New chat");
-                        tabbable: true;
-                        icon: @image-url("icons/plus.svg");
-                        hint-below: true;
-                        pressed => {
-                            root.selected-agent = "";
-                            root.chat-new();
-                        }
                     }
                 }
                 ScrollView {
@@ -335,10 +329,12 @@ export component HomePage inherits Rectangle {
                 HorizontalLayout {
                     // Over the list, so that the hint of its button is not covered.
                     z: 1;
+                    padding-left: Theme.space-s;
                     spacing: Theme.space-s;
                     Text {
                         text: @tr("Agents");
-                        color: Theme.text;
+                        color: Theme.muted;
+                        font-size: Theme.font-small;
                         font-weight: 700;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
@@ -429,6 +425,8 @@ export component HomePage inherits Rectangle {
                     background: Theme.border;
                 }
                 HorizontalLayout {
+                    padding-left: Theme.space-s;
+                    padding-right: Theme.space-s;
                     spacing: Theme.space-s;
                     VerticalLayout {
                         alignment: center;
@@ -442,7 +440,6 @@ export component HomePage inherits Rectangle {
                         horizontal-stretch: 1;
                         // Which of the two it is now, beside the switch, as in Settings.
                         text: root.internet ? "Internet" : @tr("Local network");
-                        horizontal-alignment: right;
                         color: Theme.text;
                         vertical-alignment: center;
                         accessible-role: none;
@@ -460,6 +457,7 @@ export component HomePage inherits Rectangle {
                 }
                 // Only with a limit on who receives the questions.
                 if OwnPcs.level-known && OwnPcs.level-index < 2: HorizontalLayout {
+                    padding-left: Theme.space-s;
                     spacing: Theme.space-s;
                     VerticalLayout {
                         alignment: center;
@@ -503,6 +501,7 @@ export component HomePage inherits Rectangle {
                     }
                 }
                 HorizontalLayout {
+                    padding-left: Theme.space-s;
                     spacing: Theme.space-l;
                     alignment: start;
                     if ChatModelState.computer-count > 0: Figure {
@@ -528,6 +527,7 @@ export component HomePage inherits Rectangle {
         Rectangle {
             horizontal-stretch: 1;
             if root.selected-agent == "": ChatPanel {
+                web-search: root.web-search;
                 messages: root.chat-messages;
                 transcript: root.chat-transcript;
                 busy: root.chat-busy;

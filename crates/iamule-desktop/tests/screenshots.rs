@@ -17,7 +17,7 @@ use iamule_desktop::session::ChatSession;
 use iamule_desktop::status::{LayerStatus, Memory, NetworkModel, NetworkState, NodeShare, Status};
 use iamule_desktop::view::{self, Duty, Now};
 use iamule_desktop::{
-    AppWindow, ChatModelState, ModelRow, NodeRow, OwnGroup, OwnPc, OwnPcs, Page, PeerRow,
+    AppWindow, ChatModelState, Cover, ModelRow, NodeRow, OwnGroup, OwnPc, OwnPcs, Page, PeerRow,
     SegmentRow, StartupMark, StartupRow, Theme,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
@@ -169,20 +169,35 @@ fn draw_the_window() {
             shot,
         );
     }
-    for (name, size) in [
-        ("inicio-1100x700", (1100, 700)),
-        ("inicio-1920x1040", (1920, 1040)),
-        ("inicio-minima-960x600", (960, 600)),
+    for (name, size, theme, step) in [
+        ("arranque-1-buscando", (1100, 700), "dark", 1),
+        ("arranque-2-cargando", (1100, 700), "dark", 2),
+        ("arranque-3-preparando-claro", (1100, 700), "light", 3),
+        ("arranque-1920x1040", (1920, 1040), "dark", 2),
+        ("arranque-960x600", (960, 600), "dark", 2),
     ] {
-        draw_startup(&screen, &Path::new(&dir).join(format!("{name}.png")), size);
+        let file = Path::new(&dir).join(format!("{name}.png"));
+        draw_startup(&screen, &file, size, theme, step);
     }
-    let window = AppWindow::new().unwrap();
-    iamule_desktop::i18n::select("es");
-    screen.set_size(slint::PhysicalSize::new(960, 600));
-    window.show().unwrap();
-    window.set_welcome(true);
-    let file = Path::new(&dir).join("primera-pantalla-960x600.png");
-    save(&screen, &window, &file, (960, 600));
+    for (name, size, theme) in [
+        ("primera-pantalla-960x600", (960, 600), "dark"),
+        ("primera-pantalla-1100x700", (1100, 700), "dark"),
+        ("primera-pantalla-claro", (1100, 700), "light"),
+        ("primera-pantalla-1920x1040", (1920, 1040), "dark"),
+    ] {
+        let window = AppWindow::new().unwrap();
+        iamule_desktop::i18n::select("es");
+        set_theme(&window, theme);
+        screen.set_size(slint::PhysicalSize::new(size.0, size.1));
+        window.show().unwrap();
+        window.set_welcome(true);
+        save(
+            &screen,
+            &window,
+            &Path::new(&dir).join(format!("{name}.png")),
+            size,
+        );
+    }
     // The code of an answer, at two widths, and after the window was wider.
     for (name, widths) in [
         ("codigo", [1100, 1100]),
@@ -262,6 +277,17 @@ fn draw_the_window() {
     ] {
         let file = Path::new(&dir).join(format!("{name}.png"));
         draw_network(&screen, &file, size, selected);
+    }
+    let covers = ["primavera", "verano", "otono", "invierno", "belen"];
+    for (season, name) in covers.iter().enumerate() {
+        for theme in ["dark", "light"] {
+            let file = Path::new(&dir).join(format!("portada-{name}-{theme}.png"));
+            draw_cover(&screen, &file, (1100, 700), season as i32, theme);
+        }
+    }
+    for size in [(960, 600), (1920, 1040)] {
+        let file = Path::new(&dir).join(format!("portada-{}.png", size.0));
+        draw_cover(&screen, &file, size, 4, "dark");
     }
     // Scaled screens: the icons must stay sharp. Last: the scale stays on the screen.
     for (percent, scale) in [(125, 1.25), (150, 1.5)] {
@@ -372,6 +398,31 @@ fn draw_downloads(screen: &Rc<MinimalSoftwareWindow>, file: &Path) {
     let downloads = serde_json::from_str(include_str!("fixtures/downloads.json")).unwrap();
     models.show_downloads(&window, Some(downloads));
     save(screen, &window, file, (1100, 700));
+}
+
+/// An empty chat with the cover of `season`.
+fn draw_cover(
+    screen: &Rc<MinimalSoftwareWindow>,
+    file: &Path,
+    size: (u32, u32),
+    season: i32,
+    theme: &str,
+) {
+    let window = AppWindow::new().unwrap();
+    iamule_desktop::i18n::select("es");
+    screen.set_size(slint::PhysicalSize::new(size.0, size.1));
+    set_theme(&window, theme);
+    window.set_page(Page::Home);
+    window.set_internet(true);
+    window.set_web_search(true);
+    let cover = window.global::<Cover>();
+    cover.set_season(season);
+    cover.set_moment(2 * i32::from(theme == "dark"));
+    let chat = window.global::<ChatModelState>();
+    chat.set_credits("1.234".into());
+    chat.set_images(true);
+    window.show().unwrap();
+    save(screen, &window, file, size);
 }
 
 /// Home with an empty chat at `scale`.
@@ -661,31 +712,51 @@ fn draw_network(screen: &Rc<MinimalSoftwareWindow>, file: &Path, size: (u32, u32
     save(screen, &window, file, size);
 }
 
-/// The startup screen half way: two steps done, one running with its note, one to do.
-fn draw_startup(screen: &Rc<MinimalSoftwareWindow>, file: &Path, size: (u32, u32)) {
+/// The startup screen with the steps before `step` done; the smallest one has a problem too.
+fn draw_startup(
+    screen: &Rc<MinimalSoftwareWindow>,
+    file: &Path,
+    size: (u32, u32),
+    theme: &str,
+    step: usize,
+) {
     let window = AppWindow::new().unwrap();
     iamule_desktop::i18n::select("es");
+    set_theme(&window, theme);
     screen.set_size(slint::PhysicalSize::new(size.0, size.1));
     window.show().unwrap();
-    let row = |label: &str, mark, note: &str| StartupRow {
-        label: label.into(),
-        mark,
-        note: note.into(),
-    };
-    window.set_startup_rows(
-        [
-            row("Arrancando", StartupMark::Done, ""),
-            row("Buscando nodos", StartupMark::Done, ""),
-            row(
-                "Cargando el modelo · Qwen3.5 9B",
-                StartupMark::Running,
-                "Se descarga en segundo plano: míralo en Descargas.",
-            ),
-            row("Preparándolo", StartupMark::Pending, ""),
-        ]
-        .as_slice()
-        .into(),
-    );
+    let labels = [
+        "Arrancando",
+        "Buscando nodos",
+        "Cargando el modelo",
+        "Preparándolo",
+    ];
+    let rows: Vec<StartupRow> = labels
+        .into_iter()
+        .enumerate()
+        .map(|(i, label)| StartupRow {
+            label: label.into(),
+            mark: match i.cmp(&step) {
+                std::cmp::Ordering::Less => StartupMark::Done,
+                std::cmp::Ordering::Equal => StartupMark::Running,
+                std::cmp::Ordering::Greater => StartupMark::Pending,
+            },
+            note: if i == 2 && step == 3 {
+                "Qwen3.5 9B"
+            } else {
+                ""
+            }
+            .into(),
+        })
+        .collect();
+    window.set_startup_rows(rows.as_slice().into());
+    if step == 2 {
+        window.set_startup_load("Qwen3.5 9B · 64 %, quedan unos 12 segundos".into());
+        window.set_startup_fraction(0.64);
+    }
+    if size.1 == 600 {
+        window.set_startup_problem("Está tardando más de lo habitual.".into());
+    }
     window.set_startup_visible(true);
     save(screen, &window, file, size);
 }

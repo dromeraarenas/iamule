@@ -27,6 +27,7 @@ pub mod preview;
 pub mod questions;
 pub mod scope;
 pub mod search;
+pub mod season;
 pub mod session;
 pub mod settings;
 pub mod startup;

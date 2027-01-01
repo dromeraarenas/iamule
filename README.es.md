@@ -62,7 +62,7 @@ Los archivos *experimentales* se compilan automáticamente pero aún no se han p
 
 **Arranque con el sistema.** Una vez instalado, IAMule arranca al iniciar sesión, en segundo plano (con su icono en la bandeja). Para quitarlo: en Windows, *Administrador de tareas → Aplicaciones de arranque → IAMule → Deshabilitar*; en Linux, borra `~/.config/autostart/iamule.desktop`; en macOS, borra `~/Library/LaunchAgents/org.iamule.app.plist`. Las actualizaciones no lo vuelven a activar.
 
-**Los instaladores.** `setup.exe` instala para tu usuario sin administrador; lo único que lo pide es su casilla marcada *Permitir que otros nodos se conecten*, que crea una regla en el cortafuegos de Windows para IAMule (si la deniegas, IAMule se instala igual). No está firmado, así que Windows avisará de «editor desconocido». Si lo ejecutas sobre una instalación, la actualiza donde está y solo ofrece la casilla del cortafuegos si la regla aún no existe. Desinstalar solo quita lo que IAMule puso en sus carpetas. En Linux el asistente solo aparece cuando ejecutas tú `sh install.sh` en una terminal y sin opciones; desde un script, o con `--models-dir CARPETA` / `--install-dir CARPETA`, no pregunta nada.
+**Los instaladores.** `setup.exe` instala para tu usuario sin administrador; lo único que lo pide es su casilla marcada *Permitir que otros nodos se conecten*, que crea una regla en el cortafuegos de Windows para IAMule (si la deniegas, IAMule se instala igual). No está firmado, así que Windows avisará de «editor desconocido». Si lo ejecutas sobre una instalación, la actualiza donde está y solo ofrece la casilla del cortafuegos si la regla aún no existe. Desinstalar solo quita lo que IAMule puso en sus carpetas. El asistente de la terminal (`install.cmd` del zip, `sh install.sh`) pregunta lo mismo y solo aparece cuando lo ejecutas tú en una terminal y sin opciones; desde un script, o en Linux con `--models-dir CARPETA` / `--install-dir CARPETA`, no pregunta nada.
 
 **Desinstalar:** en Windows, *Configuración → Aplicaciones → Aplicaciones instaladas → IAMule*; en Linux, `sh uninstall.sh` en la carpeta de instalación. Tus modelos y tu configuración se conservan salvo que añadas `-PurgeModels` / `--purge-models`.
 
@@ -83,7 +83,8 @@ Desde una terminal, el mismo nodo es `iamule`:
 
 ```bash
 iamule                      # arranca un nodo (pregunta antes de descargar nada)
-iamule status               # el modelo de la red, tus nodos vecinos y qué sirve cada uno
+iamule status               # el modelo de la red, tus nodos vecinos y qué sirve cada uno (--verbose: todos los detalles)
+iamule models               # los modelos de este PC (--all: todo el catálogo)
 iamule ask "¿Por qué el cielo es azul?"
 iamule --help               # todas las órdenes y opciones
 ```

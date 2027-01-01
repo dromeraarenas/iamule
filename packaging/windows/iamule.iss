@@ -43,9 +43,6 @@ SetupIconFile=..\..\assets\icon\iamule.ico
 ; Always dark, with the app's colours (theme.slint), as the app starts.
 WizardStyle=modern dark hidebevels includetitlebar
 WizardBackColor={#Background}
-WizardImageFile=..\..\assets\icon\png\iamule-128.png
-WizardImageStretch=no
-WizardImageBackColor={#Background}
 WizardSmallImageFile=..\..\assets\icon\png\iamule-64.png,..\..\assets\icon\png\iamule-128.png,..\..\assets\icon\png\iamule-256.png
 WizardSmallImageBackColor={#Background}
 Compression=lzma2
@@ -54,6 +51,36 @@ OutputBaseFilename=iamule-{#AppVersion}-windows-{#Arch}-setup
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
+
+[Messages]
+en.WelcomeLabel1=Hi, I am the IAMule mule
+es.WelcomeLabel1=Hola, soy la mula de IAMule
+en.WelcomeLabel2=I am going to install IAMule {#AppVersion} on your computer. It is quick and I do not touch your models.
+es.WelcomeLabel2=Voy a instalar IAMule {#AppVersion} en tu equipo. Tardo poco y no toco tus modelos.
+; The Spanish that comes with Inno is formal; the app is not.
+es.ClickNext=Pulsa Siguiente para continuar, o Cancelar para salir.
+es.WizardSelectDir=Carpeta del programa
+es.SelectDirDesc=¿Dónde instalo IAMule?
+es.SelectDirLabel3=IAMule se instalará en esta carpeta.
+es.SelectDirBrowseLabel=Pulsa Siguiente para continuar, o Examinar para elegir otra.
+en.WizardSelectTasks=Network
+es.WizardSelectTasks=Red
+en.SelectTasksDesc=Will you let other nodes connect?
+es.SelectTasksDesc=¿Dejas que otros nodos se conecten?
+en.SelectTasksLabel2=That way other computers can use what you share. You can change it later.
+es.SelectTasksLabel2=Así otros equipos podrán usar lo que compartas. Puedes cambiarlo más adelante.
+es.WizardReady=Resumen
+es.ReadyLabel1=Todo listo para instalar IAMule.
+es.ReadyLabel2a=Pulsa Instalar para empezar, o Atrás si quieres cambiar algo.
+es.ReadyLabel2b=Pulsa Instalar para empezar.
+es.InstallingLabel=Espera un momento mientras instalo IAMule.
+es.ClickFinish=Pulsa Finalizar para terminar.
+en.FinishedHeadingLabel=Done!
+es.FinishedHeadingLabel=¡Listo!
+en.FinishedLabelNoIcons=IAMule is installed.
+es.FinishedLabelNoIcons=IAMule ya está instalado.
+en.FinishedLabel=IAMule is installed.
+es.FinishedLabel=IAMule ya está instalado.
 
 [CustomMessages]
 en.ModelsTitle=Models folder
@@ -80,6 +107,14 @@ en.FullPath=Write the full path of a folder, for example D:\Models.
 es.FullPath=Escribe la ruta completa de una carpeta, por ejemplo D:\Modelos.
 en.Installing=Installing IAMule…
 es.Installing=Instalando IAMule…
+en.DoingStop=Closing IAMule
+es.DoingStop=Cerrando IAMule
+en.DoingCopy=Copying files
+es.DoingCopy=Copiando archivos
+en.DoingShortcuts=Creating the shortcuts
+es.DoingShortcuts=Creando los accesos directos
+en.DoingFirewall=Allowing other nodes in the firewall
+es.DoingFirewall=Dando paso a los otros nodos en el cortafuegos
 en.Failed=IAMule could not be installed:
 es.Failed=No se ha podido instalar IAMule:
 en.FailedHeading=IAMule was not installed
@@ -89,6 +124,7 @@ es.FailedLabel=Corrige lo que decía el mensaje y vuelve a ejecutar el instalado
 
 en.StepWelcome=Welcome
 es.StepWelcome=Bienvenida
+es.LaunchProgram=Abrir %1
 en.StepProgram=Program folder
 es.StepProgram=Carpeta del programa
 en.StepModels=Models folder
@@ -97,16 +133,8 @@ en.StepNetwork=Network
 es.StepNetwork=Red
 en.StepReady=Summary
 es.StepReady=Resumen
-en.StepPrepare=Preparing
-es.StepPrepare=Preparando
-en.StepStop=Closing IAMule
-es.StepStop=Cerrar IAMule
 en.StepCopy=Copying files
 es.StepCopy=Copiar archivos
-en.StepShortcuts=Shortcuts
-es.StepShortcuts=Accesos directos
-en.StepFirewall=Firewall rule
-es.StepFirewall=Regla del cortafuegos
 en.StepDone=Done
 es.StepDone=Listo
 
@@ -114,6 +142,8 @@ es.StepDone=Listo
 Name: "firewall"; Description: "{cm:FirewallTask}"; GroupDescription: "{cm:FirewallGroup}"
 
 [Files]
+; The mule of each page, drawn 1300 wide: twice its size on a screen at 100 %.
+Source: "images\*.png"; Flags: dontcopy
 ; Unpacked to a temporary folder, from which install.ps1 installs them.
 Source: "{#Payload}\iamule.exe"; DestDir: "{tmp}\payload"
 Source: "{#Payload}\iamule-app.exe"; DestDir: "{tmp}\payload"
@@ -142,34 +172,37 @@ const
   AccentColor = $FF8C4F;
   OkColor = $80DE4A;
   BadColor = $8571FB;
-  // The steps: the pages, then what installing does, then the end.
+  // The steps: the pages, installing, and the end.
   StepWelcome = 0;
   StepProgram = 1;
   StepModels = 2;
   StepNetwork = 3;
   StepReady = 4;
-  StepPrepare = 5;
-  StepStop = 6;
-  StepCopy = 7;
-  StepShortcuts = 8;
-  StepFirewall = 9;
-  StepDone = 10;
+  StepCopy = 5;
+  StepDone = 6;
 
   // The netsh lines of firewall.ps1: %1 is netsh, %2 the program.
   FirewallDelete = '%1 advfirewall firewall delete rule name=all program="%2"';
   FirewallAdd = '%1 advfirewall firewall add rule name="IAMule" dir=in action=allow program="%2" enable=yes profile=domain,private,public';
 
+  // The height a window can have without its frame, past the taskbar.
+  SM_CYFULLSCREEN = 17;
+
+function GetSystemMetrics(Index: Integer): Integer;
+  external 'GetSystemMetrics@user32.dll stdcall';
+
 var
   StepMarks, StepLabels: array[0..StepDone] of TNewStaticText;
   // Which steps this run has, decided before installing changes what it depends on.
   StepShown: array[0..StepDone] of Boolean;
-  CurrentStep, FailedStep: Integer;
+  FailedStep: Integer;
+  // The mule over the pages, and the drawing it shows.
+  Picture: TBitmapImage;
+  PictureName: String;
   ModelsPage: TInputDirWizardPage;
   FreeLabel: TNewStaticText;
   OfferedModels: String;
   Failed: Boolean;
-  // Inno fills the tasks only on the way to their page: until then none reads as ticked.
-  TasksSeen: Boolean;
 
 // The folder of the IAMule already installed, or '' if there is none.
 function InstalledDir(): String;
@@ -254,7 +287,16 @@ begin
   StepShown[StepProgram] := not Updating();
   StepShown[StepModels] := StepShown[StepProgram];
   StepShown[StepNetwork] := AsksFirewall();
-  StepShown[StepFirewall] := AsksFirewall() and (not TasksSeen or WizardIsTaskSelected('firewall'));
+end;
+
+// Shows one of the drawings of images\ over the pages.
+procedure ShowPicture(Name: String);
+begin
+  if Name = PictureName then
+    Exit;
+  PictureName := Name;
+  ExtractTemporaryFile(Name + '.png');
+  Picture.PngImage.LoadFromFile(ExpandConstant('{tmp}\') + Name + '.png');
 end;
 
 // Draws the list with `Step` under way: done before it, pending after.
@@ -263,7 +305,6 @@ var
   I, MarkColor, LabelColor: Integer;
   Mark: String;
 begin
-  CurrentStep := Step;
   for I := 0 to StepDone do
   begin
     Mark := #$25CB;
@@ -297,6 +338,13 @@ begin
     else
       StepLabels[I].Font.Style := [];
   end;
+  case Step of
+    StepWelcome: ShowPicture('hello');
+    StepProgram, StepModels: ShowPicture('home');
+    StepNetwork: ShowPicture('net');
+    StepReady, StepCopy: ShowPicture('load');
+    StepDone: ShowPicture('done');
+  end;
   WizardForm.Refresh();
 end;
 
@@ -313,11 +361,26 @@ begin
   Result.Height := ScaleY(18);
 end;
 
-// The window grows to the left of the pages by the width of the list.
+// The first and the last page, without the picture Inno puts at their left.
+procedure WidenPage(Inno: TBitmapImage; Labels: array of TNewStaticText);
+var
+  I, Shift: Integer;
+begin
+  Inno.Visible := False;
+  for I := 0 to GetArrayLength(Labels) - 1 do
+  begin
+    Shift := Labels[I].Left - ScaleX(28);
+    Labels[I].Left := Labels[I].Left - Shift;
+    Labels[I].Width := Labels[I].Width + Shift;
+  end;
+end;
+
+// The window grows to the left of the pages by the width of the list, and up by the height
+// of the picture.
 procedure AddSidebar();
 var
   Side: TPanel;
-  I, Width, Top: Integer;
+  I, Width, High, Top: Integer;
   Names: array[0..StepDone] of String;
 begin
   Width := ScaleX(190);
@@ -328,6 +391,29 @@ begin
   WizardForm.OuterNotebook.Width := WizardForm.OuterNotebook.Width - Width;
   WizardForm.Bevel.Left := Width;
   WizardForm.Bevel.Width := WizardForm.Bevel.Width - Width;
+
+  High := (WizardForm.ClientWidth - Width) * 420 div 1300;
+  // On a small screen, or one scaled a lot, the buttons come before the picture.
+  if WizardForm.ClientHeight + High - ScaleY(90) > GetSystemMetrics(SM_CYFULLSCREEN) then
+    High := 0;
+  // The pages have room to spare: the window grows by less than the picture.
+  if High > 0 then
+  begin
+    WizardForm.ClientHeight := WizardForm.ClientHeight + High - ScaleY(90);
+    WizardForm.Top := WizardForm.Top - (High - ScaleY(90)) div 2;
+  end;
+  WizardForm.OuterNotebook.Top := High;
+  WizardForm.OuterNotebook.Height := WizardForm.OuterNotebook.Height - High;
+  Picture := TBitmapImage.Create(WizardForm);
+  Picture.Parent := WizardForm;
+  Picture.Stretch := True;
+  Picture.SetBounds(Width, 0, WizardForm.ClientWidth - Width, High);
+  Picture.Anchors := [akLeft, akTop, akRight];
+  WizardForm.WizardSmallBitmapImage.Visible := False;
+  WidenPage(WizardForm.WizardBitmapImage, [WizardForm.WelcomeLabel1, WizardForm.WelcomeLabel2]);
+  WidenPage(WizardForm.WizardBitmapImage2, [WizardForm.FinishedHeadingLabel, WizardForm.FinishedLabel]);
+  WizardForm.RunList.Width := WizardForm.RunList.Width + WizardForm.RunList.Left - ScaleX(28);
+  WizardForm.RunList.Left := ScaleX(28);
 
   Side := TPanel.Create(WizardForm);
   Side.Parent := WizardForm;
@@ -343,11 +429,7 @@ begin
   Names[StepModels] := 'StepModels';
   Names[StepNetwork] := 'StepNetwork';
   Names[StepReady] := 'StepReady';
-  Names[StepPrepare] := 'StepPrepare';
-  Names[StepStop] := 'StepStop';
   Names[StepCopy] := 'StepCopy';
-  Names[StepShortcuts] := 'StepShortcuts';
-  Names[StepFirewall] := 'StepFirewall';
   Names[StepDone] := 'StepDone';
   Top := ScaleY(24);
   for I := 0 to StepDone do
@@ -409,11 +491,12 @@ end;
 procedure FollowStep(const S: String; const Error, FirstLine: Boolean);
 begin
   if S = '##step stop' then
-    ShowStep(StepStop)
+    WizardForm.FilenameLabel.Caption := CustomMessage('DoingStop')
   else if S = '##step copy' then
-    ShowStep(StepCopy)
+    WizardForm.FilenameLabel.Caption := CustomMessage('DoingCopy')
   else if S = '##step shortcuts' then
-    ShowStep(StepShortcuts);
+    WizardForm.FilenameLabel.Caption := CustomMessage('DoingShortcuts');
+  WizardForm.Refresh();
 end;
 
 // Runs install.ps1 with these parameters; False if it did not end well.
@@ -549,8 +632,7 @@ begin
       Parameters := Parameters + ' -ModelsDir ' + Quoted(ModelsFolder());
   end;
   PlanSteps();
-  // What install.ps1 checks before its first step is still preparing.
-  ShowStep(StepPrepare);
+  ShowStep(StepCopy);
   Failed := not RunInstaller(ExpandConstant('{tmp}\payload\install.ps1'), Parameters + ' -Steps', Code);
   if Failed then
   begin
@@ -559,15 +641,15 @@ begin
       SetArrayLength(Outcome, 1);
       Outcome[0] := 'install.ps1: ' + IntToStr(Code);
     end;
-    FailedStep := CurrentStep;
-    ShowStep(CurrentStep);
+    FailedStep := StepCopy;
+    ShowStep(StepCopy);
     SuppressibleMsgBox(CustomMessage('Failed') + #13#10#13#10 + Outcome[0], mbCriticalError, MB_OK, IDOK);
   end
-  else if StepShown[StepFirewall] then
+  else if AddsFirewall() then
   begin
-    ShowStep(StepFirewall);
+    WizardForm.FilenameLabel.Caption := CustomMessage('DoingFirewall');
     if not AddFirewallRules() then
-      FailedStep := StepFirewall;
+      FailedStep := StepNetwork;
   end;
 end;
 
@@ -578,8 +660,6 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if (CurPageID = wpSelectTasks) or (CurPageID = wpReady) then
-    TasksSeen := True;
   if CurPageID <> wpFinished then
     PlanSteps();
   if CurPageID = wpWelcome then
@@ -594,7 +674,7 @@ begin
     ShowStep(StepReady)
   // Unpacking the files, which can take a while.
   else if (CurPageID = wpPreparing) or (CurPageID = wpInstalling) then
-    ShowStep(StepPrepare)
+    ShowStep(StepCopy)
   // A failure stays marked where it happened.
   else if (CurPageID = wpFinished) and not Failed then
     ShowStep(StepDone);

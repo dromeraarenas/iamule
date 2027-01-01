@@ -31,6 +31,16 @@ pub struct ModelsArgs {
     /// Keep using the IAMule models already in DIR, unless a folder was chosen before.
     #[arg(long, value_name = "DIR", conflicts_with_all = ["dir", "purge"])]
     adopt: Option<PathBuf>,
+    /// On a terminal, list every model, not only those on this PC.
+    #[arg(long, conflicts_with_all = ["dir", "purge", "adopt"])]
+    pub all: bool,
+}
+
+impl ModelsArgs {
+    /// Whether the command only lists the models.
+    pub fn is_listing(&self) -> bool {
+        !self.dir && !self.purge && self.adopt.is_none()
+    }
 }
 
 /// Free bytes on the disk that will hold `dir`, even if the folder is not created yet.

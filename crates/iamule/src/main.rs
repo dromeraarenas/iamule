@@ -61,12 +61,11 @@ mod remembered;
 mod remote;
 mod review;
 mod router;
+mod screens;
 mod selftest;
-// The wizard of `install.sh`; also built by the tests on Windows, where they are run.
-#[cfg(any(unix, test))]
-#[cfg_attr(windows, allow(dead_code))]
 mod setup;
 mod store;
+mod term;
 #[cfg(test)]
 mod testserver;
 mod tools;
@@ -154,7 +153,7 @@ enum Command {
     /// Measure this machine against the network and write a report to send back.
     Test(selftest::TestArgs),
     /// Show the peers of the node running on this machine and what they serve.
-    Status,
+    Status(StatusArgs),
     /// List the models and the folder they are kept in.
     Models(library::ModelsArgs),
     /// Download what this PC needs to serve and ask a model (the global --model-id).
@@ -167,8 +166,8 @@ enum Command {
     Plan(plan::PlanArgs),
     /// Update IAMule to the latest release: download it from GitHub, check its signature and install it.
     Update(update::UpdateArgs),
-    /// The wizard that asks for the folders and runs the installer (`install.sh`).
-    #[cfg(unix)]
+    /// The wizard that asks for the folders and runs the installer (`install.sh` or
+    /// `install.ps1`).
     #[command(hide = true)]
     Setup(setup::SetupArgs),
     /// Pin every piece of a model file by SHA-256 and print the manifest as JSON.
@@ -192,6 +191,13 @@ enum Command {
     /// Read a picture, a recording or a video for the desktop app, as JSON lines.
     #[command(hide = true)]
     ReadMedia(read_media::ReadMediaArgs),
+}
+
+#[derive(Args)]
+struct StatusArgs {
+    /// On a terminal, show every detail instead of the summary.
+    #[arg(long)]
+    verbose: bool,
 }
 
 /// Port a node listens on unless told otherwise, so its address is stable.
@@ -579,12 +585,15 @@ async fn main() -> Result<()> {
     }
     // Commands that print an answer keep the log out of the way.
     let default_filter = match cli.command {
+        // A person is told in their words what the warnings of a question say.
+        Some(Command::Ask(ref args)) if args.screen().is_some() => "error",
         Some(
             Command::Ask(_)
             | Command::Api(_)
             | Command::Ui(_)
             | Command::Test(_)
-            | Command::Status
+            | Command::Status(_)
+            | Command::Setup(_)
             | Command::Models(_)
             | Command::Download
             | Command::CudaLibs(_)
@@ -594,6 +603,8 @@ async fn main() -> Result<()> {
         ) => "warn,quinn_udp=error,libp2p_kad=error",
         _ => "info,libp2p_mdns=warn,libp2p_swarm=warn,quinn_udp=error,libp2p_kad=error",
     };
+    // A Windows console shows the colours of the log only once asked to.
+    let _ = term::stderr();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| default_filter.into()),
@@ -654,6 +665,9 @@ async fn main() -> Result<()> {
 
     match cli.command {
         None => {
+            if let Some(term) = term::stdout() {
+                print!("{}", screens::home(term, cli.model_id));
+            }
             let args = ServeArgs {
                 model_id: cli.model_id,
                 ..ServeArgs::default()
@@ -716,19 +730,31 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Some(Command::Status) => {
-            print!("{}", library::current_folder_line());
-            print!("{}", peers::read_status(&cli.net.status_file()?)?);
+        Some(Command::Status(args)) => {
+            let status_file = cli.net.status_file()?;
+            match term::stdout().filter(|_| !args.verbose) {
+                Some(term) => screens::print_status(term, &status_file),
+                None => {
+                    print!("{}", library::current_folder_line());
+                    print!("{}", peers::read_status(&status_file)?);
+                }
+            }
             Ok(())
         }
-        Some(Command::Models(args)) => library::run(args, cli.net.yes),
+        Some(Command::Models(args)) => match term::stdout().filter(|_| args.is_listing()) {
+            Some(term) => {
+                let status_file = cli.net.status_file().ok();
+                screens::print_models(term, args.all, status_file.as_deref());
+                Ok(())
+            }
+            None => library::run(args, cli.net.yes),
+        },
         Some(Command::Download) => library::download(cli.model_id, cli.net.yes),
         Some(Command::CudaLibs(args)) => cuda_offer::run(args),
         Some(Command::ReadMedia(args)) => read_media::run(args),
         Some(Command::Bench(args)) => bench::run(args, cli.model_id, cli.net.yes).await,
         Some(Command::Plan(args)) => plan::run(args),
         Some(Command::Update(args)) => update::run(args, cli.net.yes),
-        #[cfg(unix)]
         Some(Command::Setup(args)) => tokio::task::spawn_blocking(move || setup::run(args)).await?,
         Some(Command::Manifest(args)) => manifest::run(args, cli.model_id.unwrap_or_default()),
         Some(Command::Seed(args)) => store::seed(args, cli.model_id.unwrap_or_default()),
@@ -1061,12 +1087,19 @@ async fn fixed_auto(
     let (name, shown) = (manifest.model.clone(), dir.display().to_string());
     let ok = tokio::task::spawn_blocking(move || {
         may_download(wanted, assume_yes, |bytes| {
-            eprintln!(
-                "IAMule will download up to {} of {name} into {shown}, \
-                 as the pieces this node chooses to serve.",
-                models::human(bytes)
-            );
-            models::confirm("Download now? [Y/n] ")
+            let size = models::human(bytes);
+            if term::spanish() {
+                eprintln!(
+                    "IAMule descargará hasta {size} de {name} en {shown}: \
+                     los trozos que este equipo elija servir."
+                );
+            } else {
+                eprintln!(
+                    "IAMule will download up to {size} of {name} into {shown}, \
+                     as the pieces this node chooses to serve."
+                );
+            }
+            models::confirm_download()
         })
     })
     .await??;
@@ -1216,16 +1249,22 @@ async fn ladder_auto(
         .map(|f| f.size)
         .sum();
     let shown = models::default_dir().display().to_string();
-    let ok = !missing
-        || assume_yes
-        || tokio::task::spawn_blocking(move || {
-            eprintln!(
-                "IAMule may download up to {} of {} into {shown}, as the pieces this node \
-                 chooses to serve of the model the network can afford.",
-                models::human(size.saturating_sub(stored)),
-                ladder.names()
-            );
-            models::confirm("Download now? [Y/n] ")
+    let ok =
+        !missing || assume_yes || tokio::task::spawn_blocking(move || {
+            let size = models::human(size.saturating_sub(stored));
+            let names = ladder.names();
+            if term::spanish() {
+                eprintln!(
+                    "IAMule puede descargar hasta {size} en {shown}: los trozos que este equipo \
+                     elija servir del modelo que la red pueda permitirse ({names})."
+                );
+            } else {
+                eprintln!(
+                    "IAMule may download up to {size} of {names} into {shown}, as the pieces \
+                     this node chooses to serve of the model the network can afford."
+                );
+            }
+            models::confirm_download()
         })
         .await??;
     // Declined, the node serves only what it has, and lets none of it go.

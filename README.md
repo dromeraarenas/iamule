@@ -62,7 +62,7 @@ Get the latest release from **[GitHub Releases](https://github.com/dromeraarenas
 
 **Start with the system.** After installing, IAMule starts when you log in, in the background (its icon in the tray). To stop that: Windows, *Task Manager → Startup apps → IAMule → Disable*; Linux, delete `~/.config/autostart/iamule.desktop`; macOS, delete `~/Library/LaunchAgents/org.iamule.app.plist`. Updates do not turn it back on.
 
-**The installers.** `setup.exe` installs for your user without an administrator; the one thing that asks for one is its ticked box *Allow other nodes to connect*, which adds a Windows firewall rule for IAMule (refuse it and IAMule is installed anyway). It is not code-signed, so Windows warns of an unknown publisher. Run again over an installation, it updates it where it is, and only offers the firewall box if the rule is not there yet. Uninstalling removes only what IAMule put in its folders. On Linux the wizard only appears when you run `sh install.sh` yourself in a terminal with no options; from a script, or with `--models-dir DIR` / `--install-dir DIR`, it asks nothing.
+**The installers.** `setup.exe` installs for your user without an administrator; the one thing that asks for one is its ticked box *Allow other nodes to connect*, which adds a Windows firewall rule for IAMule (refuse it and IAMule is installed anyway). It is not code-signed, so Windows warns of an unknown publisher. Run again over an installation, it updates it where it is, and only offers the firewall box if the rule is not there yet. Uninstalling removes only what IAMule put in its folders. The terminal wizard (`install.cmd` from the zip, `sh install.sh`) asks the same and only appears when you run it yourself in a terminal with no options; from a script, or on Linux with `--models-dir DIR` / `--install-dir DIR`, it asks nothing.
 
 **Uninstall:** Windows, *Settings → Apps → Installed apps → IAMule*; Linux, `sh uninstall.sh` in the install folder. Your models and settings are kept unless you add `-PurgeModels` / `--purge-models`.
 
@@ -83,7 +83,8 @@ From a terminal the same node is `iamule`:
 
 ```bash
 iamule                      # start a node (asks before downloading anything)
-iamule status               # the network's model, your peers and what each one serves
+iamule status               # the network's model, your peers and what each one serves (--verbose: every detail)
+iamule models               # the models on this PC (--all: the whole catalogue)
 iamule ask "Why is the sky blue?"
 iamule --help               # every command and option
 ```

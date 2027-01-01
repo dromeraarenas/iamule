@@ -103,6 +103,18 @@ Check 'the_firewall_rules_cover_the_programs_that_listen' {
 # cmd would expand %NAME% even inside quotes: no rule for such a folder.
 Check 'a_folder_with_a_percent_sign_gets_no_firewall_rule' { (Get-FirewallCommand 'C:\100% IAMule') -eq '' }
 
+# The wizard of install.ps1 needs a real console, which a test has not: only the rule that
+# opens it is checked, taken from the script.
+$ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $scripts 'install.ps1'), [ref]$null, [ref]$null)
+$asks = $ast.Find({ param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-AsksPerson'
+    }, $true)
+Invoke-Expression $asks.Extent.Text
+Check 'only_a_person_at_the_terminal_with_no_option_gets_the_wizard' {
+    (Test-AsksPerson 0 $false $false) -and -not (Test-AsksPerson 1 $false $false) -and
+    -not (Test-AsksPerson 0 $true $false) -and -not (Test-AsksPerson 0 $false $true)
+}
+
 try {
     New-Item -ItemType Directory -Force $zip, "$home_\Local", "$home_\Roaming" | Out-Null
     New-Item -Path $envKey -Force | Out-Null
@@ -432,7 +444,33 @@ try {
     $null = Uninstall @('-FirewallLog', $fwLog)
     Check 'uninstall_without_rules_asks_for_nothing' { -not (Test-Path $fwLog) -and -not (Test-Path $installDir) }
 
+    # -Firewall (the wizard, on a yes): the command of firewall.ps1 and the record of it.
+    $ruled = Install @('-Firewall', '-FirewallLog', $fwLog, '-Steps')
+    Check 'a_yes_to_the_firewall_adds_the_rules_of_firewall_ps1' {
+        $ruled.Code -eq 0 -and (Test-Path $marker) -and $ruled.Text -match '##step firewall' -and
+        ((Fw-Lines) -join "`n") -ceq (Get-FirewallCommand $installDir)
+    }
+    $null = Uninstall @('-FirewallLog', $fwLog)
+    Remove-Item -LiteralPath $fwLog
+    # Also a folder with spaces, an accent, a quote and `&`, which the command quotes.
+    $odd = Join-Path $root "Jos$([char]0xE9)'s & co"
+    $oddRun = Install @('-InstallDir', $odd, '-Firewall', '-FirewallLog', $fwLog)
+    Check 'an_odd_folder_name_is_installed_and_quoted_in_its_rules' {
+        $oddRun.Code -eq 0 -and (Test-Path -LiteralPath "$odd\iamule.exe") -and
+        ((Fw-Lines) -join "`n").Contains("program=`"$odd\iamule.exe`"")
+    }
+    $null = Run-Script "$odd\uninstall.ps1" @('-FirewallLog', $fwLog)
+    Remove-Item -LiteralPath $fwLog
+    $percent = Join-Path $root '100% IAMule'
+    $unasked = Install @('-InstallDir', $percent, '-Firewall', '-FirewallLog', $fwLog)
+    Check 'a_folder_that_gets_no_rule_is_installed_all_the_same' {
+        $unasked.Code -eq 0 -and (Test-Path -LiteralPath "$percent\iamule.exe") -and
+        -not (Test-Path -LiteralPath "$percent\firewall.txt") -and -not (Test-Path $fwLog)
+    }
+    $null = Run-Script "$percent\uninstall.ps1"
+
     # What is not IAMule's stays, in any program folder.
+    $null = Install
     New-Item -ItemType Directory -Force "$installDir\models" | Out-Null
     Set-Content "$installDir\models\mine.gguf" 'model'
     Set-Content "$installDir\notes.txt" 'mine'

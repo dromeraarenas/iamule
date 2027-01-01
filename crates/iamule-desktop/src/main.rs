@@ -51,6 +51,7 @@ use iamule_desktop::preview;
 use iamule_desktop::questions::{self, Prompt};
 use iamule_desktop::scope::{self, OwnPeers, OwnScope};
 use iamule_desktop::search::{self, Engine};
+use iamule_desktop::season;
 use iamule_desktop::session::ChatSession;
 use iamule_desktop::settings::{
     ATTACH_TOLD_FILE, FolderError, clean_searxng, first_attach, folder_locked, folder_notice,
@@ -1986,6 +1987,7 @@ impl State {
         rows[2].note = view.note.or(view.model).unwrap_or_default().into();
         window.set_startup_rows(ModelRc::new(VecModel::from(rows)));
         window.set_startup_problem(view.problem.unwrap_or_default().into());
+        window.set_startup_stopped(view.stopped);
         window.set_startup_visible(true);
     }
 
@@ -2362,6 +2364,7 @@ fn run(
     // `apply` selected: select it again.
     i18n::select(code);
     window.set_theme(read_theme(&beside(identity, THEME_FILE)).into());
+    season::dress(&window);
     show_languages(&window, &language);
     window.set_keep_in_tray(read_tray(&beside(identity, TRAY_FILE)));
     let tell_hardware = read_on(&beside(identity, HARDWARE_FILE));
@@ -3965,6 +3968,7 @@ fn run(
                     window.set_confirm_update(true);
                 }
                 state.show_cuda(&window);
+                season::dress(&window);
                 last_refresh = Instant::now();
             }
         }

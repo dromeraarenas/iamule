@@ -34,6 +34,8 @@ pub struct View {
     pub note: Option<String>,
     /// Why to offer to enter before everything is ready.
     pub problem: Option<String>,
+    /// A process is gone: nothing is under way.
+    pub stopped: bool,
     pub enter: bool,
 }
 
@@ -143,6 +145,7 @@ impl Splash {
                 .failed
                 .map(str::to_string)
                 .or_else(|| stalled.then(|| tr("It is taking longer than usual."))),
+            stopped: seen.failed.is_some(),
             // A node of an earlier version says no phase: the API is all there is.
             enter: seen.ready_api
                 && !matches!(
