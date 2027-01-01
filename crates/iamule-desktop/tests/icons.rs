@@ -111,13 +111,13 @@ fn ui_icon(name: &str) -> String {
 }
 
 #[test]
-fn the_settings_icon_is_a_gear_and_the_sun_is_its_own_icon() {
-    let (gear, sun, moon) = (
-        ui_icon("settings.svg"),
-        ui_icon("sun.svg"),
-        ui_icon("moon.svg"),
-    );
-    for (name, svg) in [("settings", &gear), ("sun", &sun), ("moon", &moon)] {
+fn the_settings_icon_is_a_gear() {
+    let gear = ui_icon("settings.svg");
+    for (name, svg) in [
+        ("settings", &gear),
+        ("search", &ui_icon("search.svg")),
+        ("chip", &ui_icon("chip.svg")),
+    ] {
         assert!(svg.contains(r#"viewBox="0 0 24 24""#), "{name}");
         assert!(
             svg.contains("#ffffff"),
@@ -125,8 +125,7 @@ fn the_settings_icon_is_a_gear_and_the_sun_is_its_own_icon() {
         );
         assert!(svg.len() <= 1024, "{name}: {} bytes", svg.len());
     }
-    assert_ne!(gear, sun, "the gear must not be the old sun drawing");
-    // The gear has a rim besides its hub; the sun has only its disc.
-    assert_eq!(gear.matches("<circle").count(), 2);
-    assert_eq!(sun.matches("<circle").count(), 1);
+    // A hub and one closed rim with teeth; a sun would have loose rays.
+    assert_eq!(gear.matches("<circle").count(), 1);
+    assert!(gear.contains("Z\"/>"));
 }

@@ -3,7 +3,7 @@ import { Theme } from "theme.slint";
 export struct ModelRow {
     name: string,
     id: string,
-    nodes: int,
+    spread: string,
     covered: string,
     fraction: float,
     state: string,
@@ -29,14 +29,6 @@ export struct SegmentRow {
     start: float,
     len: float,
     kind: int,
-}
-
-export struct VoteRow {
-    short: string,
-    local: bool,
-    offer: string,
-    model: string,
-    accepts: string,
 }
 
 export component Bar inherits Rectangle {
@@ -87,6 +79,22 @@ export component Action inherits Rectangle {
             horizontal-alignment: center;
         }
     }
+    focus := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    if focus.has-focus: Rectangle {
+        border-width: 2px;
+        border-color: root.primary ? Theme.text : Theme.accent;
+        border-radius: Theme.radius-s;
+    }
     touch := TouchArea {
         enabled: root.enabled;
         clicked => {
@@ -95,19 +103,13 @@ export component Action inherits Rectangle {
     }
 }
 
-// What the network holds of each model, and what each node offers and votes for.
+// What the network holds of each model. Pressing one opens its layers.
 export component NetworkModels inherits VerticalLayout {
     in property <[ModelRow]> models;
-    in property <[NodeRow]> nodes;
-    in property <[SegmentRow]> segments;
-    in property <[VoteRow]> votes;
     in-out property <int> selected-model: -1;
 
     function state-color(kind: int) -> color {
         kind == 0 ? Theme.ok : kind == 1 ? Theme.warn : kind == 2 ? Theme.bad : Theme.muted
-    }
-    function segment-color(kind: int) -> color {
-        kind == 0 ? Theme.accent : kind == 1 ? Theme.warn : Theme.muted
     }
 
     spacing: Theme.space-s;
@@ -154,7 +156,7 @@ export component NetworkModels inherits VerticalLayout {
                             color: Theme.accent;
                         }
                         Text {
-                            text: @tr("{n} node" | "{n} nodes" % model.nodes);
+                            text: model.spread;
                             color: Theme.muted;
                             horizontal-stretch: 1;
                         }
@@ -188,72 +190,121 @@ export component NetworkModels inherits VerticalLayout {
                     }
                 }
             }
-            if root.selected-model == i: VerticalLayout {
-                spacing: Theme.space-s;
-                for node in root.nodes: HorizontalLayout {
-                    spacing: Theme.space-m;
-                    if node.model-index == i: Text {
-                        text: node.local ? @tr("This PC") : node.short;
-                        color: Theme.text;
-                        width: 110px;
-                        vertical-alignment: center;
-                    }
-                    if node.model-index == i: Rectangle {
-                        height: 10px;
-                        horizontal-stretch: 1;
-                        border-radius: Theme.radius-s;
-                        background: Theme.border;
-                        for seg in root.segments: Rectangle {
-                            if seg.model-index == i && seg.node-index == node.node-index: Rectangle {
-                                x: parent.width * seg.start;
-                                width: parent.width * seg.len;
-                                height: parent.height;
-                                background: root.segment-color(seg.kind);
-                                opacity: seg.kind == 2 ? 0.55 : 1.0;
+        }
+    }
+}
+
+// Which layers of a model each PC holds, over the whole page.
+export component ModelLayers inherits Rectangle {
+    in property <ModelRow> model;
+    // The place of `model` in the list, which its nodes and segments name.
+    in property <int> index;
+    in property <[NodeRow]> nodes;
+    in property <[SegmentRow]> segments;
+    callback closed();
+
+    function segment-color(kind: int) -> color {
+        kind == 0 ? Theme.accent : kind == 1 ? Theme.warn : Theme.muted
+    }
+
+    background: Theme.overlay;
+    // A press outside the box closes it.
+    TouchArea {
+        clicked => {
+            root.closed();
+        }
+    }
+    keys := FocusScope {
+        width: min(620px, root.width - 2 * Theme.space-xl);
+        height: min(content.preferred-height, root.height - 2 * Theme.space-xl);
+        init => {
+            self.focus();
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.closed();
+                return accept;
+            }
+            reject
+        }
+        TouchArea { }
+        Rectangle {
+            clip: true;
+            border-radius: Theme.radius-l;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            content := VerticalLayout {
+                padding: Theme.space-xl;
+                spacing: Theme.space-m;
+                Text {
+                    text: root.model.name;
+                    color: Theme.text;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.model.speed == "" ? root.model.spread : root.model.spread + " · " + root.model.speed;
+                    color: Theme.muted;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+                // No spacing: the rows of other models take no room.
+                VerticalLayout {
+                    for node in root.nodes: Rectangle {
+                        property <bool> shown: node.model-index == root.index;
+                        visible: self.shown;
+                        height: self.shown ? 30px : 0px;
+                        HorizontalLayout {
+                            spacing: Theme.space-m;
+                            Text {
+                                text: node.local ? @tr("This PC") : node.short;
+                                color: Theme.text;
+                                width: 110px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                Rectangle {
+                                    height: 10px;
+                                    border-radius: Theme.radius-s;
+                                    background: Theme.border;
+                                    clip: true;
+                                    for seg in root.segments: Rectangle {
+                                        visible: seg.model-index == root.index && seg.node-index == node.node-index;
+                                        x: parent.width * seg.start;
+                                        width: parent.width * seg.len;
+                                        height: parent.height;
+                                        background: root.segment-color(seg.kind);
+                                        opacity: seg.kind == 2 ? 0.55 : 1.0;
+                                    }
+                                }
+                            }
+                            Text {
+                                text: node.text;
+                                color: Theme.muted;
+                                font-size: Theme.font-small;
+                                width: 170px;
+                                overflow: elide;
+                                vertical-alignment: center;
                             }
                         }
                     }
-                    if node.model-index == i: Text {
-                        text: node.text;
-                        color: Theme.muted;
-                        font-size: Theme.font-small;
-                        width: 200px;
-                        vertical-alignment: center;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    Action {
+                        text: @tr("Close");
+                        label: @tr("Close");
+                        clicked => {
+                            root.closed();
+                        }
                     }
                 }
             }
-        }
-    }
-    if root.votes.length > 0: Rectangle {
-        height: 8px;
-    }
-    if root.votes.length > 0: Text {
-        text: @tr("Votes");
-        color: Theme.text;
-        font-size: Theme.font-title;
-        font-weight: 700;
-    }
-    if root.votes.length > 0: HorizontalLayout {
-        spacing: Theme.space-m;
-        padding-left: Theme.space-m;
-        padding-right: Theme.space-m;
-        Text { text: @tr("Node"); color: Theme.muted; width: 110px; }
-        Text { text: @tr("Memory offered"); color: Theme.muted; width: 140px; }
-        Text { text: @tr("Votes for"); color: Theme.muted; horizontal-stretch: 1; preferred-width: 0px; overflow: elide; }
-        Text { text: @tr("Accepts"); color: Theme.muted; horizontal-stretch: 1; preferred-width: 0px; overflow: elide; }
-    }
-    for vote in root.votes: Rectangle {
-        height: 30px;
-        background: Theme.surface;
-        border-radius: Theme.radius-m;
-        HorizontalLayout {
-            spacing: Theme.space-m;
-            padding-left: Theme.space-m;
-            padding-right: Theme.space-m;
-            Text { text: vote.local ? @tr("This PC") : vote.short; color: Theme.text; width: 110px; vertical-alignment: center; }
-            Text { text: vote.offer; color: Theme.text; width: 140px; vertical-alignment: center; }
-            Text { text: vote.model; color: Theme.text; horizontal-stretch: 1; preferred-width: 0px; vertical-alignment: center; overflow: elide; }
-            Text { text: vote.accepts; color: Theme.text; horizontal-stretch: 1; preferred-width: 0px; vertical-alignment: center; overflow: elide; }
         }
     }
 }

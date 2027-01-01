@@ -11,8 +11,9 @@ use common::{
 };
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
 use iamule_net::{
-    Activations, AminoState, GATEWAY_PROTOCOL, Gateway, HOLDINGS_PROTOCOL, Keypair, Multiaddr,
-    NetEvent, NodeConfig, NodeHandle, PeerId, Protocol, StageRequest, spawn,
+    Activations, AminoState, ChatChunk, ChatErrorKind, ChatRequest, GATEWAY_PROTOCOL, Gateway,
+    HOLDINGS_PROTOCOL, Keypair, Multiaddr, NetEvent, NodeConfig, NodeHandle, PeerId, Protocol,
+    Scope, StageRequest, spawn,
 };
 use libp2p::kad::store::RecordStore;
 use libp2p::request_response::{self, ProtocolSupport};
@@ -1359,6 +1360,51 @@ async fn a_client_goes_back_to_the_node_on_its_pc_known_only_by_its_address() {
     until(2).await;
 }
 
+/// The node on this PC started again and reached the client over the network while the
+/// client's connection to its old process still looked alive: only a connection from
+/// loopback tells it that the client is its owner's, so the client makes a new one at once.
+#[tokio::test]
+async fn a_client_reached_from_outside_by_the_node_on_its_pc_dials_it_again() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: this PC has no address other than loopback");
+        return;
+    };
+    let port = {
+        let socket = std::net::TcpListener::bind((ip, 0)).unwrap();
+        socket.local_addr().unwrap().port()
+    };
+    let lan: Multiaddr = format!("/ip4/{ip}/tcp/{port}").parse().unwrap();
+    let here = free_quic_addr();
+    let (l, _l_events) = spawn(NodeConfig {
+        gateway: Gateway::Serve,
+        listen: vec![here.clone()],
+        dht_server: false,
+        ..local_config(QUIC, vec![])
+    })
+    .unwrap();
+    let (c, _c_events) = spawn(NodeConfig {
+        gateway: Gateway::Use,
+        listen: vec![QUIC.parse().unwrap(), lan.clone()],
+        dht_server: false,
+        ..local_config(QUIC, vec![here])
+    })
+    .unwrap();
+    let id = l.peer_id();
+    let until = async |connections: usize| {
+        timeout(Duration::from_secs(10), async {
+            while c.connections(id).await.len() != connections {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never {connections} connections"));
+    };
+    until(1).await;
+    l.dial(lan);
+    // The first one, the one from outside and the new one over loopback.
+    until(3).await;
+}
+
 /// What a client asks of a node through the gateway carries the gateway's
 /// name, not the client's.
 #[tokio::test]
@@ -1759,15 +1805,13 @@ fn raw_peers() -> Vec<u8> {
 }
 
 /// The gateway's `Stage` request: one position of layer 0 of model `m` on `peer`.
-fn raw_stage(peer: PeerId) -> Vec<u8> {
+fn raw_stage(peer: PeerId, scope: &[u8]) -> Vec<u8> {
     let id = peer.to_bytes();
     let mut body = vec![1];
     body.extend_from_slice(&(id.len() as u16).to_le_bytes());
     body.extend_from_slice(&id);
-    // The asking PC travels in the stage request itself (`/iamule/stage/0.5.0`),
-    // after the gateway's destination peer.
-    body.extend_from_slice(&(id.len() as u16).to_le_bytes());
-    body.extend_from_slice(&id);
+    // The stage request itself (`/iamule/stage/0.6.0`) follows the gateway's
+    // destination peer.
     body.extend_from_slice(&1u64.to_le_bytes()); // session
     body.push(0); // visit
     body.extend_from_slice(&0u32.to_le_bytes()); // offset
@@ -1781,6 +1825,7 @@ fn raw_stage(peer: PeerId) -> Vec<u8> {
     body.extend_from_slice(&1.0f32.to_le_bytes());
     body.push(0); // positions: a run from 0
     body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(scope);
     framed(body)
 }
 
@@ -1860,6 +1905,124 @@ async fn gateway_on_loopback_and_lan(ip: std::net::Ipv4Addr) -> (GatewaySetup, M
     (setup, l_lan)
 }
 
+/// A client that does not hold itself to the scope of its own request gets no
+/// stage run outside it: L checks it again.
+#[tokio::test]
+async fn the_gateway_refuses_a_stage_outside_the_scope() {
+    let GatewaySetup {
+        l: _l,
+        mut l_events,
+        l_loopback,
+        r,
+        serving: _serving,
+        ..
+    } = gateway_and_hidden_node(vec![QUIC.parse().unwrap()]).await;
+    let r_id = r.peer_id();
+    wait_for(
+        &mut l_events,
+        |e| matches!(e, NetEvent::PeerInfo { peer, .. } if *peer == r_id),
+    )
+    .await;
+    let only = |peer: PeerId| {
+        let id = peer.to_bytes();
+        let mut scope = vec![1, 1];
+        scope.extend_from_slice(&(id.len() as u16).to_le_bytes());
+        scope.extend_from_slice(&id);
+        scope
+    };
+    let requests = vec![
+        raw_stage(r_id, &only(PeerId::random())),
+        raw_stage(r_id, &only(r_id)),
+    ];
+    let answers = ask_gateway_raw(l_loopback, requests).await;
+    assert!(
+        contains(&answers[0], b"may reach"),
+        "L ran the stage: {:?}",
+        answers[0]
+    );
+    // A stage response, and not an error: the request is well formed.
+    assert_eq!(answers[1][4..6], [1, 0], "{:?}", answers[1]);
+}
+
+/// Only a program on L's PC gets L to carry a question to another node.
+#[tokio::test]
+async fn a_peer_cannot_make_this_node_forward_a_chat() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("no LAN address: not checked");
+        return;
+    };
+    let (setup, address) = gateway_on_loopback_and_lan(ip).await;
+    let GatewaySetup {
+        l,
+        l_loopback,
+        serving: _serving,
+        ..
+    } = setup;
+    let (other, mut other_events) = spawn(local_config(QUIC, vec![])).unwrap();
+    let other_id = other.peer_id();
+    l.dial(
+        listening(&mut other_events)
+            .await
+            .with(Protocol::P2p(other_id)),
+    );
+    let l_id = l.peer_id();
+    let connected = |e: &NetEvent| matches!(e, NetEvent::PeerConnected(p) if *p == l_id);
+    let patience = Duration::from_secs(20);
+    assert!(
+        !no_event_for(&mut other_events, patience, connected).await,
+        "L did not reach the other node"
+    );
+    let asked = |e: &NetEvent| matches!(e, NetEvent::ChatRequest { .. });
+    let question = ChatRequest {
+        model: "model.gguf".into(),
+        messages: Vec::new(),
+        max_tokens: None,
+        stop: Vec::new(),
+        conversation: None,
+        scope: Scope::Everyone,
+        to: Some(other_id),
+    };
+
+    // It reaches L as other machines do, not over loopback. It listens on that
+    // address too: QUIC dials from the socket it listens on.
+    let lan = format!("/ip4/{ip}/udp/0/quic-v1");
+    let (stranger, mut s_events) = spawn(local_config(&lan, vec![address])).unwrap();
+    assert!(
+        !no_event_for(&mut s_events, patience, connected).await,
+        "the stranger did not reach L over the LAN"
+    );
+    let mut reply = stranger.chat(l_id, question.clone()).await.unwrap();
+    let refused = reply.next().await.unwrap().unwrap();
+    assert!(
+        matches!(
+            &refused,
+            ChatChunk::Error {
+                kind: ChatErrorKind::Internal,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    let heard = timeout(
+        Duration::from_millis(500),
+        wait_for(&mut other_events, asked),
+    )
+    .await;
+    assert!(heard.is_err(), "L carried a stranger's question");
+
+    // The same question from a program on L's PC is carried.
+    let (program, mut p_events) = spawn(local_config(QUIC, vec![l_loopback])).unwrap();
+    assert!(
+        !no_event_for(&mut p_events, patience, connected).await,
+        "the program did not reach L over loopback"
+    );
+    let _reply = program.chat(l_id, question).await.unwrap();
+    assert!(
+        !no_event_for(&mut other_events, patience, asked).await,
+        "L did not forward the program's question"
+    );
+}
+
 /// L listens on loopback and on the address other machines reach this PC
 /// at. Over the second, L answers no gateway request, whoever sends it.
 #[tokio::test]
@@ -1886,7 +2049,7 @@ async fn the_gateway_is_not_served_to_other_machines() {
     assert!(contains(&answers[0], &r_id.to_bytes()), "L does not list R");
 
     // From the network, L lists no one and runs no stage.
-    let answers = ask_gateway_raw(l_lan.clone(), vec![raw_peers(), raw_stage(r_id)]).await;
+    let answers = ask_gateway_raw(l_lan.clone(), vec![raw_peers(), raw_stage(r_id, &[0])]).await;
     assert_eq!(answers[0], framed(vec![0, 0, 0, 0, 0]), "L lists its peers");
     assert!(
         contains(&answers[1], b"the gateway only serves this machine"),

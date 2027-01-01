@@ -1,7 +1,7 @@
-import { Button } from "std-widgets.slint";
+import { Icon } from "icon.slint";
 import { Theme } from "theme.slint";
 
-export enum Page { home, network, downloads, credits, settings, about }
+export enum Page { home, network, downloads, settings, about }
 
 // The label that appears beside a sidebar element while the pointer is over it; the user
 // places it (x: parent.width + 6px). It is drawn by whoever declares it, so the Sidebar
@@ -9,112 +9,19 @@ export enum Page { home, network, downloads, credits, settings, about }
 export component Hint inherits Rectangle {
     in property <string> text;
 
-    width: label.preferred-width + 16px;
-    height: 28px;
+    width: label.width + 16px;
+    height: max(28px, label.preferred-height + 12px);
     border-radius: Theme.radius-m;
     background: Theme.surface;
     border-width: 1px;
     border-color: Theme.border;
     label := Text {
+        // A long one takes more lines, so it never leaves the window.
+        width: min(self.preferred-width, 420px);
+        wrap: word-wrap;
         text: root.text;
         color: Theme.text;
         font-size: Theme.font-small;
-    }
-}
-
-// The flag of a language by its code; a globe for the system's choice or one
-// with no flag drawn yet.
-export global Flags {
-    pure public function of(code: string) -> image {
-        if (code == "es") {
-            return @image-url("icons/flag-es.svg");
-        }
-        if (code == "en") {
-            return @image-url("icons/flag-gb.svg");
-        }
-        return @image-url("icons/globe.svg");
-    }
-}
-
-// The language at hand in the sidebar: the flag of the one in use, and a list of
-// them with their flags. The same choice as Settings > Language.
-component LanguageButton inherits Rectangle {
-    in property <[string]> names;
-    in property <[string]> codes;
-    // The language the window shows now (not "system").
-    in property <string> current;
-    callback chosen(string);
-
-    width: 44px;
-    height: 44px;
-    border-radius: Theme.radius-m;
-    background: area.has-hover ? Theme.hover : transparent;
-    accessible-role: button;
-    accessible-label: @tr("Language");
-    accessible-action-default => {
-        list.show();
-    }
-    Image {
-        source: Flags.of(root.current);
-        width: 24px;
-        height: 16px;
-        accessible-role: none;
-    }
-    area := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            list.show();
-        }
-    }
-    if area.has-hover: Hint {
-        x: root.width + 6px;
-        y: (root.height - self.height) / 2;
-        text: @tr("Language");
-    }
-    list := PopupWindow {
-        x: root.width + 6px;
-        y: root.height - self.height;
-        Rectangle {
-            background: Theme.surface;
-            border-width: 1px;
-            border-color: Theme.border;
-            border-radius: Theme.radius-m;
-            VerticalLayout {
-                padding: Theme.space-xs;
-                for name[i] in root.names: Rectangle {
-                    height: 32px;
-                    min-width: 150px;
-                    border-radius: Theme.radius-m;
-                    background: choice.has-hover ? Theme.hover : transparent;
-                    accessible-role: button;
-                    accessible-label: name;
-                    accessible-action-default => {
-                        root.chosen(root.codes[i]);
-                    }
-                    HorizontalLayout {
-                        padding-left: Theme.space-s;
-                        padding-right: Theme.space-s;
-                        spacing: Theme.space-s;
-                        Image {
-                            source: Flags.of(root.codes[i]);
-                            width: 24px;
-                            height: 16px;
-                            y: (parent.height - self.height) / 2;
-                        }
-                        Text {
-                            text: name;
-                            color: Theme.text;
-                            vertical-alignment: center;
-                        }
-                    }
-                    choice := TouchArea {
-                        clicked => {
-                            root.chosen(root.codes[i]);
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -123,8 +30,9 @@ component NavButton inherits Rectangle {
     in property <image> icon;
     in property <string> label;
     in property <bool> active;
-    // A dot for something going on (a download), told to screen readers too.
+    // A dot for something going on, told to screen readers too.
     in property <bool> badge;
+    in property <string> badge-text;
     callback clicked();
 
     width: 44px;
@@ -135,7 +43,7 @@ component NavButton inherits Rectangle {
     border-color: Theme.accent;
     accessible-role: button;
     accessible-label: root.label;
-    accessible-description: root.badge ? @tr("A download is running") : "";
+    accessible-description: root.badge ? root.badge-text : "";
     accessible-action-default => {
         root.clicked();
     }
@@ -147,11 +55,10 @@ component NavButton inherits Rectangle {
         y: (parent.height - self.height) / 2;
         background: Theme.accent;
     }
-    Image {
+    Icon {
         source: root.icon;
         colorize: root.active ? Theme.accent : Theme.muted;
-        width: 22px;
-        height: 22px;
+        size: 22px;
     }
     if root.badge: Rectangle {
         x: root.width - 14px;
@@ -182,287 +89,12 @@ component NavButton inherits Rectangle {
     }
 }
 
-// The light/dark switch: shows the effective theme and asks for the other one, explicit.
-component ThemeSwitch inherits Rectangle {
-    callback chosen(string);
-
-    width: 40px;
-    height: 44px;
-    accessible-role: switch;
-    accessible-checkable: true;
-    accessible-checked: Theme.dark;
-    accessible-label: @tr("Dark theme");
-    // Local setting: stays usable when another node owns the app (read-only).
-    accessible-enabled: true;
-    accessible-action-default => {
-        root.flip();
-    }
-
-    function flip() {
-        root.chosen(Theme.dark ? "light" : "dark");
-    }
-
-    Rectangle {
-        width: 38px;
-        height: 20px;
-        border-radius: Theme.radius-l;
-        background: Theme.dark ? Theme.accent : Theme.border;
-        border-width: focus.has-focus ? 2px : 0px;
-        border-color: Theme.text;
-        Rectangle {
-            width: 16px;
-            height: 16px;
-            y: 2px;
-            x: Theme.dark ? parent.width - self.width - 2px : 2px;
-            animate x { duration: 120ms; }
-            border-radius: Theme.radius-m;
-            background: Theme.surface;
-            Image {
-                width: 12px;
-                height: 12px;
-                source: Theme.dark ? @image-url("icons/moon.svg") : @image-url("icons/sun.svg");
-                colorize: Theme.text;
-            }
-        }
-    }
-    if area.has-hover: Hint {
-        x: root.width + 6px;
-        y: (root.height - self.height) / 2;
-        text: Theme.dark ? @tr("Switch to light theme") : @tr("Switch to dark theme");
-    }
-    focus := FocusScope {
-        key-pressed(event) => {
-            if (event.text == " " || event.text == Key.Return) {
-                root.flip();
-                return accept;
-            }
-            return reject;
-        }
-    }
-    area := TouchArea {
-        clicked => {
-            root.flip();
-        }
-    }
-}
-
-// The state dot and the start/stop button of the node.
-component NodeButton inherits Rectangle {
-    in property <bool> running;
-    in property <bool> can-start;
-    in property <bool> can-stop;
-    /// The step of the connection, as text (empty: none to tell).
-    in property <string> connection;
-    in property <bool> connecting;
-    callback start-clicked();
-    callback stop-clicked();
-
-    height: 44px;
-    border-radius: Theme.radius-m;
-    border-width: 1px;
-    border-color: (can-start || can-stop) ? Theme.accent : Theme.border;
-    accessible-role: button;
-    accessible-label: root.can-stop ? @tr("Stop node") : @tr("Start node");
-    accessible-enabled: root.can-start || root.can-stop;
-    accessible-description: root.connection;
-    accessible-action-default => {
-        root.act();
-    }
-
-    function act() {
-        if (root.can-stop) {
-            root.stop-clicked();
-        } else if (root.can-start) {
-            root.start-clicked();
-        }
-    }
-
-    Rectangle {
-        width: 10px;
-        height: 10px;
-        border-radius: Theme.radius-s;
-        background: !root.running ? Theme.muted : root.connecting ? Theme.warn : Theme.ok;
-    }
-    if area.has-hover && root.connection != "": Hint {
-        x: root.width + 6px;
-        y: (root.height - self.height) / 2;
-        text: root.connection;
-    }
-    area := TouchArea {
-        // Always enabled so the hint shows on hover; act() filters what is allowed.
-        clicked => {
-            root.act();
-        }
-    }
-}
-
-// The update icon: shown when a newer release is out (or nodes about run a newer network
-// version) and the "Check for updates" switch is on. It opens a quick panel with the
-// versions, the release notes, a link to the release and the update button (which asks
-// the same confirmation as Settings).
-component UpdateButton inherits Rectangle {
-    in property <string> app-version;
-    in property <string> update-version;
-    in property <string> update-status;
-    in property <string> update-notes;
-    in property <string> update-network;
-    in property <bool> update-busy;
-    in property <bool> update-failed;
-    callback update-clicked();
-    callback page-opened();
-
-    property <color> tone: root.update-failed ? Theme.warn : Theme.accent;
-    // A release to install; without one the icon only says a newer network is about.
-    property <bool> has-release: root.update-version != "";
-    property <string> label: root.has-release
-        ? @tr("Update available: {}", root.update-version)
-        : @tr("A newer network version is out: {}", root.update-network);
-
-    width: 44px;
-    height: 44px;
-    border-radius: Theme.radius-m;
-    background: area.has-hover ? Theme.hover : transparent;
-    border-width: focus.has-focus ? 2px : 0px;
-    border-color: Theme.accent;
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-description: root.update-status;
-    accessible-action-default => {
-        panel.show();
-    }
-
-    Image {
-        source: @image-url("icons/update.svg");
-        colorize: root.tone;
-        width: 22px;
-        height: 22px;
-        accessible-role: none;
-    }
-    Rectangle {
-        x: parent.width - 14px;
-        y: 6px;
-        width: 8px;
-        height: 8px;
-        border-radius: Theme.radius-s;
-        background: root.tone;
-    }
-    if area.has-hover: Hint {
-        x: root.width + 6px;
-        y: (root.height - self.height) / 2;
-        text: root.label;
-    }
-    focus := FocusScope {
-        key-pressed(event) => {
-            if (event.text == " " || event.text == Key.Return) {
-                panel.show();
-                return accept;
-            }
-            return reject;
-        }
-    }
-    area := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            panel.show();
-        }
-    }
-    panel := PopupWindow {
-        x: root.width + 6px;
-        y: root.height - self.height;
-        width: 320px;
-        Rectangle {
-            background: Theme.surface;
-            border-width: 1px;
-            border-color: Theme.border;
-            border-radius: Theme.radius-m;
-            VerticalLayout {
-                padding: Theme.space-m;
-                spacing: Theme.space-s;
-                Text {
-                    text: root.has-release
-                        ? @tr("IAMule {} → {}", root.app-version, root.update-version)
-                        : @tr("Nodes are running a newer network version: {}", root.update-network);
-                    color: Theme.text;
-                    font-weight: 700;
-                    wrap: word-wrap;
-                }
-                if root.update-status != "": Text {
-                    text: root.update-status;
-                    color: root.update-failed ? Theme.warn : Theme.muted;
-                    font-size: Theme.font-small;
-                    wrap: word-wrap;
-                }
-                if root.update-notes != "": Rectangle {
-                    // Keep long release notes from growing the panel without limit.
-                    max-height: 180px;
-                    clip: true;
-                    HorizontalLayout {
-                        Text {
-                            text: root.update-notes;
-                            color: Theme.text;
-                            font-size: Theme.font-small;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-                if root.update-notes == "" && root.update-version == "": Text {
-                    text: @tr("Update IAMule when a release with it is out.");
-                    color: Theme.muted;
-                    font-size: Theme.font-small;
-                    wrap: word-wrap;
-                }
-                HorizontalLayout {
-                    spacing: Theme.space-s;
-                    alignment: start;
-                    Button {
-                        text: @tr("Release notes");
-                        clicked => {
-                            root.page-opened();
-                        }
-                    }
-                    if root.has-release: Button {
-                        text: @tr("Update to {}", root.update-version);
-                        primary: true;
-                        enabled: !root.update-busy;
-                        clicked => {
-                            root.update-clicked();
-                            panel.close();
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
 export component Sidebar inherits Rectangle {
     in-out property <Page> page;
-    in property <bool> running;
-    in property <bool> can-start;
-    in property <bool> can-stop;
-    in property <string> connection;
-    in property <bool> connecting;
     // Something is downloading: the Downloads entry carries a dot.
     in property <bool> downloads-active;
-    callback start-clicked();
-    callback stop-clicked();
-    callback theme-chosen(string);
-    // The language list: the same as Settings > Language.
-    in property <[string]> language-names;
-    in property <[string]> language-codes;
-    in property <string> language-current;
-    callback language-chosen(string);
-    // The update icon and its panel.
-    in property <string> app-version;
-    in property <bool> check-updates;
-    in property <string> update-version;
-    in property <string> update-status;
-    in property <string> update-notes;
-    in property <string> update-page;
-    in property <string> update-network;
-    in property <bool> update-busy;
-    in property <bool> update-failed;
-    callback update-clicked();
-    callback update-page-opened(string);
+    // A newer release or network version: the Settings entry carries a dot.
+    in property <bool> update-waiting;
 
     width: 56px;
     background: Theme.sidebar;
@@ -492,16 +124,9 @@ export component Sidebar inherits Rectangle {
             label: @tr("Downloads");
             active: root.page == Page.downloads;
             badge: root.downloads-active;
+            badge-text: @tr("A download is running");
             clicked => {
                 root.page = Page.downloads;
-            }
-        }
-        NavButton {
-            icon: @image-url("icons/credits.svg");
-            label: @tr("Credits");
-            active: root.page == Page.credits;
-            clicked => {
-                root.page = Page.credits;
             }
         }
     }
@@ -510,61 +135,14 @@ export component Sidebar inherits Rectangle {
         padding: Theme.space-s;
         spacing: Theme.space-xs;
         alignment: end;
-        NodeButton {
-            running: root.running;
-            can-start: root.can-start;
-            can-stop: root.can-stop;
-            connection: root.connection;
-            connecting: root.connecting;
-            start-clicked => {
-                root.start-clicked();
-            }
-            stop-clicked => {
-                root.stop-clicked();
-            }
-        }
-        if root.check-updates && (root.update-version != "" || root.update-network != ""): UpdateButton {
-            app-version: root.app-version;
-            update-version: root.update-version;
-            update-status: root.update-status;
-            update-notes: root.update-notes;
-            update-network: root.update-network;
-            update-busy: root.update-busy;
-            update-failed: root.update-failed;
-            update-clicked => {
-                root.update-clicked();
-            }
-            page-opened => {
-                root.update-page-opened(root.update-page);
-            }
-        }
-        LanguageButton {
-            names: root.language-names;
-            codes: root.language-codes;
-            current: root.language-current;
-            chosen(code) => {
-                root.language-chosen(code);
-            }
-        }
-        ThemeSwitch {
-            chosen(theme) => {
-                root.theme-chosen(theme);
-            }
-        }
         NavButton {
             icon: @image-url("icons/settings.svg");
             label: @tr("Settings");
             active: root.page == Page.settings;
+            badge: root.update-waiting;
+            badge-text: @tr("There is an update");
             clicked => {
                 root.page = Page.settings;
-            }
-        }
-        NavButton {
-            icon: @image-url("icons/about.svg");
-            label: @tr("About");
-            active: root.page == Page.about;
-            clicked => {
-                root.page = Page.about;
             }
         }
     }

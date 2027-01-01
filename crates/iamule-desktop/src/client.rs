@@ -1,13 +1,19 @@
 //! One reading of the node's API.
 
 use std::io::Read;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
+use iamule_control::Level;
 use serde::de::DeserializeOwned;
 
 use crate::agents::{ActivityReply, Agent, AgentsReply, Entry};
 use crate::downloads::Downloads;
+use crate::i18n::tr;
 use crate::library::Library;
+use crate::questions::{Question, Questions, Reply as Answer, Sent};
+use crate::scope::{self, OwnPeers};
 use crate::status::Status;
 
 /// What asking the API gave.
@@ -84,9 +90,52 @@ fn get_json<T: DeserializeOwned>(
     }
 }
 
-/// `GET http://{api}/api/status`.
-pub fn fetch(agent: &ureq::Agent, api: &str) -> Fetch {
-    match get_json(agent.get(format!("http://{api}/api/status"))) {
+/// Polls the API on two threads until each closure says to stop: `status`, which tells
+/// whether the API is up, on one of its own, so that no other request delays it; then
+/// `rest`, told that. Both run every `every`, and `status` twice as often while `hurry`
+/// is set. One thread asks the status, so an older answer never follows a newer one.
+pub fn poll(
+    every: Duration,
+    hurry: Arc<AtomicBool>,
+    mut status: impl FnMut() -> Option<bool> + Send + 'static,
+    mut rest: impl FnMut(bool) -> bool + Send + 'static,
+) {
+    // 0 not asked yet, 1 down, 2 up, 3 over.
+    let seen = Arc::new(AtomicU8::new(0));
+    let told = seen.clone();
+    std::thread::spawn(move || {
+        while let Some(up) = status() {
+            told.store(1 + u8::from(up), Ordering::Release);
+            std::thread::sleep(every / 2);
+            if !hurry.load(Ordering::Acquire) {
+                std::thread::sleep(every / 2);
+            }
+        }
+        // Over: the other thread must not wait for an answer that will not come.
+        told.store(3, Ordering::Release);
+    });
+    std::thread::spawn(move || {
+        loop {
+            let up = match seen.load(Ordering::Acquire) {
+                0 => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                3 => break,
+                seen => seen == 2,
+            };
+            if !rest(up) {
+                break;
+            }
+            std::thread::sleep(every);
+        }
+    });
+}
+
+/// `GET http://{api}/api/status`, as the panel: only then does it say the level.
+pub fn fetch(agent: &ureq::Agent, api: &str, local_token: &str) -> Fetch {
+    let request = agent.get(format!("http://{api}/api/status"));
+    match get_json(as_panel(request, local_token)) {
         Reply::Ok(status) => Fetch::Ok(Box::new(status)),
         Reply::Odd => Fetch::Starting,
         Reply::Down => Fetch::Down,
@@ -117,6 +166,65 @@ pub fn downloads(agent: &ureq::Agent, api: &str) -> Option<Downloads> {
     get_json(agent.get(format!("http://{api}/api/downloads"))).ok()
 }
 
+/// `GET http://{api}/api/own-peers`; `None` if the API is down, starting or older
+/// than this app.
+pub fn own_peers(agent: &ureq::Agent, api: &str, local_token: &str) -> Option<OwnPeers> {
+    let request = agent.get(format!("http://{api}/api/own-peers"));
+    get_json(as_panel(request, local_token)).ok()
+}
+
+/// `GET http://{api}/api/questions`, the calls waiting for the person; `None` if
+/// the API did not give them.
+pub fn questions(agent: &ureq::Agent, api: &str, local_token: &str) -> Option<Vec<Question>> {
+    let request = agent.get(format!("http://{api}/api/questions"));
+    let reply: Questions = get_json(as_panel(request, local_token)).ok()?;
+    Some(reply.questions)
+}
+
+/// `POST http://{api}/api/questions/{id}`, the person's answer.
+pub fn answer(agent: &ureq::Agent, api: &str, local_token: &str, answer: &Answer) -> Sent {
+    let url = format!("http://{api}/api/questions/{}", answer.id);
+    let request = agent.post(url).header("content-type", "application/json");
+    let body = serde_json::to_string(answer).unwrap_or_default();
+    let Ok(mut response) = as_panel(request, local_token).send(body) else {
+        return Sent::Failed(NO_ANSWER.into());
+    };
+    let status = response.status();
+    match status.as_u16() {
+        200 => Sent::Taken,
+        404 => Sent::Gone,
+        _ => Sent::Failed(answer_refusal(status, read_text(&mut response).as_deref())),
+    }
+}
+
+/// Why an answer was not taken, in the person's language when the API says which
+/// case it is.
+fn answer_refusal(status: ureq::http::StatusCode, text: Option<&str>) -> String {
+    match error_field(text, "code").as_deref() {
+        Some(iamule_control::FOLDER_NOT_COVERING_CODE) => tr(
+            "That folder does not cover everything the agent wants to do. Choose one that does, or allow it only once.",
+        ),
+        Some(iamule_control::FOLDER_REFUSED_CODE) => tr(
+            "That folder cannot be given to an agent: it is too broad, or it holds settings or secrets. Choose another one.",
+        ),
+        Some(iamule_control::CALLS_NOT_SHOWN_CODE) => {
+            tr("It cannot be allowed like this, because it is not shown whole.")
+        }
+        _ => refusal(status, text),
+    }
+}
+
+/// A text field of the `error` of an API body, if it says one.
+fn error_field(text: Option<&str>, field: &str) -> Option<String> {
+    let body = serde_json::from_str::<serde_json::Value>(text?).ok()?;
+    body["error"][field].as_str().map(str::to_string)
+}
+
+/// Why the API refused: its own message, or the status.
+fn refusal(status: ureq::http::StatusCode, text: Option<&str>) -> String {
+    error_field(text, "message").unwrap_or_else(|| format!("the API answered {status}"))
+}
+
 /// An order of the person for the API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Order {
@@ -143,6 +251,44 @@ pub enum Order {
     /// A stopped download, again as it was ordered (what is on disk is kept).
     Resume(String),
     Delete(String),
+    /// Whether the dangerous calls of an agent are held for the person.
+    SetBrake {
+        id: String,
+        brake: bool,
+    },
+    /// Takes back a folder an agent may change files in without being asked.
+    RemoveFolder {
+        id: String,
+        folder: String,
+    },
+    /// Who may receive the questions.
+    /// The level, and the number of the choice (see `scope::Choice`).
+    SetLevel(Level, u64),
+    /// Lists a PC of the person in a group, by its code.
+    AddPeer {
+        id: String,
+        name: String,
+        group: u64,
+    },
+    /// Takes a PC off a group.
+    RemovePeer {
+        id: String,
+        group: u64,
+    },
+    /// A code for another PC to join a group with; it comes as the id of the answer.
+    Invite(u64),
+    /// A new group; its id comes as the id of the answer.
+    CreateGroup(String),
+    RenameGroup {
+        group: u64,
+        name: String,
+    },
+    /// Whether the questions may go to the PCs of a group.
+    SwitchGroup {
+        group: u64,
+        on: bool,
+    },
+    RemoveGroup(u64),
 }
 
 impl Order {
@@ -195,7 +341,60 @@ impl Order {
                 Some(serde_json::json!({ "id": id, "confirm": true, "resume": true }).to_string()),
             ),
             Self::Delete(id) => confirmed("/api/delete", id),
+            Self::SetBrake { id, brake } => (
+                format!("/api/agents/{id}/brake"),
+                Some(serde_json::json!({ "brake": brake }).to_string()),
+            ),
+            Self::RemoveFolder { id, folder } => (
+                format!("/api/agents/{id}/folders/remove"),
+                Some(serde_json::json!({ "folder": folder }).to_string()),
+            ),
+            Self::SetLevel(level, _) => (
+                "/api/scope".into(),
+                Some(serde_json::json!({ "level": level.as_str() }).to_string()),
+            ),
+            Self::AddPeer { id, name, group } => (
+                "/api/own-peers".into(),
+                Some(serde_json::json!({ "id": id, "name": name, "group": group }).to_string()),
+            ),
+            Self::Invite(group) => (
+                "/api/own-peers/invite".into(),
+                Some(serde_json::json!({ "group": group }).to_string()),
+            ),
+            // A code is letters and digits: anything else is kept out of the path.
+            Self::RemovePeer { id, group } => {
+                let id: String = id.chars().filter(char::is_ascii_alphanumeric).collect();
+                (format!("/api/own-peers/{id}?group={group}"), None)
+            }
+            Self::CreateGroup(name) => (
+                "/api/own-groups".into(),
+                Some(serde_json::json!({ "name": name }).to_string()),
+            ),
+            Self::RenameGroup { group, name } => (
+                format!("/api/own-groups/{group}"),
+                Some(serde_json::json!({ "name": name }).to_string()),
+            ),
+            Self::SwitchGroup { group, on } => (
+                format!("/api/own-groups/{group}"),
+                Some(serde_json::json!({ "on": on }).to_string()),
+            ),
+            Self::RemoveGroup(group) => (format!("/api/own-groups/{group}"), None),
         }
+    }
+
+    /// Whether this is an order about who receives the questions.
+    pub fn is_for_the_scope(&self) -> bool {
+        matches!(
+            self,
+            Self::SetLevel(..)
+                | Self::AddPeer { .. }
+                | Self::RemovePeer { .. }
+                | Self::Invite(_)
+                | Self::CreateGroup(_)
+                | Self::RenameGroup { .. }
+                | Self::SwitchGroup { .. }
+                | Self::RemoveGroup(_)
+        )
     }
 
     /// Whether this is an order of the model screens: the library is read again after it.
@@ -213,6 +412,9 @@ impl Order {
 
 const NO_ANSWER: &str = "the API did not answer";
 
+/// More than the API waits for the other PC.
+const ADD_TIMEOUT: Duration = Duration::from_secs(25);
+
 /// Sends `order`: the agent it created or changed, or why not (the API's own
 /// message, or "the API did not answer"). Every order goes as the panel, with
 /// `local_token`.
@@ -222,12 +424,40 @@ pub fn send(
     order: &Order,
     local_token: &str,
 ) -> Result<Agent, String> {
+    let sent = send_as_said(agent, api, order, local_token);
+    match sent {
+        // These say everything in the person's language.
+        Err(why) if order.is_for_the_scope() && why == NO_ANSWER => {
+            Err(tr("The IAMule API did not answer"))
+        }
+        sent => sent,
+    }
+}
+
+fn send_as_said(
+    agent: &ureq::Agent,
+    api: &str,
+    order: &Order,
+    local_token: &str,
+) -> Result<Agent, String> {
     let (path, body) = order.request();
     let url = format!("http://{api}{path}");
-    let mut response = if matches!(order, Order::DeleteAgent(_)) {
+    let deletes = matches!(
+        order,
+        Order::DeleteAgent(_) | Order::RemovePeer { .. } | Order::RemoveGroup(_)
+    );
+    let mut response = if deletes {
         as_panel(agent.delete(url), local_token).call()
     } else {
         let request = agent.post(url).header("content-type", "application/json");
+        let request = match order {
+            // The API asks the other PC before it answers.
+            Order::AddPeer { .. } => {
+                let patience = Some(ADD_TIMEOUT);
+                request.config().timeout_global(patience).build()
+            }
+            _ => request,
+        };
         as_panel(request, local_token).send(body.unwrap_or_default())
     }
     .map_err(|_| NO_ANSWER.to_string())?;
@@ -236,17 +466,53 @@ pub fn send(
     if status.is_success() {
         return serde_json::from_str(&text).map_err(|_| NO_ANSWER.to_string());
     }
-    let message = serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|body| body["error"]["message"].as_str().map(str::to_string));
-    Err(message.unwrap_or_else(|| format!("the API answered {status}")))
+    if order.is_for_the_scope() {
+        let code = error_field(Some(&text), "code");
+        return Err(scope::order_refusal(status.as_u16(), code.as_deref()));
+    }
+    Err(refusal(status, Some(&text)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_answer_is_said_in_words_of_the_window() {
+        let said = |code: &str| {
+            let body = serde_json::json!({ "error": { "message": "raw", "code": code } });
+            answer_refusal(ureq::http::StatusCode::BAD_REQUEST, Some(&body.to_string()))
+        };
+        for code in [
+            iamule_control::FOLDER_NOT_COVERING_CODE,
+            iamule_control::FOLDER_REFUSED_CODE,
+            iamule_control::CALLS_NOT_SHOWN_CODE,
+        ] {
+            assert_ne!(said(code), "raw", "{code}");
+        }
+        assert_eq!(said("other"), "raw");
+    }
     use crate::agents::Busy;
     use crate::testserver::{http, serve, serve_seen};
+
+    #[test]
+    fn a_slow_request_of_the_others_does_not_delay_the_status() {
+        let (told, statuses) = std::sync::mpsc::channel();
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        poll(
+            Duration::from_millis(10),
+            Arc::default(),
+            move || told.send(()).ok().map(|()| true),
+            // As a request that does not come back.
+            move |_| held.recv().is_ok(),
+        );
+        for _ in 0..5 {
+            statuses
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the status goes on");
+        }
+        drop(hold);
+    }
 
     /// The local token of the tests: never the real one.
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -254,7 +520,7 @@ mod tests {
     #[test]
     fn a_200_with_status_json_is_ok() {
         let addr = serve(http("200 OK", r#"{"model":{"chosen":"qwen3-4b"}}"#));
-        match fetch(&agent(), &addr) {
+        match fetch(&agent(), &addr, TOKEN) {
             Fetch::Ok(status) => assert_eq!(status.model.chosen.as_deref(), Some("qwen3-4b")),
             other => panic!("{other:?}"),
         }
@@ -263,18 +529,31 @@ mod tests {
     #[test]
     fn a_503_starting_is_starting() {
         let addr = serve(http("503 Service Unavailable", "starting"));
-        assert!(matches!(fetch(&agent(), &addr), Fetch::Starting));
+        assert!(matches!(fetch(&agent(), &addr, TOKEN), Fetch::Starting));
     }
 
     #[test]
     fn broken_json_is_starting_not_a_panic() {
         let addr = serve(http("200 OK", "{"));
-        assert!(matches!(fetch(&agent(), &addr), Fetch::Starting));
+        assert!(matches!(fetch(&agent(), &addr, TOKEN), Fetch::Starting));
+    }
+
+    #[test]
+    fn the_status_is_asked_for_with_the_local_token() {
+        let (addr, seen) = serve_seen(http("200 OK", "{}"));
+        assert!(matches!(fetch(&agent(), &addr, TOKEN), Fetch::Ok(_)));
+        let request = seen.recv().unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /api/status "), "{request}");
+        let header = format!("{}: {TOKEN}", iamule_control::LOCAL_TOKEN_HEADER);
+        assert!(request.contains(&header), "{request}");
     }
 
     #[test]
     fn a_closed_port_is_down() {
-        assert!(matches!(fetch(&agent(), &closed_port()), Fetch::Down));
+        assert!(matches!(
+            fetch(&agent(), &closed_port(), TOKEN),
+            Fetch::Down
+        ));
     }
 
     fn fixture(name: &str) -> &'static str {
@@ -510,6 +789,149 @@ mod tests {
         assert!(!library.download.running);
         assert_eq!(library.models[1].id, "qwen3.5-0.8b");
         assert!(library.models[2].needs_network);
+    }
+
+    #[test]
+    fn questions_are_asked_and_answered_as_the_panel() {
+        let body = r#"{"questions":[{"id":"a1","expires_in":9}]}"#;
+        let (addr, seen) = serve_seen(http("200 OK", body));
+        let listed = questions(&agent(), &addr, TOKEN).unwrap();
+        assert_eq!((listed[0].id.as_str(), listed[0].expires_in), ("a1", 9));
+        let request = seen.recv().unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /api/questions "), "{request}");
+        assert!(request.contains(TOKEN), "{request}");
+
+        let reply = Answer {
+            id: "a1".into(),
+            allow: true,
+            folder: None,
+        };
+        let (addr, seen) = serve_seen(http("200 OK", "{}"));
+        assert_eq!(answer(&agent(), &addr, TOKEN, &reply), Sent::Taken);
+        let request = seen.recv().unwrap();
+        assert!(request.starts_with("POST /api/questions/a1 "), "{request}");
+        assert!(request.ends_with(r#"{"allow":true}"#), "{request}");
+        assert!(request.contains(TOKEN), "{request}");
+
+        let addr = serve(http("404 Not Found", ""));
+        assert_eq!(answer(&agent(), &addr, TOKEN, &reply), Sent::Gone);
+        let why = r#"{"error":{"message":"an agent cannot be given this folder"}}"#;
+        let addr = serve(http("400 Bad Request", why));
+        assert_eq!(
+            answer(&agent(), &addr, TOKEN, &reply),
+            Sent::Failed("an agent cannot be given this folder".into())
+        );
+    }
+
+    #[test]
+    fn the_level_and_the_list_are_orders_of_the_panel() {
+        let level = Order::SetLevel(Level::MyPcs, 1);
+        assert_eq!(
+            level.request(),
+            ("/api/scope".into(), Some(r#"{"level":"my_pcs"}"#.into()))
+        );
+        let (path, body) = Order::AddPeer {
+            id: "12D3a".into(),
+            name: "desk".into(),
+            group: 2,
+        }
+        .request();
+        assert_eq!(path, "/api/own-peers");
+        let body: serde_json::Value = serde_json::from_str(&body.unwrap()).unwrap();
+        let added = serde_json::json!({ "id": "12D3a", "name": "desk", "group": 2 });
+        assert_eq!(body, added);
+        assert_eq!(
+            Order::Invite(2).request(),
+            (
+                "/api/own-peers/invite".into(),
+                Some(r#"{"group":2}"#.into())
+            )
+        );
+        assert_eq!(
+            Order::CreateGroup("home".into()).request(),
+            ("/api/own-groups".into(), Some(r#"{"name":"home"}"#.into()))
+        );
+        assert_eq!(
+            Order::SwitchGroup {
+                group: 2,
+                on: false
+            }
+            .request(),
+            ("/api/own-groups/2".into(), Some(r#"{"on":false}"#.into()))
+        );
+        let (addr, seen) = serve_seen(http("200 OK", r#"{"removed":true}"#));
+        assert!(send(&agent(), &addr, &Order::RemoveGroup(2), TOKEN).is_ok());
+        let request = seen.recv().unwrap();
+        assert!(
+            request.starts_with("DELETE /api/own-groups/2 "),
+            "{request}"
+        );
+
+        let (addr, seen) = serve_seen(http("200 OK", r#"{"removed":true}"#));
+        let remove = Order::RemovePeer {
+            id: "12D3a".into(),
+            group: 2,
+        };
+        assert!(send(&agent(), &addr, &remove, TOKEN).is_ok());
+        let request = seen.recv().unwrap();
+        assert!(
+            request.starts_with("DELETE /api/own-peers/12D3a?group=2 "),
+            "{request}"
+        );
+        assert!(request.contains(TOKEN), "{request}");
+    }
+
+    #[test]
+    fn a_refused_pc_is_said_in_words_of_the_window() {
+        let why = r#"{"error":{"message":"that PC is listed already","code":"duplicate"}}"#;
+        let addr = serve(http("409 Conflict", why));
+        let add = Order::AddPeer {
+            id: "12D3a".into(),
+            name: String::new(),
+            group: 1,
+        };
+        assert_eq!(
+            send(&agent(), &addr, &add, TOKEN).unwrap_err(),
+            "Ese equipo ya está en el grupo."
+        );
+    }
+
+    #[test]
+    fn the_list_of_pcs_is_read_as_the_panel() {
+        let body = r#"{"me":null,"groups":[{"id":1,"name":"home","on":true,"peers":[{"id":"12D3a","name":"desk","added":1,"connected":true}]}],"peers":[],"max":31}"#;
+        let (addr, seen) = serve_seen(http("200 OK", body));
+        let listed = own_peers(&agent(), &addr, TOKEN).unwrap();
+        assert_eq!(listed.me, None);
+        assert_eq!(listed.groups[0].name, "home");
+        assert_eq!(listed.groups[0].peers[0].name, "desk");
+        assert!(listed.groups[0].peers[0].connected);
+        assert!(seen.recv().unwrap().contains(TOKEN));
+    }
+
+    #[test]
+    fn the_brake_and_the_folders_are_orders_of_an_agent() {
+        let brake = Order::SetBrake {
+            id: "a".into(),
+            brake: false,
+        };
+        assert_eq!(
+            brake.request(),
+            (
+                "/api/agents/a/brake".into(),
+                Some(r#"{"brake":false}"#.into())
+            )
+        );
+        let folder = Order::RemoveFolder {
+            id: "a".into(),
+            folder: "/p".into(),
+        };
+        assert_eq!(
+            folder.request(),
+            (
+                "/api/agents/a/folders/remove".into(),
+                Some(r#"{"folder":"/p"}"#.into())
+            )
+        );
     }
 
     #[test]

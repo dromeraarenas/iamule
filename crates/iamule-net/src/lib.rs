@@ -21,6 +21,7 @@ mod online;
 mod pieces;
 mod protocol;
 mod receipt;
+mod scope;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -48,12 +49,9 @@ pub use chat::{
     IMAGE_MARK, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_IMAGES_BYTES,
 };
 pub use experts::{EXPERTS_PROTOCOL, ExpertRequest, ExpertResponse};
-pub use gateway::{
-    GATEWAY_PROTOCOL, GATEWAY_WOULD_PROTOCOL, GatewayPeer, GatewayRequest, GatewayResponse,
-};
+pub use gateway::{GATEWAY_PROTOCOL, GatewayPeer, GatewayRequest, GatewayResponse};
 pub use holdings::{
-    HOLDINGS_PROTOCOL, HOLDINGS_WOULD_PROTOCOL, Holdings, MAX_DISK_TRAMOS, NO_DISK_MICROS,
-    OFFER_UNIT, Tramo,
+    HOLDINGS_PROTOCOL, Holdings, MAX_DISK_TRAMOS, NO_DISK_MICROS, Next, OFFER_UNIT, Tramo,
 };
 pub use identity::load_or_create as load_or_create_identity;
 pub use ledger::{Account, Ledger, Refused};
@@ -72,6 +70,7 @@ pub use protocol::{
     is_no_room_memory, is_no_room_quota, limit_frame_memory, node_said,
 };
 pub use receipt::{Kind, RECEIPT_PROTOCOL, Receipt};
+pub use scope::{MAX_SCOPE_PEERS, Scope};
 
 /// The version of the network, apart from the app's (`Cargo.toml`): raised, to
 /// the version of the release that brings it, only when a wire protocol changes
@@ -159,6 +158,32 @@ const ONLINE_CHECK_EVERY: Duration = Duration::from_secs(10);
 const GATEWAY_POLL: Duration = Duration::from_secs(2);
 /// What a node serving the gateway answers a stage request from another machine.
 const GATEWAY_ONLY_HERE: &str = "the gateway only serves this machine";
+/// Why nothing is sent to a PC outside the scope of a question.
+const OUT_OF_SCOPE: &str = "not one of the PCs this question may reach";
+
+/// Opens a question to `peer` and sends `request`, once the node's loop has a
+/// direct connection to it ready.
+async fn open_chat(
+    commands: &mpsc::UnboundedSender<Command>,
+    mut control: libp2p_stream::Control,
+    peer: PeerId,
+    request: &ChatRequest,
+) -> Result<ChatReply> {
+    let (reply, reached) = oneshot::channel();
+    commands
+        .send(Command::Reach { peer, reply })
+        .map_err(|_| anyhow!("node stopped"))?;
+    reached
+        .await
+        .map_err(|_| anyhow!("node stopped"))?
+        .map_err(|e| anyhow!(e))?;
+    let open = control.open_stream(peer, CHAT_PROTOCOL);
+    let stream = tokio::time::timeout(CHAT_OPEN_TIMEOUT, open)
+        .await
+        .map_err(|_| anyhow!("no stream to {peer} after {CHAT_OPEN_TIMEOUT:?}"))?
+        .map_err(|e| NotSent(format!("cannot ask {peer}: {e}")))?;
+    ChatReply::ask(peer, stream, request).await
+}
 
 pub struct NodeConfig {
     /// Addresses to listen on, e.g. `/ip4/0.0.0.0/udp/0/quic-v1`.
@@ -399,11 +424,29 @@ pub struct NodeHandle {
     /// Opens the streams questions go over, without the swarm's task.
     chat: libp2p_stream::Control,
     signer: receipt::Signer,
+    /// The PCs what goes out through this handle may reach.
+    scope: Scope,
 }
 
 impl NodeHandle {
     pub fn peer_id(&self) -> PeerId {
         self.peer_id
+    }
+
+    /// This node, reaching only what both this handle and `scope` allow: every
+    /// question, stage, expert call and layer receipt to another PC is refused
+    /// before anything is opened, and the requests that carry a scope say this
+    /// one. Pieces of a model carry nothing of a question and are not held to it.
+    #[must_use]
+    pub fn within(&self, scope: &Scope) -> NodeHandle {
+        NodeHandle {
+            scope: self.scope.narrowed(scope),
+            ..self.clone()
+        }
+    }
+
+    pub fn scope(&self) -> &Scope {
+        &self.scope
     }
 
     /// Runs `request` on the stage served by `peer` and returns its output.
@@ -416,9 +459,13 @@ impl NodeHandle {
     pub async fn forward_expecting(
         &self,
         peer: PeerId,
-        request: StageRequest,
+        mut request: StageRequest,
         cols: Option<u32>,
     ) -> Result<Activations> {
+        request.scope = self.scope.narrowed(&request.scope);
+        if !request.scope.allows(&peer) {
+            return Err(protocol::stage_failed(peer, OUT_OF_SCOPE.into()));
+        }
         let (units, rows) = (layer_tokens(&request), request.hidden.rows);
         let (reply, response) = oneshot::channel();
         self.commands
@@ -445,6 +492,9 @@ impl NodeHandle {
         peer: PeerId,
         request: ExpertRequest,
     ) -> Result<Vec<(u32, Activations)>> {
+        if !self.scope.allows(&peer) {
+            return Err(anyhow!("experts on {peer} refused: {OUT_OF_SCOPE}"));
+        }
         let (reply, response) = oneshot::channel();
         self.commands
             .send(Command::Experts {
@@ -481,22 +531,14 @@ impl NodeHandle {
     /// Needs a direct connection to `peer`, or a direct address it announced:
     /// a client does not ask through the gateway, so a node only the node on
     /// its PC sees cannot be asked.
-    pub async fn chat(&self, peer: PeerId, request: ChatRequest) -> Result<ChatReply> {
-        let (reply, reached) = oneshot::channel();
-        self.commands
-            .send(Command::Reach { peer, reply })
-            .map_err(|_| anyhow!("node stopped"))?;
-        reached
-            .await
-            .map_err(|_| anyhow!("node stopped"))?
-            .map_err(|e| anyhow!(e))?;
-        let mut control = self.chat.clone();
-        let open = control.open_stream(peer, CHAT_PROTOCOL);
-        let stream = tokio::time::timeout(CHAT_OPEN_TIMEOUT, open)
-            .await
-            .map_err(|_| anyhow!("no stream to {peer} after {CHAT_OPEN_TIMEOUT:?}"))?
-            .map_err(|e| NotSent(format!("cannot ask {peer}: {e}")))?;
-        ChatReply::ask(peer, stream, &request).await
+    pub async fn chat(&self, peer: PeerId, mut request: ChatRequest) -> Result<ChatReply> {
+        request.scope = self.scope.narrowed(&request.scope);
+        // Who answers it is a destination too, though `peer` carries it there.
+        let mut reached = std::iter::once(peer).chain(request.to);
+        if !reached.all(|peer| request.scope.allows(&peer)) {
+            return Err(anyhow!("cannot ask {peer}: {OUT_OF_SCOPE}"));
+        }
+        open_chat(&self.commands, self.chat.clone(), peer, &request).await
     }
 
     /// What this node and each peer have done for each other.
@@ -520,6 +562,9 @@ impl NodeHandle {
     /// take it (an older node, or gone) loses nothing, and the next receipt
     /// covers this one's work too.
     pub async fn send_receipt(&self, peer: PeerId, model: &str, session: u64) -> Result<()> {
+        if !self.scope.allows(&peer) {
+            return Err(anyhow!("no receipt to {peer}: {OUT_OF_SCOPE}"));
+        }
         self.signer.send(Kind::Layers, peer, model, session).await
     }
 
@@ -728,11 +773,7 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
                         .with_max_concurrent_streams(MAX_PIECES_STREAMS),
                 )),
                 holdings: DirectOnly::new(request_response::Behaviour::new(
-                    // The first both ends know is the one spoken.
-                    [
-                        (HOLDINGS_WOULD_PROTOCOL, ProtocolSupport::Full),
-                        (HOLDINGS_PROTOCOL, ProtocolSupport::Full),
-                    ],
+                    [(HOLDINGS_PROTOCOL, ProtocolSupport::Full)],
                     request_response::Config::default()
                         .with_request_timeout(HOLDINGS_REQUEST_TIMEOUT)
                         .with_max_concurrent_streams(MAX_HOLDINGS_STREAMS),
@@ -741,15 +782,14 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
                 // A node that does not serve it does not offer it: a client
                 // only asks a node that does.
                 gateway: DirectOnly::new(request_response::Behaviour::new(
-                    // The first both ends know is the one spoken.
-                    [GATEWAY_WOULD_PROTOCOL, GATEWAY_PROTOCOL].map(|protocol| {
-                        let support = if config.gateway == Gateway::Serve {
+                    [(
+                        GATEWAY_PROTOCOL,
+                        if config.gateway == Gateway::Serve {
                             ProtocolSupport::Full
                         } else {
                             ProtocolSupport::Outbound
-                        };
-                        (protocol, support)
-                    }),
+                        },
+                    )],
                     request_response::Config::default()
                         .with_request_timeout(STAGE_REQUEST_TIMEOUT)
                         .with_max_concurrent_streams(MAX_GATEWAY_STREAMS),
@@ -852,9 +892,20 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
         commands: commands_tx,
         chat,
         signer: signer.clone(),
+        scope: Scope::Everyone,
     };
     let own = OwnClients::default();
-    tokio::spawn(chat::accept(questions, events_tx.clone(), own.clone()));
+    let relay = chat::Relay {
+        me: handle.peer_id,
+        commands: handle.commands.downgrade(),
+        chat: handle.chat.clone(),
+    };
+    tokio::spawn(chat::accept(
+        questions,
+        events_tx.clone(),
+        own.clone(),
+        relay,
+    ));
     tokio::spawn(receipt::accept(
         receipts,
         handle.peer_id,
@@ -879,6 +930,7 @@ pub fn spawn(config: NodeConfig) -> Result<(NodeHandle, mpsc::UnboundedReceiver<
             redial,
             own_node,
             own_dials: HashSet::new(),
+            own_restarted: false,
             reachability: Reachability::default(),
             nat: config.nat,
             relay_candidates: HashMap::new(),
@@ -1061,6 +1113,10 @@ struct EventLoop {
     own_node: Vec<Multiaddr>,
     /// The dials of `own_node` on their way.
     own_dials: HashSet<ConnectionId>,
+    /// The node on this PC came back over an address that is not loopback, while the
+    /// connection to its old process still looks alive: it does not know its owner until
+    /// dialed again.
+    own_restarted: bool,
     /// How others can reach this node, as last emitted.
     reachability: Reachability,
     /// Whether this node reserves slots on relays and punches (`NodeConfig::nat`).
@@ -1241,13 +1297,14 @@ impl EventLoop {
     }
 
     /// Using, and without a gateway: dials the node on this PC, whatever name it
-    /// has now, unless it is connected at that address.
+    /// has now, unless it is connected at that address. Also once it started again.
     fn dial_own_node(&mut self) {
-        if self.gateway_peer.is_some() || !self.own_dials.is_empty() {
+        let connected = self.gateway_peer.is_some() && !self.own_restarted;
+        if connected || !self.own_dials.is_empty() {
             return;
         }
         for addr in &self.own_node {
-            if self.dialed.values().any(|(_, at)| at == addr) {
+            if !self.own_restarted && self.dialed.values().any(|(_, at)| at == addr) {
                 continue;
             }
             let dial = DialOpts::unknown_peer_id().address(addr.clone()).build();
@@ -1418,6 +1475,10 @@ impl EventLoop {
         peer: PeerId,
         request: StageRequest,
     ) -> Result<OutboundRequestId, String> {
+        // Checked again: a request relayed for a client did not go through a handle.
+        if !request.scope.allows(&peer) {
+            return Err(OUT_OF_SCOPE.into());
+        }
         self.reach(peer)?;
         Ok(self
             .swarm
@@ -1567,8 +1628,16 @@ impl EventLoop {
                 if nat::is_outside(endpoint.get_remote_address()) {
                     self.outside.insert(connection_id, peer_id);
                 }
+                let own_node = self.gateway == Gateway::Use
+                    && self.loopback.values().any(|peer| *peer == peer_id);
                 if from_this_machine(&endpoint) {
                     self.loopback.insert(connection_id, peer_id);
+                    self.own_restarted = false;
+                } else if own_node && !endpoint.is_relayed() {
+                    // Until its old connection is found dead (seconds), this process would
+                    // pass for a stranger: closed questions would be refused.
+                    self.own_restarted = true;
+                    self.dial_own_node();
                 }
                 // Dialed by this node, not opened by a hole punch (where the
                 // address may be a router's mapping that only works for it).
@@ -1900,12 +1969,15 @@ impl EventLoop {
                 connection_id,
                 message:
                     Message::Request {
-                        request, channel, ..
+                        mut request,
+                        channel,
+                        ..
                     },
             } => {
                 if self.through_relay(peer, connection_id, "stage request") {
                     return;
                 }
+                request.asker = peer;
                 let units = layer_tokens(&request);
                 let (reply, answer) = oneshot::channel();
                 self.emit(NetEvent::StageRequest {
@@ -2423,10 +2495,9 @@ impl EventLoop {
                 let refused = GatewayResponse::Stage(Err(GATEWAY_ONLY_HERE.into()));
                 self.respond_gateway(channel, refused);
             }
-            GatewayRequest::Stage { peer, mut request } => {
-                // The node asked learns who the gateway is, not which of the
-                // processes on this PC asked it.
-                request.asker = *self.swarm.local_peer_id();
+            // The node asked learns who the gateway is, not which of the
+            // processes on this PC asked it: a request names no one.
+            GatewayRequest::Stage { peer, request } => {
                 let (rows, units) = (request.hidden.rows, layer_tokens(&request));
                 let over = (rows == 0).then(|| (request.model.clone(), request.session));
                 match self.send_stage(peer, request) {

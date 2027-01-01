@@ -20,7 +20,7 @@ use iamule_model::{
     ModelConfig, Mtp, MtpDraft, MtpSource, NoDraft, Pace, PieceId, Reuse, SharedLm, Stage,
     StageSpec, media_ids,
 };
-use iamule_net::{ChatMessage, IMAGE_MARK, NodeConfig, NodeHandle, PeerId};
+use iamule_net::{ChatMessage, IMAGE_MARK, NodeConfig, NodeHandle, PeerId, Scope};
 use tokio::sync::{Semaphore, oneshot};
 
 use tokenizers::Tokenizer;
@@ -35,6 +35,7 @@ use crate::draft_vocab;
 use crate::follow::{NetworkModel, turn_model};
 use crate::image_encoder::{self, BadImage, ImageReader, MtmdEncoder, Places};
 use crate::ladder::Ladder;
+use crate::load_progress::{ReadSoFar, Telling};
 use crate::local_gguf::Shelf;
 use crate::manifest::Manifest;
 use crate::models::{self, ModelFile, ModelId};
@@ -321,14 +322,15 @@ pub(crate) fn ensure_pieces(
 pub fn load_ends(model: ModelId, assume_yes: bool) -> Result<Option<(Stage, ModelConfig)>> {
     // On the GPU, if this machine has one.
     let device = iamule_model::stage_device()?;
-    load_ends_on(&default_store(model)?, assume_yes, &device)
+    load_ends_on(&default_store(model)?, assume_yes, &device, &mut |_| {})
 }
 
-/// [`load_ends`] from `store`, onto `device`.
+/// [`load_ends`] from `store`, onto `device`, telling `tell` the bytes read so far.
 fn load_ends_on(
     store: &PieceStore,
     assume_yes: bool,
     device: &Device,
+    tell: &mut (dyn FnMut(u64) + Send),
 ) -> Result<Option<(Stage, ModelConfig)>> {
     let what = "the first and last step";
     let pieces = embedding_pieces(store.manifest());
@@ -343,14 +345,20 @@ fn load_ends_on(
         head: true,
         experts: 0..0,
     };
-    let ends = Stage::load(&mut StoreSource::new(store, &layout), spec, device)?;
+    let mut source = StoreSource::new(store, &layout).telling(tell);
+    let ends = Stage::load(&mut source, spec, device)?;
     Ok(Some((ends, config)))
 }
 
 /// The MTP layer of `model`, which drafts for it, onto `device` (that of the ends
 /// it uses): the `mtp` piece of `store`, downloaded and verified on first use.
 /// `None` if the user declined the download.
-fn load_mtp(store: &PieceStore, assume_yes: bool, device: &Device) -> Result<Option<Mtp>> {
+fn load_mtp(
+    store: &PieceStore,
+    assume_yes: bool,
+    device: &Device,
+    tell: &mut dyn FnMut(u64),
+) -> Result<Option<Mtp>> {
     let what = "the layer that guesses ahead (MTP)";
     if !ensure_piece(store, PieceId::Mtp, what, assume_yes)? {
         return Ok(None);
@@ -359,7 +367,7 @@ fn load_mtp(store: &PieceStore, assume_yes: bool, device: &Device) -> Result<Opt
     let layout = manifest.layout(&store.headers()?)?;
     let config = ModelConfig::from_metadata(&layout.metadata)?;
     let tensors = manifest.mtp_tensors(&store.mtp_headers()?)?;
-    let piece = store.read(&PieceId::Mtp)?;
+    let piece = store.read_telling(&PieceId::Mtp, tell)?;
     // The MTP is the block after the model's last.
     let layer = config.num_layers as u32;
     let mut source = MtpSource::new(&piece, &tensors, layer, &layout.metadata)?;
@@ -631,6 +639,8 @@ pub struct Prepared {
     restarts: Option<Restarts>,
     /// Whether its [`Completion::timing`] keeps every call to every hop.
     measured: bool,
+    /// Whether another node checks a hop of its chain.
+    audit: bool,
 }
 
 impl Prepared {
@@ -664,10 +674,20 @@ impl Prepared {
         self.parts.id
     }
 
+    /// The same, with no node checking another's calls: for a question whose
+    /// scope was chosen by someone who could so choose the checker, and set it
+    /// against a third PC.
+    pub(crate) fn unaudited(self) -> Self {
+        Self {
+            audit: false,
+            ..self
+        }
+    }
+
     /// The same, holding from now on the conversation kept from an earlier turn that it goes
     /// on, if any: out of the pool, nothing that makes room forgets it.
     pub(crate) fn holding_its_chat(self) -> Self {
-        let chat = self.parts.pooled(self.origin, &self.prompt.tokens);
+        let chat = self.parts.pooled(self.origin.clone(), &self.prompt.tokens);
         Self { chat, ..self }
     }
 
@@ -730,6 +750,7 @@ impl Prepared {
             draft_room,
             restarts,
             measured,
+            audit,
         } = self;
         let Prompt {
             tokens: prompt,
@@ -750,9 +771,11 @@ impl Prepared {
         } else {
             0
         };
+        // Nothing of the turn reaches a PC outside the question's scope.
+        let stages = &stages.within(&origin.scope);
         // A cached chain through a node that has just failed would fail the
         // turn as well: drop it and wait for a chain that avoids that node.
-        let mut chat = match chat.or_else(|| parts.pooled(origin, &prompt)) {
+        let mut chat = match chat.or_else(|| parts.pooled(origin.clone(), &prompt)) {
             Some(chat) => chat,
             None => {
                 let (chat, chain) = parts
@@ -765,6 +788,10 @@ impl Prepared {
         // A conversation kept from an earlier turn may hold stages without the whole model
         // that loaded since (or with one let go).
         chat.target.inner.stages = stages.clone();
+        if !audit {
+            chat.target.inner.audit = None;
+            chat.target.inner.audited = false;
+        }
         chat.target.inner.timing = Timing::logging(measured);
         chat.target.inner.turn.tell_when_taken(taken.take());
         chat.target.inner.turn.tell_restarts(restarts);
@@ -1015,6 +1042,7 @@ impl Live for Chat {
         Origin {
             asker: self.target.inner.asker,
             session: self.target.inner.conversation,
+            scope: self.target.inner.stages.scope().clone(),
         }
     }
 
@@ -1174,11 +1202,12 @@ fn load_small(
     file: ModelFile<'static>,
     device: &Device,
     vocab: Option<&DraftVocab>,
+    tell: &mut dyn FnMut(u64),
 ) -> Result<Stage> {
     let path = crate::models_dir::locate(&file);
     let config = ModelConfig::read(&path)?;
     let stage = Stage::load(
-        &mut GgufFile::open(&path)?,
+        &mut Telling::new(GgufFile::open(&path)?, tell),
         StageSpec::full(&config),
         device,
     )?;
@@ -1229,7 +1258,8 @@ impl Drop for ModelParts {
 impl ModelParts {
     /// Loads the parts of `model`, its pieces from `store`,
     /// downloading what is not on this machine as `downloads` says; the ends and
-    /// what drafts (the small model or the MTP) onto `device`.
+    /// what drafts (the small model or the MTP) onto `device`. How far it is goes to
+    /// `read`.
     pub(crate) async fn load(
         model: ModelId,
         store: Arc<PieceStore>,
@@ -1237,6 +1267,7 @@ impl ModelParts {
         downloads: Downloads,
         drafts: &SmallDraft,
         device: Device,
+        read: Arc<ReadSoFar>,
     ) -> Result<Self> {
         if downloads == Downloads::No {
             let pieces = store.clone();
@@ -1273,20 +1304,33 @@ impl ModelParts {
             if !models::ensure(&fetch_dir, &files, assume_yes)? {
                 return Ok(None);
             }
-            let Some((ends, config)) = load_ends_on(&store, assume_yes, &device)? else {
+            let piece_bytes = |id| (store.manifest().piece(&id)).map_or(0, |e| e.bytes());
+            let ends_bytes = piece_bytes(PieceId::Ends);
+            let mtp_bytes = match kind {
+                DraftKind::Mtp(_) => piece_bytes(PieceId::Mtp),
+                _ => 0,
+            };
+            let small_bytes = small.filter(|_| cached.is_none()).map_or(0, |f| f.size);
+            read.start(ends_bytes + small_bytes + mtp_bytes);
+            let mut tell = |done| read.at(done);
+            let Some((ends, config)) = load_ends_on(&store, assume_yes, &device, &mut tell)? else {
                 return Ok(None);
             };
             if let Some(file) = small {
                 let stage = match cached {
                     Some(stage) => stage,
-                    None => Arc::new(load_small(file, &device, vocab.as_ref())?),
+                    None => {
+                        let mut tell = |done| read.at(ends_bytes + done);
+                        Arc::new(load_small(file, &device, vocab.as_ref(), &mut tell)?)
+                    }
                 };
                 return Ok(Some((ends, config, Loaded::Small(stage))));
             }
             if !matches!(kind, DraftKind::Mtp(_)) {
                 return Ok(Some((ends, config, Loaded::Nothing)));
             }
-            let Some(mtp) = load_mtp(&store, assume_yes, ends.device())? else {
+            let mut tell = |done| read.at(ends_bytes + done);
+            let Some(mtp) = load_mtp(&store, assume_yes, ends.device(), &mut tell)? else {
                 eprintln!("Going on without it: one token per call to the nodes, slower.");
                 return Ok(Some((ends, config, Loaded::Nothing)));
             };
@@ -1381,7 +1425,8 @@ impl ModelParts {
     fn pooled(&self, owner: Origin, prompt: &[u32]) -> Option<Chat> {
         // One left out is dropped here.
         self.bind_gpu();
-        let left_out = self.finder.sparing(&HashSet::new(), &self.avoid);
+        let finder = self.finder.within(&owner.scope);
+        let left_out = finder.sparing(&HashSet::new(), &self.avoid);
         take_avoiding(&mut lock(&self.pool), owner, prompt, &left_out, |chat| {
             &chat.target.inner.chain
         })
@@ -1537,6 +1582,10 @@ impl ModelParts {
     }
 
     /// Whether some chain covers the model now, in memory or through disk.
+    pub(crate) fn covered_within(&self, scope: &Scope) -> bool {
+        self.finder.within(scope).covered()
+    }
+
     fn covered(&self) -> bool {
         self.finder.covered()
     }
@@ -1624,7 +1673,7 @@ impl ModelParts {
             None => self.prompt(messages)?,
         };
         let canonical = prompt.clone();
-        self.go_on_as_held(origin, &mut prompt);
+        self.go_on_as_held(origin.clone(), &mut prompt);
         // The held tokens may be more than the text takes: not at the cost of
         // the answer fitting.
         if fit(prompt.tokens.len(), max_tokens, self.context).is_err() {
@@ -1647,6 +1696,7 @@ impl ModelParts {
             draft_room: None,
             restarts: None,
             measured: false,
+            audit: true,
         })
     }
 
@@ -1663,6 +1713,8 @@ impl ModelParts {
         on_wait: &mut (dyn FnMut(&str) + Send),
     ) -> Result<(Chat, Chain)> {
         let model = self.id;
+        let finder = self.finder.within(&origin.scope);
+        let stages = stages.within(&origin.scope);
         let mut logged = false;
         let mut notice = |missing: &Missing, assembling: bool| {
             // The log says it once; the client hears it as long as it waits.
@@ -1682,7 +1734,7 @@ impl ModelParts {
         // Not through a node that just failed as a coordinator, unless only
         // those can run it: then through them, as the last chance. A node that
         // fails while we wait joins the set without restarting the wait.
-        let chain = match (self.finder)
+        let chain = match finder
             .wait_without(
                 coverage,
                 Duration::ZERO,
@@ -1694,11 +1746,14 @@ impl ModelParts {
             Ok(chain) => Ok(chain),
             Err(NoChain::Missing(missing)) => Err(missing),
             Err(NoChain::OnlyThroughThem) => {
-                (self.finder.wait(coverage, Duration::ZERO, &mut notice)).await
+                finder.wait(coverage, Duration::ZERO, &mut notice).await
             }
         };
-        let chain = chain
-            .map_err(|missing| no_chain(&missing, lock(&self.finder.peers).peers().count()))?;
+        let chain = chain.map_err(|missing| {
+            let peers = lock(&finder.peers);
+            let connected = peers.peers().filter(|(peer, _)| finder.scope.allows(peer));
+            no_chain(&missing, connected.count())
+        })?;
         let drafter = self.draft.drafter();
         // The client chose this id for the whole conversation: the nodes must
         // know it as the same session on every turn.
@@ -1706,18 +1761,18 @@ impl ModelParts {
         let chain_hops = hops(&chain);
         let audited = audit_enabled(std::env::var("IAMULE_AUDIT").ok().as_deref());
         let audit = audited
-            .then(|| audit_of(&self.finder, &chain_hops, stages, self.avoid.clone()))
+            .then(|| audit_of(&finder, &chain_hops, &stages, self.avoid.clone()))
             .flatten();
         let target = RemoteTarget {
             timing: Default::default(),
             ends: self.ends.clone(),
-            stages: stages.clone(),
-            model: self.finder.model.clone(),
+            stages,
+            model: finder.model.clone(),
             chain: chain_hops,
             asker: origin.asker,
             conversation: origin.session,
             session,
-            finder: Some(self.finder.clone()),
+            finder: Some(finder),
             turn: TurnState::avoiding(self.avoid.clone()),
             mtp: match &drafter {
                 Drafter::Hidden(draft) => Some(draft.0.clone()),
@@ -1921,7 +1976,8 @@ impl ChatClient {
             None => default_store(model),
         });
         let store = Arc::new(store.await??);
-        let parts = ModelParts::load(model, store, peers, self.downloads, &self.drafts, device);
+        let (drafts, read) = (&self.drafts, Arc::default());
+        let parts = ModelParts::load(model, store, peers, self.downloads, drafts, device, read);
         let parts = parts.await?.avoiding(self.avoid.clone());
         Ok(lock(&slot.parts).insert(Arc::new(parts)).clone())
     }
@@ -2056,6 +2112,7 @@ impl ChatClient {
             Origin {
                 asker: self.node.peer_id(),
                 session: None,
+                scope: Scope::Everyone,
             },
         )
     }
@@ -2070,6 +2127,7 @@ impl ChatClient {
         let owner = Origin {
             asker: self.node.peer_id(),
             session: None,
+            scope: Scope::Everyone,
         };
         // The conversation as each model looked at takes it, with its prompt.
         let mut tried: Vec<(ModelId, Option<Prompted>)> = Vec::new();
@@ -2087,9 +2145,9 @@ impl ChatClient {
             // Decoding the conversations held takes a while: off the runtime's threads.
             let goes_on = match &prompted {
                 Some((_, prompt)) => {
-                    let (parts, mut held) = (p.clone(), prompt.clone());
+                    let (parts, mut held, owner) = (p.clone(), prompt.clone(), owner.clone());
                     let looked = tokio::task::spawn_blocking(move || {
-                        parts.go_on_as_held(owner, &mut held);
+                        parts.go_on_as_held(owner.clone(), &mut held);
                         lock(&parts.pool).goes_on(owner, &held.tokens)
                     });
                     looked.await.unwrap_or(false)
@@ -2204,6 +2262,7 @@ impl ChatClient {
             Origin {
                 asker: self.node.peer_id(),
                 session: None,
+                scope: Scope::Everyone,
             },
         )?;
         let request = Prepared {
@@ -2223,8 +2282,20 @@ impl ChatClient {
         taken: &mut Option<oneshot::Sender<()>>,
     ) -> Result<Completion> {
         let stages = self.node.clone().into();
-        let new_chain = |parts: &ModelParts, chain: &Chain| self.tell_if_slow(parts, chain);
-        let on_wait = &mut |_: &str| {};
+        // Whoever hears the notes of the turn hears what it waits for, and that it no
+        // longer does.
+        let notes = request.restarts.clone();
+        let new_chain = |parts: &ModelParts, chain: &Chain| {
+            if let Some(notes) = &notes {
+                notes.tell(iamule_control::WRITING_HERE);
+            }
+            self.tell_if_slow(parts, chain);
+        };
+        let on_wait = &mut |note: &str| {
+            if let Some(notes) = &notes {
+                notes.tell(note);
+            }
+        };
         (request.answer(&stages, self.coverage, on_text, taken, new_chain, on_wait)).await
     }
 }
@@ -4298,14 +4369,15 @@ mod tests {
         let owner = Origin {
             asker: client.node.peer_id(),
             session: None,
+            scope: Scope::Everyone,
         };
-        let taken = parts.pooled(owner, &prompt.tokens);
+        let taken = parts.pooled(owner.clone(), &prompt.tokens);
         let taken = taken.expect("a warm node keeps its conversation");
         lock(&parts.pool).put(taken);
 
         // The question that goes on with it holds it: making room forgets the rest.
         let ready = parts.clone();
-        let next = ready.ready(&messages, None, Some(1), false, None, owner);
+        let next = ready.ready(&messages, None, Some(1), false, None, owner.clone());
         let mut next = next.unwrap().holding_its_chat();
         parts.forget_pooled();
         lock(&parts.pool).put(next.chat.take().expect("held, not forgotten"));
@@ -4313,11 +4385,12 @@ mod tests {
         // Once it cools the take drops the conversation, as `answer` does, and
         // the new chat avoids the node.
         client.avoid.cool(cold);
-        assert!(parts.pooled(owner, &prompt.tokens).is_none());
+        assert!(parts.pooled(owner.clone(), &prompt.tokens).is_none());
         assert!(lock(&parts.pool).is_empty());
         let stages: Stages = client.node.clone().into();
         let mut on_wait = |_: &str| {};
-        let new_chat = parts.new_chat(&stages, Duration::from_secs(10), false, owner, &mut on_wait);
+        let asked = owner.clone();
+        let new_chat = parts.new_chat(&stages, Duration::from_secs(10), false, asked, &mut on_wait);
         let (chat, _) = tokio::time::timeout(Duration::from_secs(10), new_chat)
             .await
             .expect("a chain through the other node is found")
@@ -4365,6 +4438,7 @@ mod tests {
         let owner = Origin {
             asker: client.node.peer_id(),
             session: None,
+            scope: Scope::Everyone,
         };
         let target = RemoteTarget {
             timing: Default::default(),
@@ -4412,6 +4486,7 @@ mod tests {
             Origin {
                 asker: PeerId::from_bytes(&[0, 2, 1, 1]).unwrap(),
                 session: None,
+                scope: Scope::Everyone,
             }
         }
         fn tokens(&self) -> &[u32] {
@@ -4448,7 +4523,8 @@ mod tests {
         let mut pool = Pool::new();
         pool.put(held());
         let owner = held().owner();
-        let taken = take_avoiding(&mut pool, owner, &prompt, &avoid.without(), |c| &c.chain);
+        let warm = avoid.without();
+        let taken = take_avoiding(&mut pool, owner.clone(), &prompt, &warm, |c| &c.chain);
         assert!(taken.is_some(), "a warm node keeps its conversation");
         pool.put(held());
         avoid.cool(peer);
@@ -5144,6 +5220,7 @@ mod tests {
         let origin = Origin {
             asker: PeerId::random(),
             session: None,
+            scope: Scope::Everyone,
         };
         let prepared = (parts.clone())
             .ready(&messages, Some(prompt), Some(4), false, None, origin)
@@ -5238,5 +5315,127 @@ mod tests {
             let text = chat_prompt(&messages, model);
             assert!(text.contains("<|im_start|>user\n"), "{model}: {text}");
         }
+    }
+
+    /// A client that knows two nodes serving the model, `cold` and `live`, with
+    /// a conversation of `scope` pooled along `cold`; and its prompt.
+    async fn pooled_with(
+        scope: &Scope,
+        cold: PeerId,
+        live: PeerId,
+    ) -> (tempfile::TempDir, ChatClient, Arc<ModelParts>, Vec<u32>) {
+        use iamule_model::testing::{TINY_EXPERTS, TINY_LAYERS, tiny_moe_gguf};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("low.gguf");
+        std::fs::write(&path, tiny_moe_gguf()).unwrap();
+        let ladder = Ladder {
+            rungs: vec![crate::ladder::Rung {
+                id: ModelId::Qwen3_4b,
+                name: "low.gguf".into(),
+                need: 1 << 40,
+                cache_reserve: 0,
+                coordinator: 0,
+            }],
+        };
+        let config = crate::bench::loopback(Vec::new());
+        let models = [(ModelId::Qwen3_4b, path.as_path(), "low.gguf")];
+        let tokenizer = tiny_tokenizer();
+        let client =
+            ChatClient::of_tiny_models(config, ladder, Default::default(), &models, &tokenizer)
+                .await
+                .unwrap();
+        tiny_peer(&client.peers, cold, "low.gguf", true, 0);
+        tiny_peer(&client.peers, live, "low.gguf", true, 0);
+        let parts = client.parts(ModelId::Qwen3_4b).await.unwrap();
+        let prompt: Vec<u32> = (0..64).map(|i| 1 + i % 30).collect();
+        let chain = hops(&vec![(
+            cold,
+            iamule_net::Tramo {
+                layers: 0..TINY_LAYERS,
+                trunk: true,
+                experts: 0..TINY_EXPERTS,
+            },
+        )]);
+        let target = RemoteTarget {
+            timing: Default::default(),
+            ends: parts.ends.clone(),
+            stages: client.node.within(scope).into(),
+            model: "low.gguf".into(),
+            chain,
+            asker: client.node.peer_id(),
+            conversation: None,
+            session: new_session(),
+            finder: None,
+            turn: Default::default(),
+            mtp: None,
+            audit: None,
+            audited: false,
+            seen: Vec::new(),
+            whole: Default::default(),
+            media: Default::default(),
+        };
+        lock(&parts.pool).put(Conversation::going_on(
+            target,
+            Drafter::None,
+            prompt.clone(),
+            0,
+        ));
+        (dir, client, parts, prompt)
+    }
+
+    fn asked_with(client: &ChatClient, scope: Scope) -> Origin {
+        Origin {
+            asker: client.node.peer_id(),
+            session: None,
+            scope,
+        }
+    }
+
+    /// The nodes of the new chain a question of `owner` takes.
+    async fn new_chain_of(client: &ChatClient, parts: &ModelParts, owner: Origin) -> Vec<PeerId> {
+        let stages: Stages = client.node.clone().into();
+        let mut on_wait = |_: &str| {};
+        let asked = owner.clone();
+        let new_chat = parts.new_chat(&stages, Duration::from_secs(10), false, asked, &mut on_wait);
+        let (chat, _) = tokio::time::timeout(Duration::from_secs(10), new_chat)
+            .await
+            .expect("a chain within the scope is found")
+            .unwrap();
+        // It is kept as a conversation of that scope alone.
+        assert_eq!(chat.owner(), owner);
+        chat.target.inner.chain.iter().map(|hop| hop.peer).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chat_that_becomes_closed_leaves_its_old_chain() {
+        let (cold, live) = (PeerId::random(), PeerId::random());
+        let (_dir, client, parts, prompt) = pooled_with(&Scope::Everyone, cold, live).await;
+        let closed = asked_with(&client, Scope::only([live]));
+        assert!(parts.pooled(closed.clone(), &prompt).is_none());
+        assert_eq!(new_chain_of(&client, &parts, closed).await, [live]);
+        // The open conversation is still there for an open question.
+        let open = asked_with(&client, Scope::Everyone);
+        assert!(parts.pooled(open, &prompt).is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shorter_list_starts_another_chain() {
+        let (cold, live) = (PeerId::random(), PeerId::random());
+        let both = Scope::only([cold, live]);
+        let (_dir, client, parts, prompt) = pooled_with(&both, cold, live).await;
+        let shorter = asked_with(&client, Scope::only([live]));
+        assert!(parts.pooled(shorter.clone(), &prompt).is_none());
+        assert_eq!(new_chain_of(&client, &parts, shorter).await, [live]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_same_scope_goes_on_from_its_cache() {
+        let (cold, live) = (PeerId::random(), PeerId::random());
+        let both = Scope::only([cold, live]);
+        let (_dir, client, parts, prompt) = pooled_with(&both, cold, live).await;
+        // The same PCs, listed in another order.
+        let again = asked_with(&client, Scope::only([live, cold]));
+        let chat = parts.pooled(again, &prompt).expect("the same conversation");
+        assert_eq!(chat.target.inner.chain[0].peer, cold);
     }
 }

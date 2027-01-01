@@ -29,9 +29,9 @@ fn switching_language_retranslates_the_window() {
         "the open window is retranslated"
     );
     assert!(!has_label(&window, "Idioma"), "nothing is left in Spanish");
-    assert_eq!(i18n::tr("Peers"), "Peers");
+    assert_eq!(i18n::tr("nothing"), "nothing");
 
     i18n::select("es");
     assert!(has_label(&window, "Idioma"));
-    assert_eq!(i18n::tr("Peers"), "Nodos");
+    assert_eq!(i18n::tr("nothing"), "nada");
 }

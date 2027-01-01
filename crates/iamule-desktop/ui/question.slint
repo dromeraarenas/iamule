@@ -1,0 +1,198 @@
+import { Button, Palette, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// One tool call the answer asks the agent to run, with nothing in it hidden.
+export struct AskedCall {
+    name: string,
+    arguments: string,
+}
+
+// Asks the person about the calls the API is holding back. A small window of its
+// own, on top of the others: the main one may be hidden. A new one is built for
+// each question, so nothing of the last one (focus, scroll) is carried over.
+export component QuestionWindow inherits Window {
+    title: @tr("IAMule asks you");
+    icon: @image-url("../../../assets/icon/iamule.svg");
+    // Not while the folder dialog is open: it would be under this window.
+    always-on-top: !root.picking;
+    min-width: 560px;
+    min-height: 560px;
+    preferred-width: 600px;
+    preferred-height: 620px;
+    background: Theme.background;
+
+    in property <string> theme: "dark";
+    // Who asks, and what the calls do, in plain words.
+    in property <string> agent;
+    in property <string> summary;
+    in property <[AskedCall]> calls;
+    // How many calls are not listed for needing no permission; empty for none.
+    in property <string> others;
+    // What it means that the calls are not shown whole; empty when they are.
+    in property <string> not-shown;
+    // Off for calls the person cannot see enough of.
+    in property <bool> can-allow: true;
+    // Offer to remember `folder`.
+    in property <bool> remember;
+    in property <string> folder;
+    // The buttons that allow are off until the question has been up a moment.
+    in property <bool> armed;
+    in property <bool> sending;
+    in property <bool> picking;
+    // Why the last answer was not taken.
+    in property <string> error;
+    in property <int> seconds-left;
+    callback deny();
+    callback allow();
+    callback allow-always();
+    callback choose-folder();
+
+    function apply-theme() {
+        Theme.mode = root.theme;
+        Palette.color-scheme = root.theme == "dark" ? ColorScheme.dark : root.theme == "light" ? ColorScheme.light : ColorScheme.unknown;
+    }
+    init => {
+        root.apply-theme();
+    }
+    changed theme => {
+        root.apply-theme();
+    }
+
+    FocusScope {
+        focus-on-tab-navigation: false;
+        // Intro presses no button: nothing is allowed by someone who was typing.
+        capture-key-pressed(event) => {
+            if event.text == Key.Return {
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            padding: Theme.space-xl;
+            spacing: Theme.space-m;
+            Text {
+                text: root.agent;
+                color: Theme.text;
+                font-size: Theme.font-title;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            Text {
+                text: root.summary;
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 100px;
+                background: Theme.surface;
+                border-radius: Theme.radius-m;
+                border-width: 1px;
+                border-color: Theme.border;
+                ScrollView {
+                    VerticalLayout {
+                        padding: Theme.space-m;
+                        padding-right: Theme.scrollbar;
+                        spacing: Theme.space-s;
+                        alignment: start;
+                        for call in root.calls: VerticalLayout {
+                            spacing: Theme.space-xs;
+                            Text {
+                                text: call.name;
+                                color: Theme.muted;
+                                font-family: Theme.font-mono;
+                                font-weight: 700;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: call.arguments;
+                                color: Theme.text;
+                                font-family: Theme.font-mono;
+                                font-size: Theme.font-small;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+            if root.others != "": Text {
+                text: root.others;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+            if root.not-shown != "": Text {
+                text: root.not-shown;
+                color: Theme.warn;
+                wrap: word-wrap;
+            }
+            if root.remember: VerticalLayout {
+                spacing: Theme.space-s;
+                HorizontalLayout {
+                    spacing: Theme.space-m;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: @tr("Folder: {}", root.folder);
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    Button {
+                        text: @tr("Choose another folder…");
+                        enabled: !root.sending && !root.picking;
+                        clicked => {
+                            root.choose-folder();
+                        }
+                    }
+                }
+                Text {
+                    text: @tr("“Always allow” lets this agent create, change and delete files in this folder and its subfolders until you remove it. The terminal and the internet will still ask.");
+                    color: Theme.muted;
+                    font-size: Theme.font-small;
+                    wrap: word-wrap;
+                }
+            }
+            if root.error != "": Text {
+                text: root.error;
+                color: Theme.bad;
+                wrap: word-wrap;
+            }
+            Text {
+                text: @tr("Whoever wrote this order may be a stranger. Allow it only if you understand it.");
+                color: Theme.text;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            Text {
+                text: @tr("It is denied on its own in {} s.", root.seconds-left);
+                color: Theme.muted;
+                font-size: Theme.font-small;
+            }
+            HorizontalLayout {
+                spacing: Theme.space-m;
+                alignment: end;
+                Button {
+                    text: @tr("Deny");
+                    enabled: !root.sending;
+                    clicked => {
+                        root.deny();
+                    }
+                }
+                Button {
+                    text: @tr("Allow once");
+                    enabled: root.armed && root.can-allow && !root.sending;
+                    clicked => {
+                        root.allow();
+                    }
+                }
+                if root.remember: Button {
+                    text: @tr("Always allow in this folder");
+                    enabled: root.armed && !root.sending && !root.picking;
+                    clicked => {
+                        root.allow-always();
+                    }
+                }
+            }
+        }
+    }
+}

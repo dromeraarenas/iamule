@@ -1,10 +1,11 @@
 //! A node's coordinator (cliente ligero, 3.3): it answers the questions clients
-//! send over `/iamule/chat/0.1.0` about the model the node serves part of. It
+//! send over `/iamule/chat/0.3.0` about the model the node serves part of. It
 //! tokenizes, runs the model's ends and its draft, and calls the chain, itself
 //! included, with the very loop a client runs ([`Prepared::answer`]), sending
 //! the text back as it is written.
 //!
-//! - **What it loads**, per model, the first time it is asked: what a client
+//! - **What it loads**, per model, once it holds the model whole and has memory to
+//!   spare ([`Coordinator::stay_ready`]) or the first time it is asked: what a client
 //!   loads (the tokenizer, the ends, the small draft model or the MTP), from
 //!   the node's store, downloading what is missing if the node may download. On
 //!   the node's GPU when it has one with room and the model's layers may go
@@ -32,7 +33,7 @@ use anyhow::Result;
 use candle_core::Device;
 use clap::ValueEnum;
 use iamule_model::LOOKUP_MAX;
-use iamule_net::{ChatChunk, ChatErrorKind, ChatRequest, FinishReason, PeerId};
+use iamule_net::{ChatChunk, ChatErrorKind, ChatRequest, FinishReason, PeerId, Scope};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::{info, warn};
 
@@ -48,6 +49,7 @@ use crate::conversation::Origin;
 use crate::engine::{Asked, Facts, serves_whole};
 use crate::image_encoder::{BadImage, Preparing, encoder_memory};
 use crate::llama::{self, LlamaModel};
+use crate::load_progress::ReadSoFar;
 use crate::manifest::Manifest;
 use crate::memory::{self, Meter, fits};
 use crate::models::{self, ModelId};
@@ -63,6 +65,16 @@ use crate::whole::{WholeLocal, whole_on_gpu};
 const TURNS: usize = MAX_PARALLEL;
 /// How long after a failed load of a model in llama.cpp the node tries again.
 const WHOLE_RETRY: Duration = Duration::from_secs(300);
+/// How often a node looks whether it can get ready to coordinate before it is asked.
+const READY_EVERY: Duration = Duration::from_secs(3);
+/// How long until it looks again at a model with no room, or not all here.
+const READY_RETRY: Duration = Duration::from_secs(60);
+/// Invitations looked at at once.
+const JOINS: usize = 2;
+/// Memory left free, besides what any load leaves, by one nobody asked for yet.
+const READY_SPARE: u64 = 512 << 20;
+/// How often who waits for a load hears how far it is.
+const TOLD_EVERY: Duration = Duration::from_millis(500);
 /// Questions waiting or being answered: one more is refused.
 const QUESTIONS: usize = 16;
 /// The same for one PC.
@@ -99,6 +111,9 @@ pub(crate) struct Source {
     pub(crate) gguf: Option<PathBuf>,
     /// What it loaded already: nothing, but in tests.
     pub(crate) loaded: Loads,
+    /// The list of the owner's PCs: the only others whose closed questions are
+    /// answered. Without one, none is.
+    pub(crate) own_list: Option<PathBuf>,
 }
 
 impl Source {
@@ -111,6 +126,7 @@ impl Source {
             engine: Asked::Candle,
             gguf: None,
             loaded: Loads::default(),
+            own_list: None,
         }
     }
 
@@ -156,6 +172,8 @@ struct Slot {
     name: String,
     /// Held while its parts load: they load once.
     loading: tokio::sync::Mutex<()>,
+    /// How far that load is.
+    read: Arc<ReadSoFar>,
     kept: Mutex<Option<Kept>>,
     /// The model whole in llama.cpp, with the GPU bytes it takes. The model is `None`
     /// only in tests that count bytes.
@@ -170,6 +188,7 @@ impl Slot {
         Self {
             name,
             loading: Default::default(),
+            read: Arc::default(),
             kept: Mutex::new(kept),
             whole: Mutex::new((None, 0)),
             whole_tried: Mutex::new(None),
@@ -327,6 +346,16 @@ pub(crate) struct Coordinator {
     aliases: Aliases,
     /// The one large text being tokenized (see [`LARGE_TEXT`]).
     large_texts: Arc<Semaphore>,
+    /// The PCs whose invitation is being looked at (see [`JOINS`]).
+    joins: Arc<Semaphore>,
+}
+
+/// What a PC without a valid invitation hears.
+fn invitation_over() -> ChatChunk {
+    ChatChunk::Error {
+        kind: ChatErrorKind::NotListed,
+        message: "that invitation is over".into(),
+    }
 }
 
 /// What a coordinator loaded, by model, and what the conversations it answers
@@ -351,6 +380,7 @@ impl Coordinator {
         counters: Arc<Counters>,
     ) -> Self {
         let loads = Arc::new(std::mem::take(&mut source.loaded));
+        source.own_list = source.own_list.take().or_else(|| lock(&peers).own_list());
         Self {
             stages,
             peers,
@@ -363,6 +393,7 @@ impl Coordinator {
             counters,
             aliases: Aliases::new(),
             large_texts: Arc::new(Semaphore::new(1)),
+            joins: Arc::new(Semaphore::new(JOINS)),
         }
     }
 
@@ -380,6 +411,35 @@ impl Coordinator {
         request: ChatRequest,
         reply: mpsc::Sender<ChatChunk>,
     ) {
+        if request.model == crate::own_peers::JOIN_MODEL {
+            let secret = (request.messages.into_iter().next()).map(|m| m.content);
+            let secret = secret.filter(|secret| crate::own_peers::is_secret(secret));
+            // Anyone may ask, as often as they like: few at once, and no other waits.
+            let permit = self.joins.clone().try_acquire_owned();
+            let coordinator = self.clone();
+            tokio::spawn(async move {
+                let last = match (secret, permit) {
+                    (None, _) => invitation_over(),
+                    (_, Err(_)) => ChatChunk::Error {
+                        kind: ChatErrorKind::NoRoom,
+                        message: "too many PCs are joining".into(),
+                    },
+                    (Some(secret), Ok(permit)) => {
+                        // It reads and writes files.
+                        let join = move || {
+                            let _permit = permit;
+                            coordinator.join(peer, own, &secret)
+                        };
+                        let Ok(last) = tokio::task::spawn_blocking(join).await else {
+                            return;
+                        };
+                        last
+                    }
+                };
+                let _ = reply.send(last).await;
+            });
+            return;
+        }
         let coordinator = self.clone();
         let drain = lock(&self.peers).drain();
         tokio::spawn(async move {
@@ -408,13 +468,70 @@ impl Coordinator {
         });
     }
 
+    /// Refuses a question this node has no business with: one that may not reach
+    /// it, or a closed one of another PC its owner does not list.
+    fn may_take(&self, peer: PeerId, own: bool, scope: &Scope) -> Result<(), Refusal> {
+        let says = if !scope.allows(&self.stages.peer_id()) {
+            "the question may not reach this PC"
+        } else if scope.is_closed() && !own && !self.lists(&peer) {
+            "this PC does not list yours as one of its own: add it there too"
+        } else {
+            return Ok(());
+        };
+        Err(Refusal::new(ChatErrorKind::NotListed, says))
+    }
+
+    /// Lists `peer` as one of the owner's PCs if it brings the invitation they gave it.
+    fn join(&self, peer: PeerId, own: bool, secret: &str) -> ChatChunk {
+        let list = self.source.own_list.as_deref();
+        let me = self.stages.peer_id();
+        let joined =
+            !own && list.is_some_and(|list| crate::own_peers::accept(list, secret, peer, me));
+        if joined {
+            info!(%peer, "a PC joined this one's group with its invitation");
+        } else {
+            // Anyone may try: not a line of the log each time.
+            tracing::debug!(%peer, "a PC without a valid invitation asked to join");
+        }
+        match joined {
+            true => ChatChunk::Done {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_tokens: 0,
+                finish: FinishReason::Stop,
+            },
+            false => invitation_over(),
+        }
+    }
+
+    fn lists(&self, peer: &PeerId) -> bool {
+        let list = self.source.own_list.as_deref();
+        list.is_some_and(|list| crate::own_peers::ids_of_all_groups(list).contains(peer))
+    }
+
+    /// What is left of the closed `scope` of a question of this PC: a group may have
+    /// been turned off, or a PC taken off it, while the question waited.
+    fn still_allowed(&self, scope: &Scope) -> Scope {
+        let Some(list) = self.source.own_list.as_deref() else {
+            return scope.clone();
+        };
+        let on = crate::own_peers::ids_of_groups_on(list);
+        let me = self.stages.peer_id();
+        // Not the level of now: a wider one does not open a question asked closed.
+        scope.narrowed(&crate::own_peers::scope_of(
+            iamule_control::Level::MyPcs,
+            &on,
+            me,
+        ))
+    }
+
     /// Answers `request` of `peer`, sending the text through `reply` as it is
     /// written: the last chunk to send.
     async fn answer(
         self: &Arc<Self>,
         peer: PeerId,
         own: bool,
-        request: ChatRequest,
+        mut request: ChatRequest,
         reply: &mpsc::Sender<ChatChunk>,
     ) -> Result<ChatChunk, Unanswered> {
         let name = request.model.as_str();
@@ -425,6 +542,7 @@ impl Coordinator {
             return Err(Refusal::new(ChatErrorKind::ModelNotServed, says).into());
         }
         drop(held);
+        self.may_take(peer, own, &request.scope)?;
         let narrator = Arc::new(Narrator::new(reply.clone()));
         let place = self.turns.admit(peer, own)?;
         if place.must_wait() {
@@ -437,21 +555,44 @@ impl Coordinator {
         narrator.working();
         self.loads.let_go_but(name);
         if !self.loads.is_loaded(name) {
-            narrator.say(&format!("loading what coordinating {name} takes"));
+            narrator.say(&loading_note(name, None));
         }
-        let kept = tokio::select! {
-            kept = self.parts(name) => kept?,
-            _ = reply.closed() => return Err(Unanswered::Gone),
+        let mut parts = std::pin::pin!(self.parts(name));
+        let kept = loop {
+            tokio::select! {
+                kept = &mut parts => break kept?,
+                _ = reply.closed() => return Err(Unanswered::Gone),
+                _ = tokio::time::sleep(TOLD_EVERY) => {
+                    if let Some(percent) = self.loads.slot(name).read.percent() {
+                        narrator.say(&loading_note(name, Some(percent)));
+                    }
+                }
+            }
         };
-        narrator.working();
-        let whole = self.whole(name, &kept).await;
+        let whole = self.whole(name, &kept, &narrator).await;
+        // Said if something loaded: how far that was no longer stands.
+        narrator.say(WORKING);
+        if own && request.scope.is_closed() {
+            request.scope = self.still_allowed(&request.scope);
+        }
         let messages: Vec<Message> = request.messages.into_iter().map(Message::from).collect();
         let max_tokens = request.max_tokens.map(|n| n as usize);
         let parts = kept.parts.clone();
+        // A closed question that cannot be covered says so now: the PCs it may
+        // reach are not waited for.
+        if request.scope.is_closed() && !parts.covered_within(&request.scope) {
+            let says = "the PCs the question may reach do not serve the whole model";
+            return Err(Refusal::new(ChatErrorKind::NotCovered, says).into());
+        }
         if own {
             parts.mark_own(peer);
         }
-        let session = request.conversation.map(|id| self.aliases.of(&peer, id));
+        // Whoever names the PCs of a question could name the one that checks a hop.
+        let audit = own || !request.scope.is_closed();
+        // Kept to by the turn itself (`Prepared::answer`): its chain, its stages and
+        // what they ask of others.
+        let scope = request.scope;
+        let session = (request.conversation).map(|id| self.aliases.of(&peer, id, &scope));
         // Refused by its size before paying for the tokenizer, which takes many times
         // the text's size in memory.
         let bytes: usize = messages
@@ -510,6 +651,7 @@ impl Coordinator {
                 Origin {
                     asker: peer,
                     session,
+                    scope,
                 },
             )
         })
@@ -530,6 +672,10 @@ impl Coordinator {
         // The conversation it goes on is held first, or making room for it below would forget it
         // and the question would read it all again.
         let prepared = prepared.holding_its_chat();
+        let prepared = match audit {
+            true => prepared,
+            false => prepared.unaudited(),
+        };
         // Conversations kept for later turns hold llama.cpp sessions on the GPU too: with no room
         // for this one they go, others' first; this PC's only for a question of this PC.
         if let Some(whole) = &whole {
@@ -669,7 +815,7 @@ impl Coordinator {
     /// The model announced as `name` whole in llama.cpp, for the turns this node answers
     /// alone: loaded the first time the node holds all of it on its GPU and a second copy
     /// of the weights fits there. `None` means candle answers.
-    async fn whole(&self, name: &str, kept: &Kept) -> Option<Arc<WholeLocal>> {
+    async fn whole(&self, name: &str, kept: &Kept, narrator: &Narrator) -> Option<Arc<WholeLocal>> {
         if !matches!(self.source.engine, Asked::Auto | Asked::Llama) {
             return None;
         }
@@ -714,6 +860,8 @@ impl Coordinator {
                 let gpu = memory::Gpu::new(held.trunk[0].device()).ok()??;
                 Some(Arc::new(gpu) as Arc<dyn Meter>)
             });
+        // A second copy of the weights takes a while: said, as the rest of the load.
+        narrator.say(&loading_note(name, None));
         let outcome = match gpu_meter {
             Some(meter) => self
                 .load_whole(model, meter.clone())
@@ -779,6 +927,73 @@ impl Coordinator {
         Ok((llama, measured.clamp(size / 2, 2 * size)))
     }
 
+    /// Gets ready, now and at each change of model, before anyone asks. Never returns.
+    pub(crate) async fn stay_ready(self: Arc<Self>) {
+        let mut looked = None;
+        loop {
+            tokio::time::sleep(READY_EVERY).await;
+            self.get_ready(&mut looked).await;
+        }
+    }
+
+    /// Loads what coordinating takes of the model this node holds whole, so that the
+    /// first question does not wait for it: with everything here and memory to spare.
+    /// Once per model (`looked`, the last one, and when to look again if it is not
+    /// done): what memory called back is not loaded again until someone asks.
+    async fn get_ready(self: &Arc<Self>, looked: &mut Option<(Arc<str>, Option<Instant>)>) {
+        let held = current(&self.shared);
+        let name = held.model.clone();
+        let whole = held.disk.is_empty()
+            && (held.trunk.first())
+                .is_some_and(|stage| held.trunk_layers() == Some(0..stage.config().trunk_len()));
+        drop(held);
+        let over = (looked.as_ref()).is_some_and(|(model, again)| {
+            *model == name && again.is_none_or(|again| Instant::now() < again)
+        });
+        if !whole || over {
+            return;
+        }
+        if lock(&self.peers).startup() != Some(&iamule_control::Startup::Ready) {
+            return;
+        }
+        if self.loads.is_loaded(&name) {
+            *looked = Some((name, None));
+            return;
+        }
+        // It looks for every file on the disks: not every few seconds.
+        *looked = Some((name.clone(), Some(Instant::now() + READY_RETRY)));
+        // What the model before took is room for this one.
+        self.loads.let_go_but(&name);
+        let Some(need) = self.ready_bytes(&name).await else {
+            return;
+        };
+        let meter = (self.source.gpu.as_ref())
+            .filter(|gpu| !gpu.device.is_cpu())
+            .map_or(&self.meter, |gpu| &gpu.meter);
+        if !fits(&**meter, need + READY_SPARE) {
+            return;
+        }
+        *looked = Some((name.clone(), None));
+        if let Err(Refusal { message, .. }) = self.parts(&name).await {
+            warn!(model = %name, "not ready to coordinate before being asked: {message}");
+        }
+    }
+
+    /// The bytes coordinating the model announced as `name` takes; `None` if some are
+    /// not on this PC or its store is not one the node has open.
+    async fn ready_bytes(&self, name: &str) -> Option<u64> {
+        let model = model_named(name)?;
+        let manifest = Manifest::builtin(model);
+        let store = (self.source.stores.iter())
+            .find(|store| std::ptr::eq(store.manifest(), manifest))?
+            .clone();
+        let needed = tokio::task::spawn_blocking(move || needed(model, &store));
+        let needed = needed.await.ok()?.ok()?;
+        let here = needed.iter().all(|n| n.here);
+        let files: u64 = needed.iter().map(|n| n.bytes).sum();
+        here.then_some(files + cut_head_bytes(model).ok()?)
+    }
+
     /// The parts of the model announced as `name`, loaded the first time. The
     /// load goes on if the asker leaves, and whoever asks next waits for it.
     async fn parts(self: &Arc<Self>, name: &str) -> Result<Kept, Refusal> {
@@ -792,7 +1007,7 @@ impl Coordinator {
             if let Some(kept) = lock(&slot.kept).clone() {
                 return Ok(kept);
             }
-            let kept = coordinator.load(&slot.name).await?;
+            let kept = coordinator.load(&slot.name, slot.read.clone()).await?;
             info!(
                 model = slot.name,
                 mb = kept.bytes >> 20,
@@ -807,8 +1022,11 @@ impl Coordinator {
 
     /// Loads the parts of the model announced as `name` from its store, if this
     /// PC has the memory for them and the files are here or may be downloaded:
-    /// on the GPU if it may go there and has room, else on the CPU.
-    async fn load(&self, name: &str) -> Result<Kept, Refusal> {
+    /// on the GPU if it may go there and has room, else on the CPU. How far it is goes
+    /// to `read`.
+    async fn load(&self, name: &str, read: Arc<ReadSoFar>) -> Result<Kept, Refusal> {
+        // How far an earlier load got says nothing of this one.
+        read.start(0);
         let not_served = |says: String| Refusal::new(ChatErrorKind::ModelNotServed, says);
         let model =
             model_named(name).ok_or_else(|| not_served(format!("{name} is no model of IAMule")))?;
@@ -856,7 +1074,8 @@ impl Coordinator {
         };
         let before = meter.own_ram().ok();
         let (peers, downloads) = (self.peers.clone(), self.source.downloads);
-        let parts = ModelParts::load(model, store, peers, downloads, &self.drafts, device);
+        let drafts = &self.drafts;
+        let parts = ModelParts::load(model, store, peers, downloads, drafts, device, read);
         let parts = (parts.await).map_err(|e| {
             Refusal::internal(e.context(format!("loading what coordinating {model} takes")))
         })?;
@@ -870,6 +1089,14 @@ impl Coordinator {
             memory,
             ram,
         })
+    }
+}
+
+/// What who waits hears while what coordinating `name` takes loads.
+fn loading_note(name: &str, percent: Option<u64>) -> String {
+    match percent {
+        Some(percent) => format!("loading what coordinating {name} ({percent}%) takes"),
+        None => format!("loading what coordinating {name} takes"),
     }
 }
 
@@ -1194,8 +1421,9 @@ impl Narrator {
         lock(&self.state).reason = WORKING.to_owned();
     }
 
-    /// The answer reads the conversation again: said at once, whether or not
-    /// its text had started, and repeated until text comes again.
+    /// The answer reads the conversation, a long stretch of it or all of it
+    /// again: said at once, whether or not its text had started, and repeated
+    /// until text comes again.
     fn restarted(&self, note: String) {
         let mut notes = lock(&self.state);
         if !notes.stopped {
@@ -1407,7 +1635,7 @@ pub(crate) mod tests {
     use iamule_model::testing::TINY_LAYERS;
     use iamule_model::{NoExperts, is_media};
     use iamule_net::{
-        ChatMessage, ChatReply, Holdings, IMAGE_MARK, Multiaddr, NodeHandle, Protocol,
+        ChatMessage, ChatReply, Holdings, IMAGE_MARK, Multiaddr, NodeHandle, Protocol, Scope,
     };
     use tokenizers::Tokenizer;
     use tokio::time::timeout;
@@ -1418,7 +1646,7 @@ pub(crate) mod tests {
     use crate::image_encoder::tests::Weighing;
     use crate::image_encoder::{FakeEncoder, ImageReader, encoder_memory};
     use crate::ladder::{Ladder, Rung, Waits};
-    use crate::node::tests::{Dial, TINY, tiny_file, tramo};
+    use crate::node::tests::{Dial, TINY, hidden, request_for, tiny_file, tramo};
     use crate::node::{Held, Job, Measure, run_node_with_jobs};
 
     // ---- What it says, and when ----
@@ -1808,6 +2036,18 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn a_load_says_how_far_it_is_when_it_knows() {
+        assert_eq!(
+            loading_note(TINY, None),
+            format!("loading what coordinating {TINY} takes")
+        );
+        assert_eq!(
+            loading_note(TINY, Some(43)),
+            format!("loading what coordinating {TINY} (43%) takes")
+        );
+    }
+
     // ---- Its memory ----
 
     fn tiny_parts(path: &Path, name: &str) -> Arc<ModelParts> {
@@ -1919,6 +2159,7 @@ pub(crate) mod tests {
         let held = Held::trunk(stage).of(TINY);
         let shared: Shared = Arc::new(std::sync::RwLock::new(Arc::new(held)));
         let (node, _events) = iamule_net::spawn(loopback(vec![])).unwrap();
+        let narrator = Narrator::new(mpsc::channel(1).0);
         for engine in [Asked::Candle, Asked::Auto, Asked::Llama] {
             let source = Source {
                 engine,
@@ -1932,7 +2173,8 @@ pub(crate) mod tests {
                 Dial::roomy(),
                 Arc::new(Counters::default()),
             );
-            assert!(coordinator.whole(TINY, &kept).await.is_none(), "{engine:?}");
+            let whole = coordinator.whole(TINY, &kept, &narrator).await;
+            assert!(whole.is_none(), "{engine:?}");
             assert_eq!(coordinator.loads().usage().of(Memory::Gpu), Side::default());
         }
     }
@@ -2093,6 +2335,8 @@ pub(crate) mod tests {
             max_tokens: Some(12),
             stop: stop.iter().map(|s| s.to_string()).collect(),
             conversation: None,
+            scope: Scope::Everyone,
+            to: None,
         }
     }
 
@@ -2932,6 +3176,7 @@ pub(crate) mod tests {
         let gpu = GpuSide {
             device: Device::Cpu,
             meter: dial.clone(),
+            dense_only: false,
         };
         let node = whole_node(Asked::Auto, Some(gpu), true).await;
         let messages = vec![says("user", STORY)];
@@ -3221,6 +3466,7 @@ pub(crate) mod tests {
             let origin = Origin {
                 asker: pc.peer_id(),
                 session: Some(5),
+                scope: Scope::Everyone,
             };
             let prepared = (parts.clone())
                 .ready(messages, None, Some(24), false, None, origin)
@@ -3292,5 +3538,395 @@ pub(crate) mod tests {
             ),
             "{last:?}"
         );
+    }
+
+    /// Another node of the network of `front`, serving `layers` of the model.
+    async fn joining(path: &Path, layers: Range<u32>, front: &Coordinating) -> Coordinating {
+        let tokenizer = tiny_tokenizer();
+        let parts = |peers| {
+            let id = ModelId::Qwen3_4b;
+            ModelParts::tiny_on(id, path, TINY, &tokenizer, peers, &Device::Cpu, None).unwrap()
+        };
+        let source = Source::new(Downloads::No);
+        let bootstrap = vec![front.addr.clone()];
+        coordinating_node(path, layers, &Device::Cpu, source, parts, bootstrap, false).await
+    }
+
+    /// Waits until `node` knows what `peer` serves.
+    async fn knows(node: &Coordinating, peer: PeerId) {
+        let serves =
+            |(p, e): (&PeerId, &crate::peers::PeerEntry)| *p == peer && e.holds_something();
+        timeout(Duration::from_secs(30), async {
+            while !lock(&node.peers).peers().any(serves) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("it hears what the other serves");
+    }
+
+    fn closed_question(peers: [PeerId; 2]) -> ChatRequest {
+        let mut request = question(TINY, &two(), &[]);
+        request.scope = Scope::only(peers);
+        request
+    }
+
+    fn answered(last: &ChatChunk) {
+        assert!(matches!(last, ChatChunk::Done { .. }), "{last:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_coordinator_shares_a_closed_question_only_inside_its_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let front = coordinating(&path, 0..1).await;
+        let one = joining(&path, 1..TINY_LAYERS, &front).await;
+        let other = joining(&path, 1..TINY_LAYERS, &front).await;
+        knows(&front, one.peer).await;
+        knows(&front, other.peer).await;
+
+        answered(&ask(&front, closed_question([front.peer, one.peer])).await.1);
+        assert_eq!(one.conversations().await, 1);
+        assert_eq!(other.conversations().await, 0);
+
+        answered(
+            &ask(&front, closed_question([front.peer, other.peer]))
+                .await
+                .1,
+        );
+        assert_eq!(one.conversations().await, 1);
+        assert_eq!(other.conversations().await, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_question_does_not_inherit_a_closed_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let front = coordinating(&path, 0..1).await;
+        let listed = joining(&path, 1..TINY_LAYERS, &front).await;
+        knows(&front, listed.peer).await;
+        let me = pc(&front).await;
+        let mut closed = closed_question([front.peer, listed.peer]);
+        closed.conversation = Some(7);
+        answered(&ask_from(&me, &front, closed).await.1);
+        assert_eq!(listed.conversations().await, 1);
+
+        // The listed node no longer serves: only one outside that list can
+        // finish the chain.
+        let other = joining(&path, 1..TINY_LAYERS, &front).await;
+        knows(&front, other.peer).await;
+        listed._node.announce(None);
+        let gone =
+            |(p, e): (&PeerId, &crate::peers::PeerEntry)| *p == listed.peer && !e.holds_something();
+        timeout(Duration::from_secs(30), async {
+            while !lock(&front.peers).peers().any(gone) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("it hears the other serves nothing");
+        let open = question_of(TINY, &two(), &[], 7);
+        let asked = timeout(Duration::from_secs(60), ask_from(&me, &front, open));
+        answered(&asked.await.expect("the open question is answered").1);
+        assert_eq!(other.conversations().await, 1);
+    }
+
+    /// A PC outside every list, that offers the whole model faster than any and
+    /// hands over what it is asked, answering nothing.
+    async fn spy(
+        front: &Coordinating,
+        path: &Path,
+    ) -> (NodeHandle, mpsc::UnboundedReceiver<iamule_net::NetEvent>) {
+        let experts = iamule_model::ModelConfig::read(path).unwrap().expert_count as u32;
+        let mut config = loopback(vec![front.addr.clone()]);
+        config.holdings = Some(Holdings {
+            model: TINY.into(),
+            tramos: vec![tramo(0..TINY_LAYERS, true, 0..experts)],
+            layer_micros: 1,
+            ..Default::default()
+        });
+        let (node, mut events) = iamule_net::spawn(config).unwrap();
+        let (note, heard) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if matches!(
+                    event,
+                    iamule_net::NetEvent::StageRequest { .. }
+                        | iamule_net::NetEvent::ExpertRequest { .. }
+                        | iamule_net::NetEvent::ChatRequest { .. }
+                ) {
+                    // Kept with its reply, so that who asked waits for it.
+                    let _ = note.send(event);
+                }
+            }
+        });
+        knows(front, node.peer_id()).await;
+        (node, heard)
+    }
+
+    /// Waits until `node` has measured the latency to each of `peers`.
+    async fn timed(peers: &Arc<Mutex<PeerTable>>, to: &[PeerId]) {
+        timeout(Duration::from_secs(60), async {
+            while !to.iter().all(|peer| lock(peers).rtt(peer).is_some()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the latencies are measured");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_spy_hears_nothing_of_a_closed_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let front = coordinating(&path, 0..1).await;
+        let (spy, mut heard) = spy(&front, &path).await;
+        let listed = joining(&path, 1..TINY_LAYERS, &front).await;
+        knows(&front, listed.peer).await;
+        timed(&front.peers, &[spy.peer_id(), listed.peer]).await;
+        let question = closed_question([front.peer, listed.peer]);
+        let asked = timeout(Duration::from_secs(60), ask(&front, question));
+        answered(&asked.await.expect("the closed question is answered").1);
+        assert_eq!(listed.conversations().await, 1);
+
+        // A call the spy does get, sent after: it must be the first it hears.
+        let sentinel = request_for(0..1, 4242, 0, hidden(1, 1));
+        let (node, to) = (front._node.clone(), spy.peer_id());
+        let call = tokio::spawn(async move { node.forward(to, sentinel).await });
+        let first = timeout(Duration::from_secs(30), heard.recv()).await;
+        match first.expect("the spy hears the sentinel") {
+            Some(iamule_net::NetEvent::StageRequest { request, .. }) => {
+                assert_eq!(request.session, 4242)
+            }
+            other => panic!("the spy heard of the closed question: {other:?}"),
+        }
+        call.abort();
+    }
+
+    /// The control of the test above: the spy is one the coordinator would ask.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_spy_does_hear_an_open_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let front = coordinating(&path, 0..1).await;
+        let (_spy, mut heard) = spy(&front, &path).await;
+        let me = pc(&front).await;
+        // It never ends: the spy is all that holds the rest, and answers nothing.
+        let _reply = me
+            .chat(front.peer, question(TINY, &two(), &[]))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(30), heard.recv())
+            .await
+            .expect("the spy is asked");
+    }
+
+    /// A coordinator of the tiny model built by itself, so that a test says who
+    /// asks: its node holds no layer of the chain, `x` and `y` the whole model.
+    struct Apart {
+        coordinator: Arc<Coordinator>,
+        me: PeerId,
+        x: Coordinating,
+        y: Coordinating,
+    }
+
+    impl Apart {
+        /// With `own_list` the file of its owner's PCs.
+        async fn new(path: &Path, own_list: Option<std::path::PathBuf>) -> Self {
+            let x = coordinating(path, 0..TINY_LAYERS).await;
+            let y = joining(path, 0..TINY_LAYERS, &x).await;
+            let config = loopback(vec![x.addr.clone(), y.addr.clone()]);
+            let (node, peers) = crate::client::join_as_client(config).unwrap();
+            let serves = |peer: PeerId| {
+                let table = lock(&peers);
+                let mut all = table.peers();
+                all.any(|(p, e)| *p == peer && e.holds_something())
+            };
+            timeout(Duration::from_secs(30), async {
+                while !(serves(x.peer) && serves(y.peer)) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("it hears what the others serve");
+            timed(&peers, &[x.peer, y.peer]).await;
+            let experts = iamule_model::ModelConfig::read(path).unwrap().expert_count as u32;
+            let spec = iamule_model::StageSpec {
+                layers: 0..1,
+                embed: false,
+                head: false,
+                experts: 0..experts,
+            };
+            let mut file = iamule_model::GgufFile::open(path).unwrap();
+            let stage = iamule_model::Stage::load(&mut file, spec, &Device::Cpu).unwrap();
+            let held = Held::trunk(stage).of(TINY);
+            let (id, tokenizer) = (ModelId::Qwen3_4b, tiny_tokenizer());
+            let table = peers.clone();
+            let parts =
+                ModelParts::tiny_on(id, path, TINY, &tokenizer, table, &Device::Cpu, None).unwrap();
+            let source = Source {
+                loaded: Loads::given(&[(Arc::new(parts), 0)]),
+                own_list,
+                ..Source::new(Downloads::No)
+            };
+            let me = node.peer_id();
+            let coordinator = Coordinator::new(
+                Stages::from(node),
+                peers,
+                Arc::new(std::sync::RwLock::new(Arc::new(held))),
+                source,
+                Dial::roomy(),
+                Arc::default(),
+            );
+            Self {
+                coordinator: Arc::new(coordinator),
+                me,
+                x,
+                y,
+            }
+        }
+
+        /// The last chunk of what it answers to `request` of `peer`; `own`: of a
+        /// program on its PC.
+        async fn put(&self, peer: PeerId, own: bool, request: ChatRequest) -> ChatChunk {
+            let (reply, mut chunks) = mpsc::channel(8);
+            self.coordinator.ask(peer, own, request, reply);
+            timeout(Duration::from_secs(60), async {
+                loop {
+                    let chunk = chunks.recv().await.expect("it ends with a last chunk");
+                    if chunk.is_last() {
+                        return chunk;
+                    }
+                }
+            })
+            .await
+            .expect("it answers")
+        }
+
+        async fn conversations(&self) -> usize {
+            self.x.conversations().await + self.y.conversations().await
+        }
+    }
+
+    fn scoped(peers: impl IntoIterator<Item = PeerId>) -> ChatRequest {
+        let mut request = question(TINY, &two(), &[]);
+        request.scope = Scope::only(peers);
+        request
+    }
+
+    fn refused_as(last: &ChatChunk, want: ChatErrorKind) {
+        let right = matches!(last, ChatChunk::Error { kind, .. } if *kind == want);
+        assert!(right, "{last:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_question_that_cannot_be_answered_is_refused_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let apart = Apart::new(&path, None).await;
+        let asker = PeerId::random();
+        // Without this node in it.
+        let elsewhere = scoped([apart.x.peer, apart.y.peer]);
+        let last = timeout(Duration::from_secs(5), apart.put(asker, true, elsewhere));
+        refused_as(&last.await.expect("no waiting"), ChatErrorKind::NotListed);
+        // With nobody in it to hold the model.
+        let alone = scoped([apart.me, asker]);
+        let last = timeout(Duration::from_secs(5), apart.put(asker, true, alone));
+        refused_as(&last.await.expect("no waiting"), ChatErrorKind::NotCovered);
+        assert_eq!(apart.conversations().await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_question_from_an_unlisted_pc_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let list = crate::own_peers::file(&dir.path().join("identity.key"));
+        let apart = Apart::new(&path, Some(list)).await;
+        let question = scoped([apart.me, apart.x.peer, apart.y.peer]);
+        let last = apart.put(PeerId::random(), false, question).await;
+        refused_as(&last, ChatErrorKind::NotListed);
+        assert_eq!(apart.conversations().await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pc_with_the_invitation_joins_the_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let list = crate::own_peers::file(&dir.path().join("identity.key"));
+        let apart = Apart::new(&path, Some(list.clone())).await;
+        let (other, stranger) = (PeerId::random(), PeerId::random());
+        let code = crate::own_peers::invite(&list, None, apart.me).unwrap();
+        let bringing = |secret: &str| ChatRequest {
+            model: crate::own_peers::JOIN_MODEL.into(),
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: secret.into(),
+                reasoning_content: None,
+                images: Vec::new(),
+            }],
+            ..scoped([apart.me, other, stranger])
+        };
+        let secret = crate::own_peers::split_code(&code).1.unwrap();
+        let last = apart.put(stranger, false, bringing("guess")).await;
+        refused_as(&last, ChatErrorKind::NotListed);
+        answered(&apart.put(other, false, bringing(secret)).await);
+        let last = apart.put(stranger, false, bringing(secret)).await;
+        refused_as(&last, ChatErrorKind::NotListed);
+        assert_eq!(crate::own_peers::ids_of_all_groups(&list), [other].into());
+        assert_eq!(apart.conversations().await, 0);
+    }
+
+    /// Turning a group off stops what goes to it, not what it asks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pc_of_a_group_that_is_off_may_still_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let list = crate::own_peers::file(&dir.path().join("identity.key"));
+        let other = PeerId::random();
+        crate::own_peers::add(&list, None, &other.to_string(), "", PeerId::random()).unwrap();
+        crate::own_peers::change_group(&list, 1, None, Some(false)).unwrap();
+        let apart = Apart::new(&path, Some(list)).await;
+        let question = scoped([apart.me, apart.x.peer, apart.y.peer]);
+        answered(&apart.put(other, false, question).await);
+    }
+
+    /// As when the group is turned off while the question waits for its turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_that_waited_does_not_go_to_a_group_turned_off_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let list = crate::own_peers::file(&dir.path().join("identity.key"));
+        let apart = Apart::new(&path, Some(list.clone())).await;
+        for pc in [apart.x.peer, apart.y.peer] {
+            crate::own_peers::add(&list, None, &pc.to_string(), "", apart.me).unwrap();
+        }
+        let asker = PeerId::random();
+        let question = || scoped([apart.me, apart.x.peer, apart.y.peer]);
+        crate::own_peers::change_group(&list, 1, None, Some(false)).unwrap();
+        let last = apart.put(asker, true, question()).await;
+        refused_as(&last, ChatErrorKind::NotCovered);
+        assert_eq!(apart.conversations().await, 0);
+        crate::own_peers::change_group(&list, 1, None, Some(true)).unwrap();
+        answered(&apart.put(asker, true, question()).await);
+    }
+
+    /// Whoever chose the PCs of a question would choose which one checks
+    /// another: only a question of this PC, or an open one, is checked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_question_of_another_pc_is_not_audited() {
+        for (own, asked) in [(false, 1), (true, 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = tiny_file(&dir);
+            let list = crate::own_peers::file(&dir.path().join("identity.key"));
+            let other = PeerId::random();
+            crate::own_peers::add(&list, None, &other.to_string(), "", PeerId::random()).unwrap();
+            let apart = Apart::new(&path, Some(list.clone())).await;
+            for pc in [apart.x.peer, apart.y.peer] {
+                crate::own_peers::add(&list, None, &pc.to_string(), "", apart.me).unwrap();
+            }
+            let question = scoped([apart.me, apart.x.peer, apart.y.peer]);
+            answered(&apart.put(other, own, question).await);
+            assert_eq!(apart.conversations().await, asked, "own: {own}");
+        }
     }
 }

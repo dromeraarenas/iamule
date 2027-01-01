@@ -1,0 +1,20 @@
+// Every icon of the app: square, and placed on whole physical pixels so that it
+// stays sharp at any scale.
+export component Icon inherits Rectangle {
+    in property <image> source;
+    in property <brush> colorize;
+    // 18, 20 or 22 px.
+    in property <length> size: 18px;
+    width: root.size;
+    height: root.size;
+    accessible-role: none;
+    Image {
+        x: round(root.absolute-position.x / 1phx) * 1phx - root.absolute-position.x;
+        y: round(root.absolute-position.y / 1phx) * 1phx - root.absolute-position.y;
+        width: round(root.size / 1phx) * 1phx;
+        height: round(root.size / 1phx) * 1phx;
+        source: root.source;
+        colorize: root.colorize;
+        accessible-role: none;
+    }
+}

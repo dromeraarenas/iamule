@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use iamule_control::Level;
 use serde_json::Value;
 
 use crate::chats::{Message, Usage};
@@ -46,6 +47,8 @@ pub struct Request {
     pub max_tokens: u32,
     /// Whether the model asked sees images: if not, none is sent.
     pub sees: bool,
+    /// Who may receive the question; `None` leaves it to what the API has saved.
+    pub level: Option<Level>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,15 +71,33 @@ pub enum Event {
 pub struct Failure {
     pub message: String,
     pub code: Option<String>,
+    /// Set when no PC the question may reach answered it.
+    pub closed: Option<Closed>,
+}
+
+/// Why no allowed PC answered: the `cause` of the API and, for `not_listed`, the
+/// codes of those that do not list this PC.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Closed {
+    pub cause: String,
+    pub peers: Vec<String>,
 }
 
 impl Failure {
     /// What the `error` of an API body says, if it says something.
     fn of(body: &Value) -> Option<Self> {
         let error = &body["error"];
+        let code = error["code"].as_str();
+        let closed = (code == Some(iamule_control::NO_ALLOWED_PCS_CODE)).then(|| Closed {
+            cause: error["cause"].as_str().unwrap_or_default().to_string(),
+            peers: (error["peers"].as_array().into_iter().flatten())
+                .filter_map(|peer| peer.as_str().map(str::to_string))
+                .collect(),
+        });
         Some(Self {
             message: error["message"].as_str()?.to_string(),
-            code: error["code"].as_str().map(str::to_string),
+            code: code.map(str::to_string),
+            closed,
         })
     }
 }
@@ -86,6 +107,7 @@ impl From<String> for Failure {
         Self {
             message,
             code: None,
+            closed: None,
         }
     }
 }
@@ -135,12 +157,40 @@ pub fn system_prompt(model: Option<&str>, hardware: Option<&str>, search: bool) 
          repeat the same answer."
     );
     if let Some(hardware) = hardware {
-        prompt.push_str(&format!(" This PC: {hardware}."));
+        prompt.push_str(&this_pc(hardware));
     }
     if search {
         prompt.push_str(&search::tool_prompt());
     }
     prompt
+}
+
+/// How the sentence of [`system_prompt`] about this PC begins.
+const THIS_PC: &str = " This PC: ";
+
+fn this_pc(hardware: &str) -> String {
+    format!("{THIS_PC}{hardware}.")
+}
+
+/// `system`, which a chat started with, brought to what the person allows now: this PC
+/// told or not, and the search offered. It changes only if a switch has, as the nodes
+/// then read the chat all again: neither for a PC described in other words nor for a
+/// search turned off, which is refused when the model calls it.
+pub fn renewed(system: &str, hardware: Option<&str>, search: bool) -> String {
+    if system.is_empty() {
+        return String::new();
+    }
+    let tools = system.find(search::TOOLS_HEADING).unwrap_or(system.len());
+    let (mut told, tools) = (system[..tools].to_string(), &system[tools..]);
+    match (told.find(THIS_PC), hardware) {
+        (Some(at), None) => told.truncate(at),
+        (None, Some(hardware)) => told.push_str(&this_pc(hardware)),
+        _ => {}
+    }
+    if search && tools.is_empty() {
+        told.push_str(&search::tool_prompt());
+    }
+    told + tools
 }
 
 /// The JSON body of `request`: `stream: true` and its `max_tokens`. A saved search
@@ -161,14 +211,17 @@ pub fn body(request: &Request) -> String {
         }
     });
     let messages: Vec<Value> = system.into_iter().chain(turns).collect();
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "model": request.model,
         "messages": messages,
         "stream": true,
         "max_tokens": request.max_tokens,
         "conversation": request.conversation,
-    })
-    .to_string()
+    });
+    if let Some(level) = request.level {
+        body["iamule_scope"] = level.as_str().into();
+    }
+    body.to_string()
 }
 
 /// Which messages keep their pictures: the last question always, then the latest ones
@@ -418,7 +471,35 @@ mod tests {
             system: String::new(),
             max_tokens: MAX_TOKENS,
             sees: false,
+            level: None,
         }
+    }
+
+    #[test]
+    fn the_body_says_who_may_receive_the_question_only_when_known() {
+        let mut request = request();
+        let sent: Value = serde_json::from_str(&body(&request)).unwrap();
+        assert!(sent.get("iamule_scope").is_none());
+        request.level = Some(Level::MyPcs);
+        let sent: Value = serde_json::from_str(&body(&request)).unwrap();
+        assert_eq!(sent["iamule_scope"], "my_pcs");
+    }
+
+    #[test]
+    fn a_closed_refusal_carries_its_cause_and_its_pcs() {
+        let line = r#"data: {"error":{"message":"m","code":"no_allowed_pcs","cause":"not_listed","level":"my_pcs","peers":["12D3a"]}}"#;
+        let closed = Closed {
+            cause: "not_listed".into(),
+            peers: vec!["12D3a".into()],
+        };
+        assert_eq!(
+            Reader::default().line(line),
+            [Event::Failed(Failure {
+                message: "m".into(),
+                code: Some("no_allowed_pcs".into()),
+                closed: Some(closed),
+            })]
+        );
     }
 
     fn pictured(question: &str, pictures: usize) -> Message {
@@ -511,6 +592,20 @@ mod tests {
         assert!(system_prompt(None, None, false).contains("chosen automatically"));
         let pc = "Windows 11, CPU X (8 threads), 15.9 GiB RAM";
         assert!(system_prompt(None, Some(pc), false).contains(&format!("This PC: {pc}")));
+    }
+
+    #[test]
+    fn a_system_message_is_renewed_only_when_a_switch_changed() {
+        let of = |pc, search| system_prompt(Some("qwen3-4b"), pc, search);
+        let (pc, other) = (Some("PC 15.9 GiB"), Some("PC 15.9 GiB, GPU X"));
+        for search in [false, true] {
+            assert_eq!(renewed(&of(pc, search), None, search), of(None, search));
+            assert_eq!(renewed(&of(None, search), pc, search), of(pc, search));
+            assert_eq!(renewed(&of(pc, search), other, search), of(pc, search));
+            assert_eq!(renewed(&of(pc, search), pc, true), of(pc, true));
+            assert_eq!(renewed(&of(pc, true), pc, search), of(pc, true));
+        }
+        assert_eq!(renewed("", pc, true), "");
     }
 
     #[test]
@@ -652,6 +747,7 @@ mod tests {
             [Event::Failed(Failure {
                 message: "This model's maximum context length is 40960 tokens.".into(),
                 code: Some("context_length_exceeded".into()),
+                closed: None,
             })]
         );
     }

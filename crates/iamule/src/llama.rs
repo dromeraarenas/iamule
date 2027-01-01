@@ -497,12 +497,15 @@ impl LlamaSession {
     }
 
     /// `GreedyLm::argmax` for a conversation whose tokens before `offset` are `before`:
-    /// what the KV cache lacks of `before` is decoded first.
+    /// what the KV cache lacks of `before` is decoded first. `read` hears, before
+    /// the first batch and after each one, how many of the positions to decode are
+    /// done, and how many they are.
     pub fn argmax_after(
         &mut self,
         before: &[u32],
         tokens: &[u32],
         offset: usize,
+        read: &mut dyn FnMut(usize, usize),
     ) -> Result<Vec<u32>> {
         ensure!(
             before.len() == offset,
@@ -511,10 +514,15 @@ impl LlamaSession {
         );
         let shared = common_prefix(&self.held, before);
         self.roll_back(shared)?;
+        let lacked = offset.saturating_sub(shared);
+        let total = lacked + tokens.len();
+        read(0, total);
         if shared < offset {
-            self.feed(&before[shared..], shared, false)?;
+            self.feed(&before[shared..], shared, false, &mut |done| {
+                read(done, total)
+            })?;
         }
-        self.decode(tokens, offset)
+        self.decode(tokens, offset, &mut |done| read(lacked + done, total))
     }
 
     /// Drops the KV cache from position `to` on. A model that cannot undo part of its cache
@@ -543,12 +551,17 @@ impl LlamaSession {
         } else {
             let keep = self.held[..to].to_vec();
             self.held.clear();
-            self.feed(&keep, 0, false)?;
+            self.feed(&keep, 0, false, &mut |_| {})?;
         }
         Ok(())
     }
 
-    fn decode(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<u32>> {
+    fn decode(
+        &mut self,
+        tokens: &[u32],
+        offset: usize,
+        read: &mut dyn FnMut(usize),
+    ) -> Result<Vec<u32>> {
         ensure!(!tokens.is_empty(), "llama.cpp needs at least one token");
         ensure_fits(self.n_ctx, offset, tokens.len())?;
         // A new generation (offset 0) replays its prompt from scratch, as the candle
@@ -564,13 +577,20 @@ impl LlamaSession {
         // single-token step needs just the last one. Computing fewer logits saves a
         // matmul per skipped token.
         let all_rows = offset != 0 && tokens.len() > 1;
-        self.feed(tokens, offset, all_rows)
+        self.feed(tokens, offset, all_rows, read)
     }
 
     /// Decodes `tokens` at `offset` (the end of the cache), in batches, and returns the
     /// sampled token after each: of every row if `all_rows` and the call is a short one,
-    /// else of the last only, after zeros.
-    fn feed(&mut self, tokens: &[u32], offset: usize, all_rows: bool) -> Result<Vec<u32>> {
+    /// else of the last only, after zeros. `read` hears after each batch how many of
+    /// `tokens` are decoded.
+    fn feed(
+        &mut self,
+        tokens: &[u32],
+        offset: usize,
+        all_rows: bool,
+        read: &mut dyn FnMut(usize),
+    ) -> Result<Vec<u32>> {
         let all_rows = all_rows && tokens.len() <= ROWWISE_MAX;
         let mut out = vec![0; tokens.len()];
         let _gpu = decoding();
@@ -601,6 +621,7 @@ impl LlamaSession {
             }
             self.held.truncate(offset + range.start);
             self.held.extend_from_slice(&tokens[range]);
+            read(self.held.len() - offset);
         }
         Ok(out)
     }
@@ -608,7 +629,7 @@ impl LlamaSession {
 
 impl GreedyLm for LlamaSession {
     async fn argmax(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<u32>> {
-        self.decode(tokens, offset)
+        self.decode(tokens, offset, &mut |_| {})
     }
 }
 
@@ -2714,11 +2735,13 @@ Write one sentence about the sea.<|im_end|>
         let n = prompt.len();
         let mut empty = model.session(1024, BENCH_UBATCH).unwrap();
         let theirs = empty
-            .argmax_after(&prompt[..n - 1], &prompt[n - 1..], n - 1)
+            .argmax_after(&prompt[..n - 1], &prompt[n - 1..], n - 1, &mut |_, _| {})
             .unwrap();
         assert_eq!(theirs.last(), Some(&next_alone(&model, &prompt, 1024)));
         // It now holds the whole prompt: asking again from a shorter prefix rolls back.
-        let again = empty.argmax_after(&prompt[..2], &prompt[2..], 2).unwrap();
+        let again = empty
+            .argmax_after(&prompt[..2], &prompt[2..], 2, &mut |_, _| {})
+            .unwrap();
         assert_eq!(again.last(), theirs.last());
     }
 

@@ -38,7 +38,7 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
   - `crates/iamule/src/transfers.rs`: registry of every transfer of the process (files, pieces, imports, libraries, what is sent) for the Downloads screen; the node and the API each save theirs to `iamule-downloads-{node,api}.json` beside the status file, and `GET /api/downloads` joins them.
   - `crates/iamule/src/pieces.rs`: piece exchange between nodes (`PieceLane`).
 - **Selection and placement**
-  - `crates/iamule/src/ladder.rs`: model ladder deciding which model the network serves.
+  - `crates/iamule/src/ladder.rs`: model ladder deciding which model the network serves. A PC that can serve a capable model alone stays on it: smaller PCs that only fit the last rung form their own group. A choice that goes to a rung and comes straight back waits twice as long before moving again, up to two hours.
   - `crates/iamule/src/choose.rs`: pure piece-selection logic.
   - `crates/iamule/src/chain.rs`: builds chains of trunks covering every layer (`choose_chain`, `ChainFinder`).
   - `crates/iamule/src/plan.rs`: `iamule plan` CLI command over `iamule-plan`.
@@ -47,6 +47,8 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
   - `crates/iamule/src/admission.rs`: KV-cache admission and eviction policy.
   - `crates/iamule/src/auto.rs`: automatic node choosing which pieces to hold.
   - `crates/iamule/src/auto/gpu.rs`: GPU placement for automatic nodes.
+  - `crates/iamule/src/auto/prepare.rs`: changing to another model of the ladder without a gap. The node goes on serving the one it has while it reads the next one's headers, chooses its pieces counting the memory the old one leaves, makes room on disk beside it and fetches them with those needed to coordinate; it announces the next model (being fetched, then ready), which gets no questions yet. Without room on disk it stays and does not accept that rung (nor asks about it) until there is room, with a tenth to spare.
+  - `crates/iamule/src/auto/handover.rs`: when a node with the next model ready lets go of the old one: in turns if the old one runs without it (at once if others serve the next one already), and after five minutes without questions if it does not. A node with computers of its owner, or whose owner keeps questions to them or to this PC, asks the same of those alone. It looks again while it waits for an answer to end, counts no time the PC slept, and goes back to the old model, kept on disk, if neither runs for a while. What other PCs announce is believed, so a false announcement can delay or bring forward a change of model.
 - **Node and coordination**
   - `crates/iamule/src/node.rs`: node process serving stage requests across conversations.
   - `crates/iamule/src/drain.rs`: what a node still owes before it starts over with another model: the turns, questions and expert calls under way. A change the owner did not order waits for them, two minutes at most, taking no new ones. Expert calls carry no turn, so they cannot be told new from old and are never refused: a PC that keeps asking this one for experts holds the change until the limit.
@@ -66,12 +68,14 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
   - `crates/iamule/src/client.rs`: network chat client (tokenizer, chat template, stops).
   - `crates/iamule/src/ask.rs`: `iamule ask` CLI command.
   - `crates/iamule/src/measure.rs`: where the time of an answer went, per node (`ask --local --measure`).
-  - `crates/iamule/src/asker.rs`: lightweight client asking the network (`Asker::ask`, `Asker::ask_among`).
+  - `crates/iamule/src/asker.rs`: lightweight client asking the network (`Asker::ask`, `Asker::ask_among_at`), within the PCs the saved level allows (`Level`, in `iamule-control`).
+  - `crates/iamule/src/own_peers.rs`: the list of the owner's PCs, for closed questions.
   - `crates/iamule/src/preference.rs`: which coordinator to ask first, from what this PC measured.
   - `crates/iamule/src/api.rs`: `iamule api` OpenAI-compatible HTTP server (`run`, `chat_completions`).
   - `crates/iamule/src/router.rs`: picks which ready model Auto routes a request to: the most capable not saturated (`pick`); `weigh` only labels the request for the activity.
   - `crates/iamule/src/tools.rs`: tool calling: writes tools, calls and results in each family's chat format (`written`) and reads the calls of an answer (`read`, `Watch` while streaming).
-  - `crates/iamule/src/agents.rs`: per-agent API keys and access records.
+  - `crates/iamule/src/agents.rs`: per-agent API keys and access records, and whether each one's calls are asked about and in which folders it may change files.
+  - `crates/iamule/src/brake.rs`: holds the tool calls of an answer that are not known to be harmless until the person allows them: judges them by name and arguments, asks through the app (`/api/questions`) or the API's terminal, and denies with nobody to ask.
   - `crates/iamule/src/busy.rs`: tracks in-flight and queued requests per agent.
   - `crates/iamule/src/activity.rs`: recent answered requests for the UI activity table.
   - `crates/iamule/src/clients.rs`: OpenAI clients seen by this machine's API.
@@ -153,14 +157,15 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
 ### `crates/iamule-net`
 
 - `crates/iamule-net/src/lib.rs`: P2P layer, discovery, latency measurement and `NETWORK_VERSION`.
-- `crates/iamule-net/src/protocol.rs`: `/iamule/stage/0.5.0` (`StageRequest`) layer execution protocol.
+- `crates/iamule-net/src/scope.rs`: the PCs a question may reach (`Scope`), written into chat and stage messages.
+- `crates/iamule-net/src/protocol.rs`: `/iamule/stage/0.6.0` (`StageRequest`) layer execution protocol.
 - `crates/iamule-net/src/experts.rs`: `/iamule/experts/0.1.0` remote MoE expert execution.
-- `crates/iamule-net/src/holdings.rs`: announces what each node holds.
+- `crates/iamule-net/src/holdings.rs`: `/iamule/holdings/0.13.1`, announces what each node holds and, apart, what it gets ready of the next model of the ladder (its rung, the pieces being fetched or on disk). A mark it does not know is ignored.
 - `crates/iamule-net/src/pieces.rs`: `/iamule/pieces/0.1.0` piece slice transfer.
-- `crates/iamule-net/src/chat.rs`: `/iamule/chat/0.2.0` streamed chat protocol, images included.
+- `crates/iamule-net/src/chat.rs`: `/iamule/chat/0.3.0` streamed chat protocol, images included.
 - `crates/iamule-net/src/receipt.rs`: `/iamule/receipt/0.1.0` signed receipts for the work a peer ran and for the model pieces it gave; the node on a PC signs for what it carries for that PC's clients.
 - `crates/iamule-net/src/ledger.rs`: per-peer accounting (given, received, confirmed by receipts) kept next to the identity file, one ledger of layer-tokens and one of piece bytes.
-- `crates/iamule-net/src/gateway.rs`: `/iamule/gateway/0.1.0` client traffic relay through a local node.
+- `crates/iamule-net/src/gateway.rs`: `/iamule/gateway/0.13.1` client traffic relay through a local node.
 - `crates/iamule-net/src/nat.rs`: reachability and advertised address tracking.
 - `crates/iamule-net/src/amino.rs`: IPFS Amino DHT bootstrap discovery.
 - `crates/iamule-net/src/links.rs`: direct vs relayed connection tracking.
@@ -181,6 +186,7 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
 - `crates/iamule-control/src/mode.rs`: persisted mode, sharing and model selections; the pin of this PC, the loan of it to a chat (with its expiry) and the one-time return to Auto of PCs pinned by older apps.
 - `crates/iamule-control/src/registry.rs`: tracks spawned node/API child processes.
 - `crates/iamule-control/src/supervisor.rs`: starts, finds and stops node and API children.
+- `crates/iamule-control/src/visible.rs`: writes the hidden characters of a text as escapes, for what the person is asked to allow.
 
 ### `crates/iamule-update`
 
@@ -192,20 +198,21 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
 
 ### `crates/iamule-desktop`
 
-- Source (`crates/iamule-desktop/src/*.rs`): `lib.rs`, `main.rs`, `agent_config.rs`, `agents.rs`, `attach.rs` (files attached to a question), `bridge.rs`, `chat.rs`, `chats.rs`, `client.rs`, `connection.rs`, `control.rs`, `downloads.rs` (what `GET /api/downloads` returns), `export.rs` (saving what the model wrote), `pdf.rs` (an answer as PDF, with the system's fonts), `pdftext.rs` (the text of a PDF, read by a child process of the app with limits of time and memory), `preview.rs` (opening HTML and SVG in a sandboxed frame), `i18n.rs`, `instance.rs`, `library.rs`, `session.rs`, `settings.rs`, `status.rs`, `testserver.rs`, `update.rs`, `view.rs`; `i18n.rs` reads the gettext catalogues in `lang/` that Slint bundles too.
-- UI (`crates/iamule-desktop/ui/*.slint`): `about`, `agents`, `app`, `chat`, `downloads`, `empty`, `folder_hint`, `home`, `models`, `network`, `settings`, `sidebar`, `simple`, `theme`.
-- Build and tests: `crates/iamule-desktop/build.rs`, `crates/iamule-desktop/tests/{catalogues,chat_real,exe_icon,icons,opencode_real,theme,ui,ui_language,ui_settings}.rs`.
+- Source (`crates/iamule-desktop/src/*.rs`): `lib.rs`, `main.rs`, `agent_config.rs`, `agents.rs`, `attach.rs` (files attached to a question), `bridge.rs`, `chat.rs`, `chats.rs`, `client.rs`, `connection.rs`, `control.rs`, `downloads.rs` (what `GET /api/downloads` returns), `export.rs` (saving what the model wrote), `pdf.rs` (an answer as PDF, with the system's fonts), `pdftext.rs` (the text of a PDF, read by a child process of the app with limits of time and memory), `preview.rs` (opening HTML and SVG in a sandboxed frame), `questions.rs` (the window that asks about held tool calls, and the thread that polls for them), `scope.rs` (who may receive a question: what the window shows and says about it), `i18n.rs`, `instance.rs`, `library.rs`, `session.rs`, `settings.rs`, `status.rs`, `testserver.rs`, `update.rs`, `view.rs`; `i18n.rs` reads the gettext catalogues in `lang/` that Slint bundles too.
+- UI (`crates/iamule-desktop/ui/*.slint`): `about`, `agents`, `app`, `chat`, `downloads`, `empty`, `folder_hint`, `home`, `models`, `network`, `question`, `settings`, `sidebar`, `simple`, `theme`.
+- Build and tests: `crates/iamule-desktop/build.rs`, `crates/iamule-desktop/tests/{catalogues,chat_real,exe_icon,icons,opencode_real,questions,theme,ui,ui_language,ui_settings}.rs`.
 
 ## Request flow
 
 ```text
 Client / OpenAI API / Desktop app
   -> crates/iamule/src/api.rs (chat_completions)
-  -> crates/iamule/src/router.rs (pick) & asker.rs (Asker::ask / ask_among)
+  -> crates/iamule/src/router.rs (pick) & asker.rs (Asker::ask / ask_among_at)
   -> crates/iamule/src/chain.rs (choose_chain / ChainFinder) & iamule-plan
   -> crates/iamule-net/src/protocol.rs (StageRequest over libp2p)
   -> crates/iamule/src/node.rs -> iamule-model::Stage (compute slice + KV cache)
   -> activations / tokens returned back to asker -> streamed API response
+  -> crates/iamule/src/brake.rs: its tool calls wait for the person when they are not known to be harmless
 ```
 
 ## Choosing a model in the desktop chat

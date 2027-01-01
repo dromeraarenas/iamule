@@ -13,6 +13,7 @@ mod auto;
 mod backends;
 mod backlog;
 mod bench;
+mod brake;
 mod bundle;
 mod busy;
 mod catalogue;
@@ -36,6 +37,7 @@ mod ladder;
 mod launch;
 mod library;
 mod llama;
+mod load_progress;
 mod local_gguf;
 mod local_import;
 mod manifest;
@@ -47,6 +49,7 @@ mod node;
 #[allow(dead_code)] // Some of what it tells about a page only its tests use.
 mod ocr;
 mod outward;
+mod own_peers;
 mod pdf_images;
 mod peers;
 mod pieces;
@@ -92,13 +95,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Args, Parser, Subcommand};
-use iamule_control::{Idle, Startup, write_startup};
+use iamule_control::{Idle, LoadProgress, Startup, write_startup};
 use iamule_model::{ExpertBank, Stage, StageSpec};
 use iamule_net::{Gateway, Holdings, Keypair, Ledger, Multiaddr, NetEvent, NodeConfig, Tramo};
 use tracing::{info, warn};
 
 use crate::fixed::Weights;
 use crate::ladder::{Ceiling, Ladder};
+use crate::load_progress::Counted;
 use crate::local_gguf::Shelf;
 use crate::manifest::Manifest;
 use crate::models::ModelId;
@@ -1377,6 +1381,7 @@ async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
         info!("no model: joining the network without serving");
         return join(net, Idle::NoDownload).await;
     }
+    let reading = weights.reading(&share);
     let Share {
         layers,
         experts,
@@ -1389,9 +1394,20 @@ async fn serve(args: ServeArgs, net: NetArgs) -> Result<()> {
         &status_file,
         &Startup::Loading {
             model: model.clone(),
+            progress: None,
         },
     );
+    let mut tell = |progress: LoadProgress| {
+        let phase = Startup::Loading {
+            model: model.clone(),
+            progress: Some(progress),
+        };
+        write_startup(&status_file, &phase);
+    };
     let mut file = weights.source()?;
+    if let Some((layout, reading)) = reading {
+        file = Box::new(Counted::new(file, layout, &reading, &mut tell));
+    }
     // The caches follow the memory where they live: the GPU's for layers loaded
     // there, the PC's otherwise.
     let (held, meter, on_gpu): (_, Arc<dyn memory::Meter>, Option<Range<usize>>) = if helper {

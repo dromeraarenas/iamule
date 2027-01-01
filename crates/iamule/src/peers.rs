@@ -8,14 +8,16 @@ use std::collections::HashMap;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use iamule_net::{
-    Account, Holdings, Ledger, Link, Multiaddr, NetEvent, Offline, PeerId, Protocol, Reachability,
-    Tramo, UpnpFailure,
+    Account, Holdings, Ledger, Link, Multiaddr, NetEvent, Next, Offline, PeerId, Protocol,
+    Reachability, Tramo, UpnpFailure,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tracing::info;
@@ -64,8 +66,67 @@ pub struct PeerEntry {
 impl PeerEntry {
     /// Whether the peer has announced at least one tramo, in RAM or on disk.
     pub fn holds_something(&self) -> bool {
-        matches!(&self.holdings, Some(Some(h)) if !h.tramos.is_empty() || !h.disk.is_empty())
+        matches!(&self.holdings, Some(Some(h)) if h.serves())
     }
+}
+
+/// What getting `next` ready of `model` amounts to, as holdings.
+fn of_next(model: &str, next: &Next) -> Holdings {
+    Holdings {
+        model: model.to_string(),
+        tramos: next.tramos.clone(),
+        disk: next.disk.clone(),
+        ..Default::default()
+    }
+}
+
+/// `holdings` with only what is served: nothing being taken.
+pub(crate) fn served_only(holdings: &Holdings) -> Holdings {
+    Holdings {
+        taking: Vec::new(),
+        disk_taking: Vec::new(),
+        ..holdings.clone()
+    }
+}
+
+/// A phase to write to the startup file. A later one may be written first: then
+/// this one is not.
+pub(crate) struct PhaseWrite {
+    file: PathBuf,
+    phase: Startup,
+    /// Which phase said it is, from 1.
+    number: u64,
+    /// The number of the last one written.
+    written: Arc<Mutex<u64>>,
+}
+
+impl PhaseWrite {
+    pub(crate) fn write(self) {
+        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        if *written < self.number {
+            write_startup(&self.file, &self.phase);
+            *written = self.number;
+        }
+    }
+}
+
+/// The model a node gets ready while it serves another, for the status file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preparing {
+    /// The model it serves meanwhile and the one it gets ready, as nodes announce
+    /// them.
+    pub serving: String,
+    pub model: String,
+    /// The catalogue id of the one it gets ready (that of `--model-id`), if it is one
+    /// of the catalogue.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// The bytes of the pieces it needs that are on disk, and all of them; 0 and 0
+    /// until it chose what to take.
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    /// Whether it has all it needs and waits to change.
+    pub ready: bool,
 }
 
 /// What the other peers hold of one model ([`PeerTable::network`]).
@@ -122,6 +183,14 @@ pub struct PeerTable {
     piece_ledger: Ledger,
     /// The last startup phase said, for the app's startup screen.
     startup: Option<Startup>,
+    /// How many phases were to be written to the startup file, and which of them
+    /// was last: see [`PhaseWrite`].
+    said: AtomicU64,
+    written: Arc<Mutex<u64>>,
+    /// The model the node gets ready while it serves another ([`Preparing`]).
+    preparing: Option<Preparing>,
+    /// The rungs of the ladder this node found no room on disk for.
+    no_room: u8,
     /// What the node is answering, shared with its work loop and its coordinator.
     drain: Arc<Drain>,
 }
@@ -154,6 +223,10 @@ impl PeerTable {
             ledger: Ledger::default(),
             piece_ledger: Ledger::default(),
             startup: None,
+            said: AtomicU64::new(0),
+            written: Arc::default(),
+            preparing: None,
+            no_room: 0,
             drain: Arc::default(),
         }
     }
@@ -161,25 +234,42 @@ impl PeerTable {
     /// Says what the node is doing while it starts, beside the status file if the
     /// table is published.
     pub fn set_startup(&mut self, phase: Startup) {
+        if let Some(write) = self.note_startup(phase) {
+            write.write();
+        }
+    }
+
+    /// [`PeerTable::set_startup`], leaving the file to be written once the table is
+    /// free; `None` if there is nothing to write.
+    pub(crate) fn note_startup(&mut self, phase: Startup) -> Option<PhaseWrite> {
         if self.startup.as_ref() == Some(&phase) {
-            return;
+            return None;
         }
         self.startup = Some(phase);
-        self.publish_startup();
+        self.phase_write()
     }
 
     /// Writes the phase for the app: while the node lets the turns under way finish
     /// before starting over, that, whatever else it says it does.
     pub(crate) fn publish_startup(&self) {
-        let Some(publish) = &self.publish else {
-            return;
-        };
+        if let Some(write) = self.phase_write() {
+            write.write();
+        }
+    }
+
+    fn phase_write(&self) -> Option<PhaseWrite> {
+        let publish = self.publish.as_ref()?;
         let phase = match &self.startup {
             _ if self.drain.changing_model() => Startup::Switching,
             Some(phase) => phase.clone(),
             None => Startup::Ready,
         };
-        write_startup(&publish.file, &phase);
+        Some(PhaseWrite {
+            file: publish.file.clone(),
+            phase,
+            number: self.said.fetch_add(1, Ordering::Relaxed) + 1,
+            written: self.written.clone(),
+        })
     }
 
     pub(crate) fn drain(&self) -> Arc<Drain> {
@@ -187,7 +277,6 @@ impl PeerTable {
     }
 
     /// The last phase said.
-    #[cfg(test)]
     pub(crate) fn startup(&self) -> Option<&Startup> {
         self.startup.as_ref()
     }
@@ -239,6 +328,11 @@ impl PeerTable {
         self.peers.iter()
     }
 
+    /// Whether `peer` is connected now.
+    pub fn is_connected(&self, peer: &PeerId) -> bool {
+        self.peers.contains_key(peer)
+    }
+
     /// Latency to `peer`, if measured.
     pub fn rtt(&self, peer: &PeerId) -> Option<Duration> {
         self.peers.get(peer)?.rtt
@@ -276,27 +370,53 @@ impl PeerTable {
     /// changed within `window` before `now` are taking, since they may be choosing at
     /// the same time as this node.
     pub fn network(&self, model: &str, now: Instant, window: Duration) -> Network {
+        self.network_of(model, None, now, window)
+    }
+
+    /// [`PeerTable::network`] of `model`; with its `rung` of the ladder, counting
+    /// too what the peers that still serve another one are getting ready of it
+    /// ([`Holdings::next`]): none of it served, all of it being taken.
+    pub(crate) fn network_of(
+        &self,
+        model: &str,
+        rung: Option<usize>,
+        now: Instant,
+        window: Duration,
+    ) -> Network {
         let mut network = Network::default();
         for (peer, entry) in &self.peers {
             let Some(Some(holdings)) = &entry.holdings else {
                 continue;
             };
+            let recent = entry
+                .changed
+                .is_some_and(|at| now.saturating_duration_since(at) < window);
             if holdings.model != model {
+                let next =
+                    (holdings.next.as_ref()).filter(|next| rung == Some(usize::from(next.rung)));
+                let Some(next) = next else {
+                    continue;
+                };
+                let takes = of_next(model, next);
+                if recent {
+                    let rival = Holdings {
+                        disk: Vec::new(),
+                        disk_taking: next.disk.clone(),
+                        ..takes
+                    };
+                    network.rivals.push((*peer, rival));
+                } else {
+                    network.disk.push(takes.clone());
+                    network.taking.push(takes);
+                }
                 continue;
             }
-            let served = Holdings {
-                taking: Vec::new(),
-                disk_taking: Vec::new(),
-                ..holdings.clone()
-            };
+            let served = served_only(holdings);
             network.served.push(served.clone());
             if holdings.taking.is_empty() && holdings.disk_taking.is_empty() {
                 network.disk.push(served);
                 continue;
             }
-            let recent = entry
-                .changed
-                .is_some_and(|at| now.saturating_duration_since(at) < window);
             // What a peer is taking is not served yet: a node that sheds what it
             // serves counting it would leave a hole if the peer never finishes.
             if recent {
@@ -347,6 +467,54 @@ impl PeerTable {
             .collect()
     }
 
+    /// The peers that have the model on rung `rung`, `model`, ready to load, each
+    /// with what it will take of it.
+    pub(crate) fn ready_for(&self, model: &str, rung: usize) -> Vec<(PeerId, Holdings)> {
+        self.announced()
+            .filter_map(|(peer, h)| {
+                let next = (h.next.as_ref())
+                    .filter(|next| next.ready && usize::from(next.rung) == rung)?;
+                // Nothing is counted on from a disk before the change.
+                let takes = Holdings {
+                    disk: Vec::new(),
+                    ..of_next(model, next)
+                };
+                Some((*peer, takes))
+            })
+            .collect()
+    }
+
+    /// Tells the table of the node `me`, as a node's table is made.
+    #[cfg(test)]
+    pub(crate) fn knows(&mut self, me: PeerId) {
+        self.own = Some(own_entry(me, None));
+    }
+
+    /// The model this node gets ready, written with the status at the next heartbeat.
+    pub(crate) fn set_preparing(&mut self, preparing: Option<Preparing>) {
+        self.preparing = preparing;
+    }
+
+    /// The rungs without room on disk, written with the status at the next
+    /// heartbeat.
+    pub(crate) fn set_no_room(&mut self, rungs: u8) {
+        self.no_room = rungs;
+    }
+
+    /// What [`iamule_control::read_level`] takes to say how far the owner lets a
+    /// question go, as the API beside this node reads it; none for a table of its
+    /// own, which goes to the whole network. To read without holding the table.
+    pub(crate) fn level_base(&self) -> Option<PathBuf> {
+        (self.publish.as_ref()).map(|published| published.file.clone())
+    }
+
+    /// Forgets which node the table is of, so that a test says by the peers it
+    /// hears alone whether a model runs.
+    #[cfg(test)]
+    pub(crate) fn forgets_me(&mut self) {
+        self.own = None;
+    }
+
     /// The announced RAM (real bytes) and id of every peer in `peers` that serves
     /// something of `model`: one that only takes pieces cannot coordinate
     /// (`Held::holds_any`), however much RAM it has.
@@ -377,10 +545,21 @@ impl PeerTable {
     }
 
     /// The host of the coordinator of `model` as a client sees it: among the nodes it
-    /// can reach, its own included (`chain_peers`). A node that announces no RAM
-    /// (an older build, or one that says none) is no host.
-    pub fn serving_host(&self, model: &str) -> Option<PeerId> {
-        Self::largest(Self::rams_of(self.chain_peers(), model).filter(|&(ram, _)| ram > 0))
+    /// can reach that `allowed` takes, its own included (`chain_peers`). A node that
+    /// announces no RAM (an older build, or one that says none) is no host.
+    pub(crate) fn serving_host_where(
+        &self,
+        model: &str,
+        allowed: impl Fn(&PeerId) -> bool,
+    ) -> Option<PeerId> {
+        let peers = self.chain_peers().filter(|(peer, _)| allowed(peer));
+        Self::largest(Self::rams_of(peers, model).filter(|&(ram, _)| ram > 0))
+    }
+
+    /// The list of its owner's PCs, beside the status file it is published to.
+    pub(crate) fn own_list(&self) -> Option<PathBuf> {
+        let published = self.publish.as_ref()?;
+        Some(crate::own_peers::file(&published.file))
     }
 
     /// Whether this node holds the coordinator of `model`, counting itself even before
@@ -404,8 +583,12 @@ impl PeerTable {
     /// whatever they offer (a node of a fixed model, or on a GPU, offers nothing).
     pub fn votes(&self, ladder: &Ladder) -> Vec<Offer> {
         self.announced()
-            .filter(|(_, h)| h.offer > 0 || !h.tramos.is_empty() || !h.disk.is_empty())
-            .map(|(peer, h)| offer_of(ladder, peer, h))
+            .filter(|(_, h)| h.offer > 0 || h.serves())
+            // What it serves, not what it gets ready: a question goes to the former.
+            .map(|(peer, h)| Offer {
+                rung: ladder.rung_of(&h.model),
+                ..offer_of(ladder, peer, h)
+            })
             .filter(|o| o.rung.is_some())
             .collect()
     }
@@ -752,6 +935,8 @@ impl PeerTable {
             "model": network.lines().next().unwrap_or_default(),
             "network": network,
             "serving": describe_with_gpu(holdings, &self.own_gpu, &self.own_gpu_trunk),
+            "preparing": self.preparing,
+            "no_room": self.no_room,
             "contribution": {
                 "turns_for_peers": self.counters.turns_for_peers(),
                 "bytes_shared": self.counters.bytes_shared(),
@@ -842,6 +1027,13 @@ pub(crate) fn own_gpu_node(status: &Path) -> Option<(PeerId, Vec<Range<u32>>)> {
     let node = json.get("node")?.as_str()?.parse().ok()?;
     let runs = serde_json::from_value(json.get("gpu_layers")?.clone()).ok()?;
     Some((node, runs))
+}
+
+/// The node running with the status file `status`: this PC's. `None` when it is
+/// not running.
+pub(crate) fn own_node(status: &Path) -> Option<PeerId> {
+    let json = read_status_json(&status_json_file(status)).ok()?;
+    json.get("node")?.as_str()?.parse().ok()
 }
 
 /// The serving peers the node using the status file `status` is connected to,
@@ -1303,10 +1495,14 @@ pub(crate) fn peer_key(peer: &PeerId) -> u64 {
     u64::from_be_bytes(key)
 }
 
-/// What one peer offers the network, on the rung of the model it announces.
+/// What one peer offers the network, on the rung it chose: the one it is getting
+/// ready, or else that of the model it announces.
 fn offer_of(ladder: &Ladder, peer: &PeerId, h: &Holdings) -> Offer {
+    let preparing = (h.next.as_ref())
+        .map(|next| usize::from(next.rung))
+        .filter(|&rung| rung < ladder.rungs.len());
     Offer {
-        rung: ladder.rung_of(&h.model),
+        rung: preparing.or_else(|| ladder.rung_of(&h.model)),
         bytes: offer_bytes(h.offer),
         key: peer_key(peer),
         accepts: h.accepts,
@@ -1333,6 +1529,7 @@ fn same_pieces(a: &Option<Holdings>, b: &Option<Holdings>) -> bool {
                 accepts: _,
                 would: _,
                 vision: _,
+                next,
             } = a;
             *model == b.model
                 && *tramos == b.tramos
@@ -1341,6 +1538,7 @@ fn same_pieces(a: &Option<Holdings>, b: &Option<Holdings>) -> bool {
                 && *disk == b.disk
                 && *disk_taking == b.disk_taking
                 && *disk_micros == b.disk_micros
+                && *next == b.next
         }
         _ => false,
     }
@@ -1554,13 +1752,13 @@ mod tests {
                 ..dense(0..1).unwrap()
             }),
         );
-        assert_eq!(table.serving_host("m.gguf"), Some(peer));
+        assert_eq!(table.serving_host_where("m.gguf", |_| true), Some(peer));
         table.set_own(Some(Holdings {
             ram: gb(8),
             ..dense(0..1).unwrap()
         }));
-        assert_eq!(table.serving_host("m.gguf"), Some(own));
-        assert_eq!(table.serving_host("other"), None);
+        assert_eq!(table.serving_host_where("m.gguf", |_| true), Some(own));
+        assert_eq!(table.serving_host_where("other", |_| true), None);
     }
 
     #[test]
@@ -2116,6 +2314,101 @@ mod tests {
         assert!(heard.is_some());
         assert_eq!(table.glued_since("m", &(35..40)), heard);
         assert_eq!(table.glued_since("other", &(35..40)), None);
+    }
+
+    /// What a node announces that serves layers 0..36 of `model` and gets layers
+    /// 0..12 and 12..24 on disk of the model on rung `rung` ready.
+    fn preparing(model: &str, rung: usize) -> Holdings {
+        use crate::node::tests::tramo;
+        Holdings {
+            model: model.into(),
+            offer: 100,
+            next: Some(iamule_net::Next {
+                rung: u8::try_from(rung).unwrap(),
+                tramos: vec![tramo(0..12, true, 0..0)],
+                disk: vec![12..24],
+                ready: false,
+            }),
+            ..dense(0..36).unwrap()
+        }
+    }
+
+    #[test]
+    fn the_vote_is_the_rung_served_and_the_offer_the_one_chosen() {
+        let ladder = Ladder::builtin();
+        let served = ladder.rungs.len() - 1;
+        let mut table = PeerTable::new();
+        hear(
+            &mut table,
+            PeerId::random(),
+            Some(preparing(&ladder.rungs[served].name, 0)),
+        );
+        assert_eq!(table.votes(ladder)[0].rung, Some(served));
+        assert_eq!(table.offers(ladder)[0].rung, Some(0));
+    }
+
+    #[test]
+    fn prepared_pieces_count_as_being_taken() {
+        let mut table = PeerTable::new();
+        let peer = PeerId::random();
+        hear(&mut table, peer, Some(preparing("old", 0)));
+        let window = Duration::from_secs(10);
+        let later = Instant::now() + window * 2;
+        let network = table.network_of("new", Some(0), later, window);
+        assert!(network.served.is_empty() && network.rivals.is_empty());
+        assert_eq!(network.taking[0].model, "new");
+        assert_eq!(network.taking[0].tramos[0].layers, 0..12);
+        assert_eq!(network.taking[0].disk, vec![12..24]);
+        // Of another rung it says nothing.
+        assert!((table.network_of("other", Some(1), later, window).taking).is_empty());
+        // Just chosen, it is a rival's.
+        let mut again = preparing("old", 0);
+        again.next.as_mut().unwrap().ready = true;
+        hear(&mut table, peer, Some(again));
+        let network = table.network_of("new", Some(0), Instant::now(), window);
+        assert_eq!(network.rivals[0].1.tramos[0].layers, 0..12);
+        assert_eq!(network.rivals[0].1.disk_taking, vec![12..24]);
+    }
+
+    #[test]
+    fn a_prepared_model_gets_no_questions() {
+        let mut table = PeerTable::new();
+        hear(&mut table, PeerId::random(), Some(preparing("old", 0)));
+        let network = table.network("new", Instant::now(), Duration::ZERO);
+        assert!(network.served.is_empty() && network.taking.is_empty());
+        assert_eq!(table.serving_host_where("new", |_| true), None);
+        assert!(
+            table
+                .changed_since("new", Instant::now() - Duration::from_secs(1))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_status_shows_what_is_served_and_what_is_prepared() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("identity.status");
+        let mut table = PeerTable::published(file.clone(), PeerId::random(), dense(0..36));
+        let preparing = Preparing {
+            serving: "m.gguf".into(),
+            model: "next.gguf".into(),
+            id: Some("qwen3-4b".into()),
+            done_bytes: 1,
+            total_bytes: 4,
+            ready: false,
+        };
+        table.set_preparing(Some(preparing.clone()));
+        table.heartbeat();
+        let json = read_status_json(&status_json_file(&file)).unwrap();
+        assert_eq!(json["preparing"], serde_json::to_value(&preparing).unwrap());
+        assert!(
+            json["serving"].as_str().unwrap().contains("m.gguf"),
+            "{json}"
+        );
+        table.set_preparing(None);
+        table.heartbeat();
+        let json = read_status_json(&status_json_file(&file)).unwrap();
+        assert!(json["preparing"].is_null(), "{json}");
     }
 
     #[test]

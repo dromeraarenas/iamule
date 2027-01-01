@@ -16,7 +16,10 @@ use iamule_desktop::library::{Library, LibraryModel, Stars};
 use iamule_desktop::session::ChatSession;
 use iamule_desktop::status::{LayerStatus, Memory, NetworkModel, NetworkState, NodeShare, Status};
 use iamule_desktop::view::{self, Duty, Now};
-use iamule_desktop::{AppWindow, Page, PeerRow, StartupMark, StartupRow, VoteRow};
+use iamule_desktop::{
+    AppWindow, ChatModelState, ModelRow, NodeRow, OwnGroup, OwnPc, OwnPcs, Page, PeerRow,
+    SegmentRow, StartupMark, StartupRow, Theme,
+};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
 use slint::{ComponentHandle, PlatformError, Rgb8Pixel};
@@ -199,6 +202,52 @@ fn draw_the_window() {
         draw_cut_off(&screen, &Path::new(&dir).join(format!("{name}.png")), size);
     }
     draw_starting_over(&screen, &Path::new(&dir).join("se-vuelve-a-empezar.png"));
+    // Files dragged over the chat.
+    let file = Path::new(&dir).join("soltar-para-adjuntar.png");
+    draw_chat(&screen, &file, (1100, 700), &[], false, |window, _| {
+        window.global::<ChatModelState>().set_drop_hover(true);
+    });
+    // What loads over the box, with figures and without, and a text of many lines.
+    for (name, theme, fraction, text) in [
+        ("cargando", "dark", 0.64, ""),
+        ("cargando-sin-cifras", "dark", -1.0, ""),
+        ("cargando-claro", "light", 0.64, ""),
+        ("texto-largo", "dark", 2.0, "una línea que se escribe "),
+    ] {
+        let file = Path::new(&dir).join(format!("{name}.png"));
+        draw_chat(&screen, &file, (1100, 700), &[], false, |window, models| {
+            set_theme(window, theme);
+            if text.is_empty() {
+                // As the app does it, so the bar stands for "Pensando…".
+                models.show_loading(window, Some(("Qwen3 4B".into(), fraction)));
+            }
+            ElementHandle::find_by_accessible_label(window, "Mensaje")
+                .next()
+                .expect("the box to write in")
+                .set_accessible_value(text.repeat(30));
+        });
+    }
+    // The four tabs of Settings, and one of them light.
+    for (name, tab, theme) in [
+        ("ajustes-general", 0, "dark"),
+        ("ajustes-privacidad", 1, "dark"),
+        ("ajustes-este-pc", 2, "dark"),
+        ("ajustes-modelos", 3, "dark"),
+        ("ajustes-claro", 1, "light"),
+    ] {
+        let file = Path::new(&dir).join(format!("{name}.png"));
+        draw_settings(&screen, &file, tab, theme, 1.0);
+    }
+    draw_downloads(&screen, &Path::new(&dir).join("descargas.png"));
+    // Two questions and two answers, with the row of actions under each.
+    let answered = [
+        Event::Text("La Luna tira del agua y la levanta.".into()),
+        Event::Done,
+    ];
+    for (name, theme) in [("dos-preguntas", "dark"), ("dos-preguntas-claro", "light")] {
+        let file = Path::new(&dir).join(format!("{name}.png"));
+        draw_two_questions(&screen, &file, &answered, theme);
+    }
     for (name, busy) in [
         ("programas-sin-clave", false),
         ("programas-sin-clave-contestando", true),
@@ -206,12 +255,168 @@ fn draw_the_window() {
         draw_unknown(&screen, &Path::new(&dir).join(format!("{name}.png")), busy);
     }
     draw_internet_dialog(&screen, &Path::new(&dir).join("conectar-con-descargas.png"));
-    for (name, size) in [
-        ("red-1100x700", (1100, 700)),
-        ("red-1920x1040", (1920, 1040)),
+    for (name, size, selected) in [
+        ("red-1100x700", (1100, 700), -1),
+        ("red-1920x1040", (1920, 1040), -1),
+        ("red-capas", (1100, 700), 1),
     ] {
-        draw_network(&screen, &Path::new(&dir).join(format!("{name}.png")), size);
+        let file = Path::new(&dir).join(format!("{name}.png"));
+        draw_network(&screen, &file, size, selected);
     }
+    // Scaled screens: the icons must stay sharp. Last: the scale stays on the screen.
+    for (percent, scale) in [(125, 1.25), (150, 1.5)] {
+        let file = Path::new(&dir).join(format!("ajustes-{percent}.png"));
+        draw_settings(&screen, &file, 0, "dark", scale);
+        let file = Path::new(&dir).join(format!("inicio-escala-{percent}.png"));
+        draw_scaled_home(&screen, &file, scale);
+    }
+}
+
+/// Chooses the theme as the app does, which also colors the standard buttons.
+fn set_theme(window: &AppWindow, theme: &str) {
+    window.set_theme(theme.into());
+    window.global::<Theme>().set_mode(theme.into());
+    slint::platform::update_timers_and_animations();
+}
+
+/// Shows the window at `scale`, `width` by `height` logical pixels, and says its
+/// physical size.
+fn scaled(
+    screen: &Rc<MinimalSoftwareWindow>,
+    window: &AppWindow,
+    scale: f32,
+    (width, height): (u32, u32),
+) -> (u32, u32) {
+    window.show().unwrap();
+    window
+        .window()
+        .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+    let size = (
+        (width as f32 * scale) as u32,
+        (height as f32 * scale) as u32,
+    );
+    screen.set_size(slint::PhysicalSize::new(size.0, size.1));
+    size
+}
+
+/// One tab of Settings.
+fn draw_settings(
+    screen: &Rc<MinimalSoftwareWindow>,
+    file: &Path,
+    tab: i32,
+    theme: &str,
+    scale: f32,
+) {
+    let window = AppWindow::new().unwrap();
+    iamule_desktop::i18n::select("es");
+    let size = scaled(screen, &window, scale, (1100, 700));
+    set_theme(&window, theme);
+    window.set_page(Page::Settings);
+    window.set_settings_tab(tab);
+    // IAMule is on, as anyone who looks at them has it.
+    window.set_running(true);
+    window.set_can_stop(true);
+    window.set_gpu_name("NVIDIA GeForce RTX 3060 Ti".into());
+    window.set_language_names(slint::ModelRc::new(slint::VecModel::from(vec![
+        "Sistema".into(),
+        "Español".into(),
+    ])));
+    window.set_language_index(1);
+    window.set_internet(theme != "light");
+    // Three groups of the person's, the first unfolded, and "only my groups" on.
+    let own = window.global::<OwnPcs>();
+    own.set_known(true);
+    own.set_code("12D3KooWinventado".into());
+    own.set_level_known(true);
+    own.set_level_index(1);
+    // The light one with the form that adds a computer.
+    own.set_adding(theme == "light");
+    own.set_open("1".into());
+    let group = |id: &str, name: &str, on, count| OwnGroup {
+        id: id.into(),
+        name: name.into(),
+        on,
+        count,
+    };
+    own.set_groups(slint::ModelRc::new(slint::VecModel::from(vec![
+        group("1", "Casa", true, 2),
+        group("2", "Trabajo", false, 3),
+        group("3", "Amigos", true, 4),
+    ])));
+    let pc = |id: &str, name: &str, connected, unlisted| OwnPc {
+        group: "1".into(),
+        id: id.into(),
+        name: name.into(),
+        code: "…a7b8".into(),
+        connected,
+        unlisted,
+    };
+    own.set_rows(slint::ModelRc::new(slint::VecModel::from(vec![
+        pc("1", "PC de casa", true, theme == "light"),
+        pc("2", "PC del salón", false, false),
+    ])));
+    save(screen, &window, file, size);
+}
+
+/// The Downloads screen with one model of each kind and a download that moves.
+fn draw_downloads(screen: &Rc<MinimalSoftwareWindow>, file: &Path) {
+    let window = AppWindow::new().unwrap();
+    iamule_desktop::i18n::select("es");
+    screen.set_size(slint::PhysicalSize::new(1100, 700));
+    window.show().unwrap();
+    window.set_page(Page::Downloads);
+    let models = Models::attach(&window, iamule_control::API_HTTP);
+    models.show_library(&window, Some(&library()));
+    let downloads = serde_json::from_str(include_str!("fixtures/downloads.json")).unwrap();
+    models.show_downloads(&window, Some(downloads));
+    save(screen, &window, file, (1100, 700));
+}
+
+/// Home with an empty chat at `scale`.
+fn draw_scaled_home(screen: &Rc<MinimalSoftwareWindow>, file: &Path, scale: f32) {
+    let window = AppWindow::new().unwrap();
+    iamule_desktop::i18n::select("es");
+    let size = scaled(screen, &window, scale, (1100, 700));
+    window.set_page(Page::Home);
+    window.set_internet(true);
+    window
+        .global::<ChatModelState>()
+        .set_credits("1.234".into());
+    save(screen, &window, file, size);
+}
+
+/// A chat of two questions, each answered with `events`.
+fn draw_two_questions(
+    screen: &Rc<MinimalSoftwareWindow>,
+    file: &Path,
+    events: &[Event],
+    theme: &str,
+) {
+    let window = AppWindow::new().unwrap();
+    iamule_desktop::i18n::select("es");
+    screen.set_size(slint::PhysicalSize::new(1100, 700));
+    window.show().unwrap();
+    window.set_page(Page::Home);
+    set_theme(&window, theme);
+    let chats = tempfile::tempdir().unwrap();
+    let mut session = ChatSession::new(
+        ChatStore::beside(&chats.path().join("identity.key")),
+        1_765_000_000_000,
+    );
+    for question in [
+        "Cuéntame cómo se forman las mareas",
+        "¿Y por qué hay dos al día?",
+    ] {
+        let (generation, _) = session.send(question, 10).unwrap();
+        for event in events {
+            session.on_event(generation, event.clone(), 11);
+        }
+    }
+    let models = Models::attach(&window, iamule_control::API_HTTP);
+    models.show_chat(&window, &session, None, None, 12, &Duty::default());
+    save(screen, &window, file, (1100, 700));
 }
 
 /// A chat with the text of an answer in it, after `events`, in a window of `size`
@@ -222,7 +427,7 @@ fn draw_chat(
     size: (u32, u32),
     events: &[Event],
     offline: bool,
-    more: impl FnOnce(&AppWindow),
+    more: impl FnOnce(&AppWindow, &Models),
 ) {
     let window = AppWindow::new().unwrap();
     iamule_desktop::i18n::select("es");
@@ -230,6 +435,9 @@ fn draw_chat(
     window.show().unwrap();
     window.set_page(Page::Home);
     window.set_internet(true);
+    window
+        .global::<ChatModelState>()
+        .set_credits("1.234".into());
     let chats = tempfile::tempdir().unwrap();
     let mut session = ChatSession::new(
         ChatStore::beside(&chats.path().join("identity.key")),
@@ -244,7 +452,7 @@ fn draw_chat(
         session.on_event(generation, event.clone(), 11);
     }
     models.show_chat(&window, &session, None, None, 12, &Duty::default());
-    more(&window);
+    more(&window, &models);
     save(screen, &window, file, size);
 }
 
@@ -255,7 +463,7 @@ fn draw_cut_off(screen: &Rc<MinimalSoftwareWindow>, file: &Path, size: (u32, u32
         Event::Failed("the answer was cut off".into()),
     ];
     // The warning of the node, as `main` puts it on the window.
-    let window_offline = |window: &AppWindow| {
+    let window_offline = |window: &AppWindow, _: &Models| {
         let facts = NodeFacts::from_json(&serde_json::json!({ "offline": "internet" }));
         window.set_offline_notice(offline_notice(true, Some(facts)).into());
     };
@@ -269,7 +477,7 @@ fn draw_starting_over(screen: &Rc<MinimalSoftwareWindow>, file: &Path) {
         Event::Text("Las mareas se forman porque".into()),
         Event::Notice(note),
     ];
-    draw_chat(screen, file, (1100, 700), &events, false, |_| {});
+    draw_chat(screen, file, (1100, 700), &events, false, |_, _| {});
 }
 
 /// The agents with the programs without a key selected.
@@ -349,53 +557,107 @@ fn draw_code(screen: &Rc<MinimalSoftwareWindow>, file: &Path, widths: [u32; 2]) 
 }
 
 /// The Network screen with three nodes, whose lists of models differ in length.
-fn draw_network(screen: &Rc<MinimalSoftwareWindow>, file: &Path, size: (u32, u32)) {
+fn draw_network(screen: &Rc<MinimalSoftwareWindow>, file: &Path, size: (u32, u32), selected: i32) {
     let window = AppWindow::new().unwrap();
     iamule_desktop::i18n::select("es");
     screen.set_size(slint::PhysicalSize::new(size.0, size.1));
     window.show().unwrap();
     window.set_page(Page::Network);
+    // Name, this PC, working, what it serves, latency and priority.
     let nodes = [
-        ("Este PC", true, "Qwen3 4B", "RTX 3060 Ti", "Qwen3 4B"),
+        ("Este PC", true, true, "Qwen3 4B", "—", ""),
         (
-            "…a1b2c3d4",
+            "Salón",
             false,
+            true,
             "Qwen3 4B, Qwen3.5 9B",
-            "CPU, 32 GB",
-            "Qwen3 4B, Qwen3.5 9B, Qwen3 14B",
+            "12 ms",
+            "Muy alta",
         ),
         (
             "…e5f6a7b8",
             false,
+            false,
             "Qwen3 4B, Qwen3.5 9B, Qwen3 14B, GLM-4.7 Flash, Qwen3.6 35B",
-            "RTX 4090, 24 GB",
-            "Qwen3 4B, Qwen3.5 9B, Qwen3 14B, GLM-4.7 Flash, Qwen3.6 35B, GPT-OSS 20B",
+            "48 ms",
+            "Normal",
         ),
     ];
-    let peers: Vec<PeerRow> = nodes
-        .iter()
-        .map(|&(short, local, serving, hardware, _)| PeerRow {
-            short: short.into(),
-            local,
-            hardware: hardware.into(),
-            serving: serving.into(),
-            latency: "12 ms".into(),
-            link: "Directa".into(),
-            ..PeerRow::default()
-        })
-        .collect();
-    let votes: Vec<VoteRow> = nodes
-        .iter()
-        .map(|&(short, local, _, _, accepts)| VoteRow {
-            short: short.into(),
-            local,
-            offer: "6,2 GiB".into(),
-            model: "Qwen3 4B".into(),
-            accepts: accepts.into(),
-        })
+    let peers: Vec<PeerRow> = (nodes.iter())
+        .map(
+            |&(name, local, working, serving, latency, priority)| PeerRow {
+                name: name.into(),
+                local,
+                working,
+                serving: serving.into(),
+                latency: latency.into(),
+                priority: priority.into(),
+                preferred: priority == "Muy alta",
+                ..PeerRow::default()
+            },
+        )
         .collect();
     window.set_peers(peers.as_slice().into());
-    window.set_votes(votes.as_slice().into());
+    let model = |name: &str,
+                 spread: &str,
+                 speed: &str,
+                 covered: &str,
+                 fraction,
+                 state: &str,
+                 state_kind| ModelRow {
+        name: name.into(),
+        spread: spread.into(),
+        speed: speed.into(),
+        covered: covered.into(),
+        fraction,
+        state: state.into(),
+        state_kind,
+        ..ModelRow::default()
+    };
+    let models = [
+        model(
+            "Qwen3 4B",
+            "En 3 PC",
+            "≈ 101,5 tok/s",
+            "100 %",
+            1.0,
+            "Listo",
+            0,
+        ),
+        model(
+            "Qwen3.5 9B",
+            "Repartido entre 2 PC",
+            "≈ 13,9 tok/s",
+            "100 %",
+            1.0,
+            "Listo",
+            0,
+        ),
+        model("Qwen3.6 35B", "En 1 PC", "", "30 %", 0.3, "Incompleto", 2),
+    ];
+    window.set_models(models.as_slice().into());
+    let node = |node_index, short: &str, local, text: &str| NodeRow {
+        model_index: 1,
+        node_index,
+        short: short.into(),
+        local,
+        text: text.into(),
+    };
+    let nodes = [
+        node(0, "", true, "capas 0–15"),
+        node(1, "Salón", false, "capas 16–31"),
+    ];
+    window.set_model_nodes(nodes.as_slice().into());
+    let segments = [0, 1].map(|node_index| SegmentRow {
+        model_index: 1,
+        node_index,
+        start: node_index as f32 / 2.0,
+        len: 0.5,
+        kind: 0,
+    });
+    window.set_model_segments(segments.as_slice().into());
+    window.set_selected_model(selected);
+    window.set_credits("1.234".into());
     save(screen, &window, file, size);
 }
 
@@ -436,6 +698,9 @@ fn draw(screen: &Rc<MinimalSoftwareWindow>, file: &Path, shot: Shot) {
     window.show().unwrap();
     window.set_page(Page::Home);
     window.set_internet(true);
+    window
+        .global::<ChatModelState>()
+        .set_credits("1.234".into());
 
     let chats = tempfile::tempdir().unwrap();
     let mut session = ChatSession::new(

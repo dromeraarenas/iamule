@@ -49,8 +49,9 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use clap::{Args, ValueEnum};
 use futures::FutureExt;
+use iamule_control::{Level, NO_ALLOWED_PCS_CODE};
 use iamule_model::PieceId;
-use iamule_net::{IMAGE_MARK, NodeConfig};
+use iamule_net::{IMAGE_MARK, NodeConfig, PeerId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -60,8 +61,10 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use crate::activity::{self, Activity};
 use crate::agents::{Agents, Caller, Denied};
 use crate::asker::{
-    Asker, BadQuestion, Heard, NobodySees, Question, Restart, is_left_to_this_machine,
+    Asker, BadQuestion, Heard, JoinError, NoAllowedPcs, NobodySees, Question, Reach, Restart,
+    WholeNetwork, WhyNot, is_left_to_this_machine,
 };
+use crate::brake::{self, Brake, Gate, Watch};
 use crate::busy::Busy;
 use crate::catalogue;
 use crate::chain::Uncovered;
@@ -80,7 +83,8 @@ use crate::memory;
 use crate::models::{self, ModelId};
 use crate::node::AbortOnDrop;
 use crate::node::lock;
-use crate::peers::{PeerTable, peer_key};
+use crate::own_peers::{self, AddError};
+use crate::peers::{PeerTable, own_node, peer_key};
 use crate::remote::Restarts;
 use crate::review;
 use crate::router::{self, Flight, Load, Shape};
@@ -112,6 +116,11 @@ const DELETE_PATH: &str = "/api/delete";
 /// The agents with a key, their settings and their activity: for the app (no
 /// `Origin`) and the panel, and only from this machine.
 const AGENTS_PATH: &str = "/api/agents";
+/// The tool calls held for the person to allow: for the app, like the agents.
+const QUESTIONS_PATH: &str = "/api/questions";
+const SCOPE_PATH: &str = "/api/scope";
+const OWN_PEERS_PATH: &str = "/api/own-peers";
+const OWN_GROUPS_PATH: &str = "/api/own-groups";
 
 #[derive(Args)]
 pub struct ApiArgs {
@@ -128,6 +137,11 @@ pub struct ApiArgs {
     /// (downloading them), and the nodes run only the layers. To compare.
     #[arg(long)]
     pub local: bool,
+    /// A folder where agents may create, change and delete files without being
+    /// asked (repeatable). Their other tool calls that are not known to be harmless
+    /// are asked in the app or in this terminal, and denied if there is neither.
+    #[arg(long = "allow-folder", value_name = "DIR")]
+    allow_folders: Vec<PathBuf>,
 }
 
 /// What answers the requests.
@@ -146,6 +160,8 @@ struct Api {
     clients_file: PathBuf,
     /// The agents with a key of their own, beside the identity.
     agents: Arc<Agents>,
+    /// Holds back the dangerous tool calls of an answer until the person allows them.
+    brake: Arc<Brake>,
     /// The last requests answered, for the app: never their text.
     activity: Arc<Activity>,
     /// The requests being answered now, for the app's agent list: memory only.
@@ -205,12 +221,16 @@ impl Api {
                 ModelId::value_variants().into(),
             ),
         };
+        let agents = Arc::new(Agents::load(crate::agents::file(&clients_file)));
+        // The level and the list the panel writes are the ones the asker reads.
+        let asker = asker.on_node(&status_file);
         Self {
             asker,
             local,
             offered,
             nameable,
-            agents: Arc::new(Agents::load(crate::agents::file(&clients_file))),
+            brake: Arc::new(Brake::new(agents.clone(), &clients_file)),
+            agents,
             activity: Arc::new(Activity::load(activity::file(&clients_file))),
             busy: Arc::default(),
             load: Arc::default(),
@@ -312,9 +332,22 @@ fn app(state: Shared, panel_origin: HeaderValue) -> Router {
         .route("/api/agents/{id}/model", post(set_agent_model))
         .route("/api/agents/{id}/revoke", post(revoke_agent))
         .route("/api/agents/{id}/name", post(rename_agent))
+        .route("/api/agents/{id}/brake", post(set_agent_brake))
+        .route("/api/agents/{id}/folders/remove", post(remove_agent_folder))
+        .route(QUESTIONS_PATH, get(list_questions))
+        .route("/api/questions/{id}", post(answer_question))
         .route("/api/agents/{id}", delete(delete_agent))
         // No agent's id has a `_` (`agents::slug`): none can be taken for this.
         .route("/api/agents/_unknown/{kind}", delete(unlist_unknown))
+        .route(SCOPE_PATH, get(read_scope_level).post(set_scope_level))
+        .route(OWN_PEERS_PATH, get(list_own_peers).post(add_own_peer))
+        .route("/api/own-peers/invite", post(invite_own_peer))
+        .route("/api/own-peers/{id}", delete(remove_own_peer))
+        .route(OWN_GROUPS_PATH, post(add_own_group))
+        .route(
+            "/api/own-groups/{id}",
+            post(change_own_group).delete(remove_own_group),
+        )
         .layer(from_fn_with_state(state.clone(), note_client))
         .layer(from_fn_with_state(state.clone(), remote_key_guard))
         .layer(from_fn_with_state(panel_origin.clone(), panel_cors))
@@ -451,6 +484,25 @@ pub async fn run(
     clients_file: PathBuf,
     status_file: PathBuf,
 ) -> Result<()> {
+    let allowed = (args.allow_folders.iter())
+        .map(|dir| {
+            let folder = (std::path::absolute(dir).ok())
+                .and_then(|dir| brake::grantable(&dir))
+                .with_context(|| {
+                    format!(
+                        "--allow-folder {}: not a folder an agent may be given",
+                        dir.display()
+                    )
+                })?;
+            anyhow::ensure!(
+                !brake::holds_identity_of(&folder, &clients_file),
+                "--allow-folder {}: it holds IAMule's identity and settings, which agents \
+                 may not change; name a folder that does not",
+                dir.display()
+            );
+            Ok(folder)
+        })
+        .collect::<Result<Vec<_>>>()?;
     // Take the port before looking for nodes: a client may connect while this
     // process is still discovering the network or loading a model. It is served
     // from here on, saying so until `start` finishes instead of hanging.
@@ -521,13 +573,23 @@ pub async fn run(
             .await
         }
     };
-    let api = match started {
-        Ok(api) => Arc::new(api),
+    let mut api = match started {
+        Ok(api) => api,
         Err(e) => {
             server.abort();
             return Err(e);
         }
     };
+    let brake = Arc::get_mut(&mut api.brake).expect("no request has it yet");
+    for folder in &allowed {
+        eprintln!(
+            "Agents may change files without asking in {}",
+            folder.display()
+        );
+    }
+    brake.allow(allowed);
+    brake.ask_in(brake::Terminal::interactive());
+    let api = Arc::new(api);
     let cancel = api.cancel.clone();
     assert!(state.set(api).is_ok(), "the API is set once");
     eprintln!(
@@ -691,7 +753,23 @@ async fn start_local(
         None => ladder_downloads(assume_yes).await?,
     };
     let asker = Asker::start(config, model, downloads)?.on_node(&status_file);
-    let client = asker.local();
+    // Nothing is made ready at a closed level: `--local` refuses every question.
+    let Some(all) = WholeNetwork::of(asker.level()) else {
+        eprintln!(
+            "--local shares the layers with the whole network and the level saved in the app is \
+             closed: every question is refused until it is `network`."
+        );
+        return Ok(Api::new(
+            asker,
+            true,
+            model,
+            clients_file,
+            panel_origin,
+            local_token,
+            status_file,
+        ));
+    };
+    let client = asker.local(all);
     let first = match model {
         Some(model) => model,
         None => {
@@ -893,24 +971,423 @@ async fn list_models(State(state): State<Shared>, headers: HeaderMap) -> Respons
 /// The local state for the UI: model, nodes, pieces, downloads and clients.
 /// Reads disk, system memory and the node's file, so it runs off the async
 /// executor's threads.
-async fn status(State(state): State<Shared>) -> Response {
+async fn status(State(state): State<Shared>, headers: HeaderMap) -> Response {
     let Some(api) = ready(&state) else {
         return starting();
     };
-    match snapshot(api).await {
-        Ok(status) => Json(status).into_response(),
-        Err(response) => response,
+    let status = match snapshot(api.clone()).await {
+        Ok(status) => status,
+        Err(response) => return response,
+    };
+    // The level and what it covers are the owner's, as at `/api/scope`: only
+    // for who brings the local token.
+    let owner =
+        (api.local_token.as_deref()).is_some_and(|token| ui_status::token_ok(&headers, token));
+    let scoped = tokio::task::spawn_blocking(move || owner.then(|| own_scope(&api)));
+    match (serde_json::to_value(&status), scoped.await) {
+        (Ok(mut body), Ok(scoped)) => {
+            if let Some(scoped) = scoped {
+                body["own_scope"] = scoped;
+            }
+            Json(body).into_response()
+        }
+        _ => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the status snapshot failed".into(),
+        ),
     }
 }
+
+/// What each level lets a question reach now: the models the PCs it allows hold
+/// whole (`models`, that Auto may take; `by_hand`, that only who names them gets),
+/// those of all of them that read pictures (`vision`), and why none can be asked
+/// at all, if so (`cause`).
+fn own_scope(api: &Api) -> Value {
+    let (by_hand, seeing): (Vec<_>, Vec<_>) = (
+        (api.asker.models())
+            .filter(|model| !api.offered.contains(model))
+            .collect(),
+        (api.asker.models())
+            .filter(|model| model.sees_images())
+            .collect(),
+    );
+    let coverage = |level| {
+        let reach = api.asker.reach(level);
+        let ready = |among: &[ModelId], sees| {
+            let ready = api.asker.ready_at(&reach, among, sees);
+            ready.iter().map(ModelId::to_string).collect::<Vec<_>>()
+        };
+        json!({
+            "models": ready(&api.offered, false),
+            "by_hand": ready(&by_hand, false),
+            "vision": ready(&seeing, true),
+            "cause": reach.blocked().map(|why| why.code()),
+        })
+    };
+    json!({
+        "level": api.asker.level().as_str(),
+        "coverage": {
+            "this_pc": coverage(Level::ThisPc),
+            "my_pcs": coverage(Level::MyPcs),
+            "network": coverage(Level::Network),
+        },
+    })
+}
+
+async fn read_scope_level(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    match app_api(&state, &headers) {
+        Ok(api) => Json(json!({ "level": api.asker.level().as_str() })).into_response(),
+        Err(refused) => refused,
+    }
+}
+
+#[derive(Deserialize)]
+struct LevelRequest {
+    level: String,
+}
+
+async fn set_scope_level(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(request): Json<LevelRequest>,
+) -> Response {
+    let api = match app_api(&state, &headers) {
+        Ok(api) => api,
+        Err(refused) => return refused,
+    };
+    let Some(level) = Level::parse(&request.level) else {
+        return unknown_level();
+    };
+    match iamule_control::write_level(&api.status_file, level) {
+        Ok(()) => Json(json!({ "level": level.as_str() })).into_response(),
+        Err(e) => {
+            tracing::warn!("could not save the level: {e:#}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the level could not be saved".into(),
+            )
+        }
+    }
+}
+
+/// This PC's code (its node's), its groups of PCs and which of them are connected.
+async fn list_own_peers(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    let api = match app_api(&state, &headers) {
+        Ok(api) => api,
+        Err(refused) => return refused,
+    };
+    let me = own_node(&api.status_file);
+    // One that cannot be read is not an empty one: the app would take it as such.
+    let groups = match own_peers::read(&own_peers::file(&api.status_file)) {
+        Ok(groups) => groups,
+        Err(e) => {
+            tracing::warn!("could not read the list of own PCs: {e:#}");
+            return coded_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the list could not be read or written".into(),
+                iamule_control::LIST_FILE_CODE,
+            );
+        }
+    };
+    let table = lock(api.asker.peers());
+    let shown = |peer: &own_peers::OwnPeer| {
+        let id = peer.id.parse::<PeerId>().ok();
+        json!({
+            "id": peer.id,
+            "name": peer.name,
+            "added": peer.added,
+            "connected": id.is_some_and(|id| table.is_connected(&id)),
+            // It has to list this PC too: it said it does not.
+            "unlisted": id.is_some_and(|id| api.asker.unlisted_by(&id)),
+        })
+    };
+    let by_group: Vec<Value> = (groups.iter())
+        .map(|group| {
+            let peers: Vec<Value> = group.peers.iter().map(&shown).collect();
+            json!({ "id": group.id, "name": group.name, "on": group.on, "peers": peers })
+        })
+        .collect();
+    // Every PC once, for who knows of no groups.
+    let peers: Vec<Value> = (own_peers::distinct(&groups).into_iter())
+        .map(&shown)
+        .collect();
+    Json(json!({
+        "me": me.map(|me| me.to_string()),
+        "groups": by_group,
+        "peers": peers,
+        "max": own_peers::MAX_OWN_PEERS,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct OwnPeerRequest {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    group: Option<u64>,
+}
+
+/// The group an order is about; none: the first one, or all of them to remove from.
+#[derive(Default, Deserialize)]
+struct GroupChoice {
+    #[serde(default)]
+    group: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct NewGroup {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct GroupChange {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    on: Option<bool>,
+}
+
+/// A code for the person to paste on another PC, which then joins a group.
+async fn invite_own_peer(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let api = match app_api(&state, &headers) {
+        Ok(api) => api,
+        Err(refused) => return refused,
+    };
+    let Some(me) = own_node(&api.status_file) else {
+        return no_node();
+    };
+    // With no body, to the first group.
+    let choice = match body.is_empty() {
+        true => Ok(GroupChoice::default()),
+        false => serde_json::from_slice::<GroupChoice>(&body),
+    };
+    let Ok(choice) = choice else {
+        return error(StatusCode::BAD_REQUEST, "that is not a group".into());
+    };
+    match own_peers::invite(&own_peers::file(&api.status_file), choice.group, me) {
+        Ok(code) => Json(json!({ "id": code })).into_response(),
+        Err(why) => list_refusal(why),
+    }
+}
+
+/// The refusal of what needs this PC's node, which is not running.
+fn no_node() -> Response {
+    coded_error(
+        StatusCode::CONFLICT,
+        "start IAMule on this PC first".into(),
+        iamule_control::NO_NODE_CODE,
+    )
+}
+
+/// Lists a PC by its code. With an invitation of its own, it lists this one too.
+async fn add_own_peer(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(request): Json<OwnPeerRequest>,
+) -> Response {
+    let api = match app_api(&state, &headers) {
+        Ok(api) => api,
+        Err(refused) => return refused,
+    };
+    // Without it, this PC's own code could be listed as another's.
+    let Some(me) = own_node(&api.status_file) else {
+        return no_node();
+    };
+    let file = own_peers::file(&api.status_file);
+    let (id, secret) = own_peers::split_code(&request.id);
+    // What would keep it off this list is seen first: the other PC is not to list this
+    // one alone.
+    let group = request.group;
+    if let Err(why) = own_peers::check(&file, group, id, &request.name, me)
+        && why != AddError::Duplicate
+    {
+        return list_refusal(why);
+    }
+    if let (Some(secret), Ok(peer)) = (secret, id.parse::<PeerId>())
+        && let Err(why) = api.asker.join(me, peer, secret).await
+    {
+        return match why {
+            JoinError::Over => coded_error(
+                StatusCode::CONFLICT,
+                "that invitation is over".into(),
+                iamule_control::INVITE_OVER_CODE,
+            ),
+            JoinError::Unreachable => coded_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "that PC could not be reached".into(),
+                iamule_control::PC_UNREACHABLE_CODE,
+            ),
+        };
+    }
+    let why = match own_peers::add(&file, group, id, &request.name, me) {
+        // Here already, it now lists this PC too.
+        Err(AddError::Duplicate) if secret.is_some() => {
+            if !request.name.trim().is_empty()
+                && let Err(e) = own_peers::rename(&file, id, &request.name)
+            {
+                tracing::warn!("could not rename one of the own PCs: {e:#}");
+            }
+            return Json(json!({ "id": id })).into_response();
+        }
+        Ok(peer) => {
+            return Json(json!({ "id": peer.id, "name": peer.name, "added": peer.added }))
+                .into_response();
+        }
+        Err(why) => why,
+    };
+    list_refusal(why)
+}
+
+/// The refusal of a change to the list of own PCs.
+fn list_refusal(why: AddError) -> Response {
+    let (status, code, message) = match why {
+        AddError::BadId => (
+            StatusCode::BAD_REQUEST,
+            iamule_control::BAD_ID_CODE,
+            "that is not a PC's code",
+        ),
+        AddError::Own => (
+            StatusCode::BAD_REQUEST,
+            iamule_control::OWN_ID_CODE,
+            "that is this PC's own code",
+        ),
+        AddError::Duplicate => (
+            StatusCode::CONFLICT,
+            iamule_control::DUPLICATE_CODE,
+            "that PC is in the group already",
+        ),
+        AddError::Full => (
+            StatusCode::CONFLICT,
+            iamule_control::FULL_CODE,
+            "no more PCs fit in the list",
+        ),
+        AddError::BadName => (
+            StatusCode::BAD_REQUEST,
+            iamule_control::BAD_NAME_CODE,
+            "that name is empty or too long",
+        ),
+        AddError::NoGroup => (
+            StatusCode::NOT_FOUND,
+            iamule_control::NO_GROUP_CODE,
+            "there is no such group",
+        ),
+        AddError::ManyGroups => (
+            StatusCode::CONFLICT,
+            iamule_control::MANY_GROUPS_CODE,
+            "no more groups fit",
+        ),
+        AddError::File(e) => {
+            tracing::warn!("could not change the list of own PCs: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                iamule_control::LIST_FILE_CODE,
+                "the list could not be read or written",
+            )
+        }
+    };
+    coded_error(status, message.into(), code)
+}
+
+async fn remove_own_peer(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(choice): axum::extract::Query<GroupChoice>,
+) -> Response {
+    let api = match app_api(&state, &headers) {
+        Ok(api) => api,
+        Err(refused) => return refused,
+    };
+    match own_peers::remove(&own_peers::file(&api.status_file), choice.group, &id) {
+        Ok(true) => {
+            if let Ok(peer) = id.parse() {
+                api.asker.forget_unlisted(&peer);
+            }
+            Json(json!({ "removed": true })).into_response()
+        }
+        Ok(false) => error(StatusCode::NOT_FOUND, "that PC is not listed".into()),
+        Err(why) => list_refusal(why),
+    }
+}
+
+async fn add_own_group(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(request): Json<NewGroup>,
+) -> Response {
+    let api = match app_api(&state, &headers) {
+        Ok(api) => api,
+        Err(refused) => return refused,
+    };
+    match own_peers::create_group(&own_peers::file(&api.status_file), &request.name) {
+        // As text, as every id the app reads back from an order.
+        Ok(id) => Json(json!({ "id": id.to_string() })).into_response(),
+        Err(why) => list_refusal(why),
+    }
+}
+
+async fn change_own_group(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<u64>,
+    Json(change): Json<GroupChange>,
+) -> Response {
+    let api = match app_api(&state, &headers) {
+        Ok(api) => api,
+        Err(refused) => return refused,
+    };
+    let file = own_peers::file(&api.status_file);
+    match own_peers::change_group(&file, id, change.name.as_deref(), change.on) {
+        Ok(()) => Json(json!({ "id": id.to_string() })).into_response(),
+        Err(why) => list_refusal(why),
+    }
+}
+
+async fn remove_own_group(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<u64>,
+) -> Response {
+    let api = match app_api(&state, &headers) {
+        Ok(api) => api,
+        Err(refused) => return refused,
+    };
+    match own_peers::remove_group(&own_peers::file(&api.status_file), id) {
+        Ok(true) => Json(json!({ "removed": true })).into_response(),
+        Ok(false) => list_refusal(AddError::NoGroup),
+        Err(why) => list_refusal(why),
+    }
+}
+
+/// A status that takes this long to build is logged.
+const SLOW_STATUS: Duration = Duration::from_secs(1);
 
 /// The status snapshot, or the 500 to answer if it failed.
 #[allow(clippy::result_large_err)] // the error is the response itself, returned as is
 async fn snapshot(api: Arc<Api>) -> std::result::Result<ui_status::Status, Response> {
     tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
         let turns = api.turns.load(Ordering::Relaxed);
         let mut status = ui_status::snapshot(&api.asker, turns, &api.clients, &api.status_file);
-        let images = auto_pick(&api, true, false, Instant::now());
+        let images = auto_pick(
+            &api,
+            &api.asker.reach(api.asker.level()),
+            true,
+            false,
+            Instant::now(),
+        );
         status.model.chosen_images = images.map(|pick| pick.model.to_string());
+        let took = started.elapsed();
+        if took >= SLOW_STATUS {
+            // The app shows the one before meanwhile.
+            tracing::warn!(?took, "the status took long to build");
+        }
         status
     })
     .await
@@ -942,7 +1419,7 @@ async fn note_client(State(state): State<Shared>, request: Request, next: Next) 
     next.run(request).await
 }
 
-/// How to answer the browser that asks for `/api/status`: only the configured
+/// How to answer the browser that asks for `/api/*`: only the configured
 /// panel, without credentials and without touching the `/v1/*` routes.
 enum Cors {
     Pass,
@@ -951,19 +1428,9 @@ enum Cors {
     Allowed,
 }
 
-/// The routes only the panel's page (or the app) calls: the status, the library,
-/// the model choice, the downloads, the deletions and the agents.
+/// The routes only the panel's page (or the app) calls: all of `/api/`.
 fn is_panel_path(path: &str) -> bool {
-    [
-        STATUS_PATH,
-        LIBRARY_PATH,
-        MODEL_PATH,
-        DOWNLOAD_PATH,
-        DELETE_PATH,
-        AGENTS_PATH,
-    ]
-    .contains(&path)
-        || path.starts_with("/api/agents/")
+    path.starts_with("/api/")
 }
 
 fn cors_decision(
@@ -1175,10 +1642,7 @@ async fn select_model(
         return starting();
     };
     if !is_panel(&headers, &api) {
-        return error(
-            StatusCode::FORBIDDEN,
-            "only the panel or the app may do this".into(),
-        );
+        return not_the_app();
     }
     let choice_file = iamule_control::beside(&api.status_file, iamule_control::MODEL_FILE);
     if ui_status::is_auto(&request.id) {
@@ -1250,22 +1714,28 @@ fn only_here(headers: &HeaderMap) -> std::result::Result<(), Response> {
     }
 }
 
-/// The ready API of a request to the agents routes, or the response to give.
+/// The ready API of a request only the panel or the app may make (the agents,
+/// the level, the list of own PCs), or the response to give.
 #[allow(clippy::result_large_err)] // the error is the response itself, returned as is
-fn agents_api(state: &Shared, headers: &HeaderMap) -> std::result::Result<Arc<Api>, Response> {
+fn app_api(state: &Shared, headers: &HeaderMap) -> std::result::Result<Arc<Api>, Response> {
     only_here(headers)?;
     let api = ready(state).ok_or_else(starting)?;
     // Being on this machine is not enough: another account or a container is too,
     // and the agents come with their keys.
     if !is_panel(headers, &api) {
-        return Err(error(
-            StatusCode::FORBIDDEN,
-            "the agents are only for the IAMule app: send its Origin and the local token \
-             (x-iamule-local)"
-                .into(),
-        ));
+        return Err(not_the_app());
     }
     Ok(api)
+}
+
+/// The 403 of what only the panel or the app may do.
+fn not_the_app() -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        "only the IAMule panel or app may do this: send its Origin and the local token \
+         (x-iamule-local)"
+            .into(),
+    )
 }
 
 /// An agent as the app reads it, with how much it has asked (of the last 500 requests).
@@ -1286,6 +1756,8 @@ fn agent_json(
         "model": agent.model,
         "created": agent.created,
         "revoked": agent.revoked,
+        "brake": agent.brake,
+        "folders": agent.folders,
         "requests": mine().count(),
         "last": mine().map(|e| e.at).max(),
         "busy": busy,
@@ -1302,7 +1774,7 @@ fn save_failed(why: &str) -> Response {
 }
 
 async fn list_agents(State(state): State<Shared>, headers: HeaderMap) -> Response {
-    let api = match agents_api(&state, &headers) {
+    let api = match app_api(&state, &headers) {
         Ok(api) => api,
         Err(refused) => return refused,
     };
@@ -1368,7 +1840,7 @@ async fn create_agent(
     Json(request): Json<NewAgent>,
 ) -> Response {
     use crate::agents::CreateError;
-    let api = match agents_api(&state, &headers) {
+    let api = match app_api(&state, &headers) {
         Ok(api) => api,
         Err(refused) => return refused,
     };
@@ -1405,7 +1877,7 @@ async fn set_agent_model(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(request): Json<ModelChoice>,
 ) -> Response {
-    let api = match agents_api(&state, &headers) {
+    let api = match app_api(&state, &headers) {
         Ok(api) => api,
         Err(refused) => return refused,
     };
@@ -1432,11 +1904,13 @@ async fn revoke_agent(
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
-    let api = match agents_api(&state, &headers) {
+    let api = match app_api(&state, &headers) {
         Ok(api) => api,
         Err(refused) => return refused,
     };
-    changed_agent(&api, &id, |agents| agents.revoke(&id))
+    let response = changed_agent(&api, &id, |agents| agents.revoke(&id));
+    api.brake.forget(&id);
+    response
 }
 
 #[derive(Deserialize)]
@@ -1451,7 +1925,7 @@ async fn rename_agent(
     Json(request): Json<NewName>,
 ) -> Response {
     use crate::agents::CreateError;
-    let api = match agents_api(&state, &headers) {
+    let api = match app_api(&state, &headers) {
         Ok(api) => api,
         Err(refused) => return refused,
     };
@@ -1466,6 +1940,104 @@ async fn rename_agent(
     changed_agent(&api, &id, |_| renamed)
 }
 
+#[derive(Deserialize)]
+struct BrakeChoice {
+    brake: bool,
+}
+
+async fn set_agent_brake(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(request): Json<BrakeChoice>,
+) -> Response {
+    let api = match app_api(&state, &headers) {
+        Ok(api) => api,
+        Err(refused) => return refused,
+    };
+    changed_agent(&api, &id, |agents| agents.set_brake(&id, request.brake))
+}
+
+#[derive(Deserialize)]
+struct Folder {
+    folder: String,
+}
+
+async fn remove_agent_folder(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(request): Json<Folder>,
+) -> Response {
+    let api = match app_api(&state, &headers) {
+        Ok(api) => api,
+        Err(refused) => return refused,
+    };
+    changed_agent(&api, &id, |agents| {
+        agents.remove_folder(&id, &request.folder)
+    })
+}
+
+async fn list_questions(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    match app_api(&state, &headers) {
+        Ok(api) => Json(api.brake.questions()).into_response(),
+        Err(refused) => refused,
+    }
+}
+
+#[derive(Deserialize)]
+struct QuestionReply {
+    allow: bool,
+    /// Also let the agent change files in this folder from now on.
+    #[serde(default)]
+    folder: Option<String>,
+}
+
+async fn answer_question(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(request): Json<QuestionReply>,
+) -> Response {
+    use brake::ReplyError;
+    let api = match app_api(&state, &headers) {
+        Ok(api) => api,
+        Err(refused) => return refused,
+    };
+    match api
+        .brake
+        .reply(&id, request.allow, request.folder.as_deref())
+    {
+        Ok(folder) => {
+            Json(json!({ "id": id, "allow": request.allow, "folder": folder })).into_response()
+        }
+        Err(ReplyError::Gone) => error(
+            StatusCode::NOT_FOUND,
+            "this question is no longer waiting".into(),
+        ),
+        Err(ReplyError::NoKey) => error(
+            StatusCode::BAD_REQUEST,
+            "a folder can only be remembered for an agent with a key".into(),
+        ),
+        Err(ReplyError::BadFolder) => coded_error(
+            StatusCode::BAD_REQUEST,
+            "an agent cannot be given this folder".into(),
+            iamule_control::FOLDER_REFUSED_CODE,
+        ),
+        Err(ReplyError::NotCovered) => coded_error(
+            StatusCode::BAD_REQUEST,
+            "this folder does not cover every call of the question".into(),
+            iamule_control::FOLDER_NOT_COVERING_CODE,
+        ),
+        Err(ReplyError::NotShown) => coded_error(
+            StatusCode::BAD_REQUEST,
+            "these calls are not shown whole: they cannot be allowed like this".into(),
+            iamule_control::CALLS_NOT_SHOWN_CODE,
+        ),
+        Err(ReplyError::Save(why)) => save_failed(&why),
+    }
+}
+
 /// Removes the agent and its key; what it asked stays in the activity, so the
 /// totals do not change.
 async fn delete_agent(
@@ -1473,12 +2045,15 @@ async fn delete_agent(
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
-    let api = match agents_api(&state, &headers) {
+    let api = match app_api(&state, &headers) {
         Ok(api) => api,
         Err(refused) => return refused,
     };
     match api.agents.delete(&id) {
-        Ok(true) => Json(json!({ "id": id, "deleted": true })).into_response(),
+        Ok(true) => {
+            api.brake.forget(&id);
+            Json(json!({ "id": id, "deleted": true })).into_response()
+        }
         Ok(false) => error(StatusCode::NOT_FOUND, format!("unknown agent: {id}")),
         Err(e) => save_failed(&format!("{e:#}")),
     }
@@ -1490,7 +2065,7 @@ async fn unlist_unknown(
     headers: HeaderMap,
     axum::extract::Path(kind): axum::extract::Path<clients::ClientKind>,
 ) -> Response {
-    let api = match agents_api(&state, &headers) {
+    let api = match app_api(&state, &headers) {
         Ok(api) => api,
         Err(refused) => return refused,
     };
@@ -1513,7 +2088,7 @@ async fn agents_settings(
     headers: HeaderMap,
     Json(request): Json<AgentsSettings>,
 ) -> Response {
-    let api = match agents_api(&state, &headers) {
+    let api = match app_api(&state, &headers) {
         Ok(api) => api,
         Err(refused) => return refused,
     };
@@ -1524,7 +2099,7 @@ async fn agents_settings(
 }
 
 async fn agents_activity(State(state): State<Shared>, headers: HeaderMap) -> Response {
-    match agents_api(&state, &headers) {
+    match app_api(&state, &headers) {
         Ok(api) => Json(json!({ "entries": api.activity.newest_first() })).into_response(),
         Err(refused) => refused,
     }
@@ -1850,10 +2425,7 @@ async fn download(
         return starting();
     };
     if !is_panel(&headers, &api) {
-        return error(
-            StatusCode::FORBIDDEN,
-            "only the panel or the app may do this".into(),
-        );
+        return not_the_app();
     }
     if !request.confirm {
         return error(
@@ -1935,10 +2507,7 @@ async fn delete_model(
         return starting();
     };
     if !is_panel(&headers, &api) {
-        return error(
-            StatusCode::FORBIDDEN,
-            "only the panel or the app may do this".into(),
-        );
+        return not_the_app();
     }
     if !request.confirm {
         return error(
@@ -2047,6 +2616,10 @@ struct ChatRequest {
     /// choose whether to call one.
     #[serde(default)]
     tool_choice: Value,
+    /// Which PCs the question may reach: `this_pc`, `my_pcs` or `network`. By
+    /// default, the level saved in the app; only the app may ask for more.
+    #[serde(default)]
+    iamule_scope: Value,
 }
 
 impl ChatRequest {
@@ -2436,6 +3009,12 @@ async fn chat_completions(
     if request.messages.is_empty() {
         return error(StatusCode::BAD_REQUEST, "`messages` is empty".into());
     }
+    // Read once: the question keeps this level whatever changes while it is answered.
+    let level = match level_of(&api, &headers, &request.iamule_scope) {
+        Ok(level) => level,
+        Err(refused) => return refused,
+    };
+    let reach = api.asker.reach(level);
     let forced = match request.forced() {
         Ok(forced) => forced,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
@@ -2448,7 +3027,7 @@ async fn chat_completions(
         tracing::debug!(file = %api.clients_file.display(), "could not note the client: {e:#}");
     }
     api.turns.fetch_add(1, Ordering::Relaxed);
-    let (asked, unavailable) = model_for(&api, &caller, request.model.as_deref());
+    let (asked, unavailable) = model_for(&api, &caller, request.model.as_deref(), &reach);
     // Before a model is chosen: no media is dropped in silence.
     let mut messages = std::mem::take(&mut request.messages);
     let media = |m: &ChatMessage| {
@@ -2490,7 +3069,8 @@ async fn chat_completions(
     // With images, right after joining, nobody able to read them yet is no
     // answer: as with text, the network gets to show up.
     let routed = loop {
-        let found = routed(&api, asked, &request, sees, max_tokens, Instant::now());
+        let now = Instant::now();
+        let found = routed(&api, asked, &request, sees, max_tokens, &reach, now);
         let wait = sees && chosen.is_none() && !api.local && api.asker.discovering();
         if found.is_some() || !wait {
             break found;
@@ -2498,7 +3078,13 @@ async fn chat_completions(
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     // Auto with images goes only where they can be read.
-    if sees && routed.is_none() && chosen.is_none() && !api.local {
+    // At a closed level with no model at all, the asking says why.
+    if sees
+        && routed.is_none()
+        && chosen.is_none()
+        && !api.local
+        && (level == Level::Network || !api.asker.ready_at(&reach, &api.offered, false).is_empty())
+    {
         return coded_error(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("{} right now", iamule_control::NOBODY_SEES),
@@ -2513,6 +3099,14 @@ async fn chat_completions(
         Caller::Unknown => None,
     };
     let kind = clients::ClientKind::of(ua);
+    // The panel's chat runs no tools on this PC.
+    let brake = match is_panel(&headers, &api) {
+        true => Watch::Panel,
+        false => Watch::Agent(Gate {
+            brake: api.brake.clone(),
+            agent: agent.clone(),
+        }),
+    };
     let asking = (!is_panel(&headers, &api)).then(|| Asking {
         log: api.activity.clone(),
         agent: agent.clone(),
@@ -2536,24 +3130,84 @@ async fn chat_completions(
         images: sees,
         max_tokens,
         stop,
+        reach,
         asked,
         routed: network,
         notices: is_panel(&headers, &api),
         tools: offered,
         forced,
+        brake,
         asking,
     };
-    if api.local
-        && let Some(refused) = (turn.asked.or(api.asker.fixed())).and_then(needs_the_network)
-    {
-        return refused;
+    if api.local {
+        let Some(all) = WholeNetwork::of(level) else {
+            return no_local(level);
+        };
+        if let Some(refused) = (turn.asked.or(api.asker.fixed())).and_then(needs_the_network) {
+            return refused;
+        }
+        return match request.stream {
+            false => generate_here(&api.asker.local(all), turn).await,
+            true => generate_here_streamed(api.asker.local(all), turn).await,
+        };
     }
-    match (api.local, request.stream) {
-        (true, false) => generate_here(&api.asker.local(), turn).await,
-        (true, true) => generate_here_streamed(api.asker.local(), turn).await,
-        (false, false) => ask(api, turn).await,
-        (false, true) => ask_streamed(api, turn).await,
+    match request.stream {
+        false => ask(api, turn).await,
+        true => ask_streamed(api, turn).await,
     }
+}
+
+/// The level a request is asked at: what it asks for, no wider than the one
+/// saved in the app unless the app itself asks.
+#[allow(clippy::result_large_err)] // the error is the response itself, returned as is
+fn level_of(api: &Api, headers: &HeaderMap, asked: &Value) -> std::result::Result<Level, Response> {
+    let saved = api.asker.level();
+    if asked.is_null() {
+        return Ok(saved);
+    }
+    let level = asked
+        .as_str()
+        .and_then(Level::parse)
+        .ok_or_else(unknown_level)?;
+    if level > saved && !is_panel(headers, api) {
+        let (asked, saved) = (level.as_str(), saved.as_str());
+        return Err(coded_error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "`iamule_scope: {asked}` is wider than the level set in the IAMule app \
+                 (`{saved}`): only the app can widen it"
+            ),
+            "scope_not_allowed",
+        ));
+    }
+    Ok(level)
+}
+
+fn unknown_level() -> Response {
+    coded_error(
+        StatusCode::BAD_REQUEST,
+        "the level is one of `this_pc`, `my_pcs` and `network`".into(),
+        iamule_control::UNKNOWN_SCOPE_CODE,
+    )
+}
+
+/// The refusal of `--local` at a closed level.
+fn no_local(level: Level) -> Response {
+    let message = format!(
+        "this API runs with --local, which shares the layers with the whole network, and the \
+         question is limited to `{}`",
+        level.as_str()
+    );
+    let mut body = error_body(StatusCode::SERVICE_UNAVAILABLE, message);
+    mark_closed(&mut body, iamule_control::LOCAL_API_CAUSE, level);
+    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+}
+
+/// Says in the error `body` that no PC of `level` can answer, and why.
+fn mark_closed(body: &mut Value, cause: &str, level: Level) {
+    body["error"]["code"] = NO_ALLOWED_PCS_CODE.into();
+    body["error"]["cause"] = cause.into();
+    body["error"]["level"] = level.as_str().into();
 }
 
 /// A request, as answered.
@@ -2570,6 +3224,8 @@ struct Turn {
     /// Texts that end the answer. Only a coordinator cuts at them: this
     /// machine generating ignores them, as it always did.
     stop: Vec<String>,
+    /// The PCs it may reach, read once.
+    reach: Reach,
     /// The model it names; `None` goes with the network's. Stays as the request
     /// left it (None for Auto): this machine's fallback keeps following its own.
     asked: Option<ModelId>,
@@ -2584,6 +3240,8 @@ struct Turn {
     tools: Option<Tools>,
     /// The call the request forces: the answer is read after its prefill.
     forced: Option<tools::Forced>,
+    /// Holds the dangerous calls of the answer, unless the panel asked.
+    brake: Watch,
     /// How to note the answer in the activity log; `None` notes nothing.
     asking: Option<Asking>,
 }
@@ -2649,7 +3307,12 @@ fn noting_fallback(mut asking: Option<Asking>) -> Option<Asking> {
 /// The model a request goes with: the agent's fixed one if the network serves it,
 /// else what the request names. Second: the fixed model that was not available
 /// (the request then goes as `auto`: the fixed one outranks what it names).
-fn model_for(api: &Api, caller: &Caller, named: Option<&str>) -> (Option<ModelId>, Option<String>) {
+fn model_for(
+    api: &Api,
+    caller: &Caller,
+    named: Option<&str>,
+    reach: &Reach,
+) -> (Option<ModelId>, Option<String>) {
     let Caller::Agent {
         model: Some(fixed), ..
     } = caller
@@ -2659,7 +3322,7 @@ fn model_for(api: &Api, caller: &Caller, named: Option<&str>) -> (Option<ModelId
     let serving = catalogue::find(fixed)
         .flatten()
         .filter(|m| api.nameable.contains(m))
-        .filter(|m| api.local || api.asker.serves_now(*m));
+        .filter(|m| api.local || api.asker.serves_at(reach, *m));
     match serving {
         Some(model) => (Some(model), None),
         None => (None, Some(fixed.clone())),
@@ -2677,13 +3340,15 @@ fn routed(
     request: &ChatRequest,
     sees: bool,
     max_tokens: Option<usize>,
+    reach: &Reach,
     now: Instant,
 ) -> Option<(ModelId, activity::Route)> {
     if asked.is_some() {
         return None;
     }
     let weight = router::weigh(&shape(request, max_tokens));
-    let pick = auto_pick(api, sees, request.offered_tools().is_some(), now)?;
+    let tools = request.offered_tools().is_some();
+    let pick = auto_pick(api, reach, sees, tools, now)?;
     Some((
         pick.model,
         activity::Route {
@@ -2695,11 +3360,17 @@ fn routed(
 
 /// The model Auto picks now for a question with images (`sees`) or tools offered
 /// (`tools`). `None` when Auto does not choose (see [`routed`]).
-fn auto_pick(api: &Api, sees: bool, tools: bool, now: Instant) -> Option<router::Pick> {
+fn auto_pick(
+    api: &Api,
+    reach: &Reach,
+    sees: bool,
+    tools: bool,
+    now: Instant,
+) -> Option<router::Pick> {
     if api.local || api.asker.fixed().is_some() {
         return None;
     }
-    let mut ready = api.asker.ready_for(&api.offered, sees);
+    let mut ready = api.asker.ready_at(reach, &api.offered, sees);
     if sees {
         ready.retain(|model| model.sees_images());
     }
@@ -2741,8 +3412,10 @@ impl Turn {
             id: self.id.clone(),
             created: self.created,
             notices: self.notices,
+            level: Arc::new(Mutex::new(self.reach.level())),
             tools: self.tools.clone(),
             forced: self.forced.clone(),
+            brake: self.brake.clone(),
         }
     }
 
@@ -2762,11 +3435,16 @@ impl Turn {
 /// mid-answer, leaves it to another (nothing went out yet). When none can,
 /// this machine answers.
 async fn ask(api: Arc<Api>, turn: Turn) -> Response {
-    let model = api.asker.model(turn.routed.or(turn.asked)).await;
+    let model = (api.asker)
+        .model_at(&turn.reach, turn.routed.or(turn.asked), &api.offered)
+        .await;
     if let Some(refused) = turn.refused_tools(model) {
         return refused;
     }
-    if let Some(refused) = nothing_to_ask(&api.asker, model).await {
+    // At a closed level the asking itself says who is missing.
+    if turn.reach.level() == Level::Network
+        && let Some(refused) = nothing_to_ask(&api.asker, model).await
+    {
         return refused;
     }
     let flight = api.load.begin(model, Instant::now());
@@ -2778,21 +3456,31 @@ async fn ask(api: Arc<Api>, turn: Turn) -> Response {
             guard.answering();
         }
     };
-    let asking = (api.asker).ask(turn.question(model, &messages), Restart::Always, &mut quiet);
+    let question = turn.question(model, &messages);
+    let asking = (api.asker).ask_at(&turn.reach, question, Restart::Always, &mut quiet);
     match asking.await {
         Ok(answered) => {
             log_turn(&answered.completion);
             if let Some(asking) = &turn.asking {
                 asking.note(&answered.completion);
             }
-            let body = Json(answer(&turn, &answered.completion));
+            // Asking the person is not the model's work: it is free for others.
+            drop(flight);
+            let body = Json(answer(&turn, &answered.completion).await);
             saying_model(body.into_response(), answered.completion.model)
         }
-        Err(e) if !turn.images && is_left_to_this_machine(&e) => {
+        Err(e) => {
+            // Only a question for the whole network is ever left to this machine.
+            let left = !turn.images && is_left_to_this_machine(&e);
+            // The level may have been lowered while the network was asked.
+            let now = api.asker.again(&turn.reach).level();
+            let Some(all) = left.then_some(now).and_then(WholeNetwork::of) else {
+                return failure(&e, failed_status(&e), turn.notices, now).into_response();
+            };
             if let Some(refused) = needs_the_network(model) {
                 return refused;
             }
-            let client = api.asker.local();
+            let client = api.asker.local(all);
             if !stands_in(&client, turn.asked) {
                 return coded_error(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -2808,7 +3496,6 @@ async fn ask(api: Arc<Api>, turn: Turn) -> Response {
             turn.asking = noting_fallback(turn.asking);
             generate_here(&client, turn).await
         }
-        Err(e) => failure(&e, failed_status(&e)).into_response(),
     }
 }
 
@@ -2855,40 +3542,59 @@ fn needs_the_network(model: ModelId) -> Option<Response> {
 /// with an error, since what went out cannot be taken back. When none can,
 /// this machine answers.
 async fn ask_streamed(api: Arc<Api>, turn: Turn) -> Response {
-    let model = api.asker.model(turn.routed.or(turn.asked)).await;
+    let model = (api.asker)
+        .model_at(&turn.reach, turn.routed.or(turn.asked), &api.offered)
+        .await;
     if let Some(refused) = turn.refused_tools(model) {
         return refused;
     }
-    if let Some(refused) = nothing_to_ask(&api.asker, model).await {
+    // At a closed level the asking itself says who is missing.
+    if turn.reach.level() == Level::Network
+        && let Some(refused) = nothing_to_ask(&api.asker, model).await
+    {
         return refused;
     }
     // With nobody to ask, this machine answers, refusing before the stream
     // what it cannot prepare, as with `--local`.
-    let candidates = match api.asker.coordinators_for(model, turn.images).await {
+    let found = api.asker.coordinators_at(&turn.reach, model, turn.images);
+    let candidates = match found.await {
         Ok(found) if found.is_empty() && turn.images => {
             let failures = Vec::new();
             let nobody = NobodySees { model, failures }.into();
-            return failure(&nobody, StatusCode::SERVICE_UNAVAILABLE).into_response();
+            let unseen = StatusCode::SERVICE_UNAVAILABLE;
+            return failure(&nobody, unseen, turn.notices, turn.reach.level()).into_response();
         }
-        Ok(found) if found.is_empty() => {
-            if let Some(refused) = needs_the_network(model) {
-                return refused;
+        Ok(found) => match (found.is_empty())
+            .then(|| api.asker.again(&turn.reach).level())
+            .and_then(WholeNetwork::of)
+        {
+            None => found,
+            Some(all) => {
+                if let Some(refused) = needs_the_network(model) {
+                    return refused;
+                }
+                let client = api.asker.local(all);
+                if !stands_in(&client, turn.asked) {
+                    return coded_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        still_loading(),
+                        iamule_control::MODEL_LOADING_CODE,
+                    );
+                }
+                tracing::warn!("no node can coordinate {model}: this machine takes over");
+                let mut turn = turn;
+                turn.asking = noting_fallback(turn.asking);
+                return generate_here_streamed(client, turn).await;
             }
-            let client = api.asker.local();
-            if !stands_in(&client, turn.asked) {
-                return coded_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    still_loading(),
-                    iamule_control::MODEL_LOADING_CODE,
-                );
-            }
-            tracing::warn!("no node can coordinate {model}: this machine takes over");
-            let mut turn = turn;
-            turn.asking = noting_fallback(turn.asking);
-            return generate_here_streamed(client, turn).await;
+        },
+        Err(e) => {
+            let status = match e.is::<NoAllowedPcs>() || e.is::<NobodySees>() {
+                true => StatusCode::SERVICE_UNAVAILABLE,
+                false => StatusCode::BAD_REQUEST,
+            };
+            let now = api.asker.again(&turn.reach).level();
+            return failure(&e, status, turn.notices, now).into_response();
         }
-        Ok(found) => found,
-        Err(e) => return failure(&e, StatusCode::BAD_REQUEST).into_response(),
     };
     let load_flight = api.load.begin(model, Instant::now());
     let answering = Arc::new(std::sync::Mutex::new(model));
@@ -2898,7 +3604,10 @@ async fn ask_streamed(api: Arc<Api>, turn: Turn) -> Response {
     let mut asking = turn.asking.clone();
     let flight = turn.flight();
     let model_now = answering.clone();
-    let answer = async move {
+    // A failure is told by the level as it is by then.
+    let failed_at = chunks.level.clone();
+    let (asked_of, started) = (api.clone(), turn.reach.clone());
+    let tried = async move {
         let messages = (turn.messages)(model);
         // `on` borrows `flight` and `pieces`; it is done once the network ask
         // resolves, so scope it there to free both for the fallback below.
@@ -2919,17 +3628,25 @@ async fn ask_streamed(api: Arc<Api>, turn: Turn) -> Response {
                 let _ = pieces.send(piece);
             };
             let question = turn.question(model, &messages);
-            let asking = (api.asker).ask_among(candidates, question, Restart::BeforeText, &mut on);
+            let restart = Restart::BeforeText;
+            let asking =
+                (api.asker).ask_among_at(&turn.reach, candidates, question, restart, &mut on);
             asking.await
         };
-        match asked {
+        // Only a question for the whole network is ever left to this machine.
+        let left =
+            (asked.as_ref().err()).is_some_and(|e| !turn.images && is_left_to_this_machine(e));
+        let now = left.then(|| api.asker.again(&turn.reach).level());
+        match now.and_then(WholeNetwork::of) {
             // Every one refused or could not be reached, before a word.
-            Err(e) if !turn.images && is_left_to_this_machine(&e) => {
-                let client = api.asker.local();
+            Some(all) => {
+                let client = api.asker.local(all);
                 if !stands_in(&client, turn.asked) {
                     return Err(anyhow::anyhow!(still_loading()));
                 }
-                tracing::warn!("{e}: this machine takes over");
+                if let Err(e) = &asked {
+                    tracing::warn!("{e}: this machine takes over");
+                }
                 let _ = pieces.send(waiting("this machine answers itself"));
                 // This machine answers with another model: stop holding the
                 // network model's flight, so it does not read as saturated.
@@ -2950,7 +3667,7 @@ async fn ask_streamed(api: Arc<Api>, turn: Turn) -> Response {
                 }
                 Ok::<_, anyhow::Error>(done)
             }
-            asked => {
+            None => {
                 let done = asked.map(|answered| answered.completion)?;
                 if let Some(asking) = &asking {
                     asking.note(&done);
@@ -2958,6 +3675,13 @@ async fn ask_streamed(api: Arc<Api>, turn: Turn) -> Response {
                 Ok::<_, anyhow::Error>(done)
             }
         }
+    };
+    let answer = async move {
+        let done = tried.await;
+        if done.is_err() {
+            *lock(&failed_at) = asked_of.asker.again(&started).level();
+        }
+        done
     };
     streamed(chunks, answering, answer, read, took).await
 }
@@ -2988,7 +3712,8 @@ async fn prepare_here(
     turn: &Turn,
 ) -> Result<Prepared, (StatusCode, Json<Value>)> {
     let prepared = client.prepare(turn.messages.clone(), turn.max_tokens, turn.asked);
-    let prepared = (prepared.await).map_err(|e| failure(&e, unprepared_status(&e)))?;
+    let prepared = (prepared.await)
+        .map_err(|e| failure(&e, unprepared_status(&e), turn.notices, turn.reach.level()))?;
     let model = *lock(&prepared.answering());
     log_here(model);
     match turn.unfit_tools(model) {
@@ -3047,9 +3772,16 @@ async fn generate_here(client: &ChatClient, turn: Turn) -> Response {
             if let Some(asking) = &turn.asking {
                 asking.note(&done);
             }
-            saying_model(Json(answer(&turn, &done)).into_response(), done.model)
+            let body = Json(answer(&turn, &done).await);
+            saying_model(body.into_response(), done.model)
         }
-        Err(e) => failure(&e, StatusCode::SERVICE_UNAVAILABLE).into_response(),
+        Err(e) => failure(
+            &e,
+            StatusCode::SERVICE_UNAVAILABLE,
+            turn.notices,
+            turn.reach.level(),
+        )
+        .into_response(),
     }
 }
 
@@ -3062,7 +3794,7 @@ async fn generate_here_streamed(client: Arc<ChatClient>, turn: Turn) -> Response
     let model = prepared.answering();
     let (pieces, read) = mpsc::unbounded_channel();
     let (taken, took) = oneshot::channel();
-    let _ = pieces.send(waiting("writing on this machine"));
+    let _ = pieces.send(waiting(iamule_control::WRITING_HERE));
     let flight = turn.flight();
     let says = model.clone();
     let answer = async move {
@@ -3084,23 +3816,36 @@ fn unprepared_status(e: &anyhow::Error) -> StatusCode {
 }
 
 /// The body of a whole answer to `turn`, saying which model wrote it. When
-/// the turn offers tools, the calls in its text go as `tool_calls`.
-fn answer(turn: &Turn, done: &Completion) -> Value {
+/// the turn offers tools, the calls in its text go as `tool_calls`, once the
+/// brake lets them through.
+async fn answer(turn: &Turn, done: &Completion) -> Value {
     let called = (turn.tools.as_deref())
         .zip(tools::dialect(done.model))
         .map(|(offered, dialect)| {
             tools::read_forced(dialect, offered, turn.forced.as_ref(), &done.text)
         })
         .filter(|parsed| !parsed.calls.is_empty());
-    let (message, finish) = match called {
-        Some(parsed) => (
-            json!({
-                "role": "assistant",
-                "content": parsed.content,
-                "tool_calls": tools::openai(&parsed.calls),
-            }),
-            "tool_calls",
-        ),
+    let (message, finish) = match &called {
+        Some(parsed) => {
+            let offered = turn.tools.as_deref().unwrap_or_default();
+            match brake::clear(&turn.brake, offered, &parsed.calls).await {
+                Err(held) => {
+                    let content = match &parsed.content {
+                        Some(text) => format!("{text}\n\n{}", held.message()),
+                        None => held.message().to_string(),
+                    };
+                    (json!({ "role": "assistant", "content": content }), "stop")
+                }
+                Ok(cleared) => (
+                    json!({
+                        "role": "assistant",
+                        "content": parsed.content,
+                        "tool_calls": tools::openai(&cleared),
+                    }),
+                    "tool_calls",
+                ),
+            }
+        }
         None => (
             json!({ "role": "assistant", "content": done.text }),
             finish_reason(done),
@@ -3122,10 +3867,15 @@ struct Chunks {
     created: u64,
     /// The stream carries notices (to the panel).
     notices: bool,
+    /// How far the question may go, for what its errors say; its answer
+    /// lowers it if it fails after the level was lowered.
+    level: Arc<Mutex<Level>>,
     /// The tools the model may call: its calls go as `tool_calls`, never as text.
     tools: Option<Tools>,
     /// The call the request forces: none of the answer goes out as text.
     forced: Option<tools::Forced>,
+    /// Holds the dangerous calls of the answer.
+    brake: Watch,
 }
 
 /// A streamed answer: `answer` runs in its own task and sends its text, as
@@ -3152,8 +3902,10 @@ async fn streamed(
         id,
         created,
         notices,
+        level,
         tools: offered,
         forced,
+        brake,
     } = chunks;
     // A client gone, before the headers or after, takes its answer with it.
     let mut answer = AbortOnDrop(tokio::spawn(answer));
@@ -3180,7 +3932,7 @@ async fn streamed(
         }
     };
     if let Some(Err(e)) = &early {
-        return failure(e, failed_status(e)).into_response();
+        return failure(e, failed_status(e), notices, *lock(&level)).into_response();
     }
 
     // The model known as the headers go: the chunks carry the one that wrote them.
@@ -3276,13 +4028,23 @@ async fn streamed(
                             send_text(text);
                         }
                         if !parsed.calls.is_empty() {
-                            let calls = tools::openai(&parsed.calls);
-                            open();
-                            for call in calls.as_array().into_iter().flatten() {
-                                let delta = json!({ "tool_calls": [call] });
-                                send_data(chunk(delta, Value::Null).to_string());
+                            // Nothing of a call goes out before the person allows it.
+                            let offered = offered.as_deref().unwrap_or_default();
+                            match brake::clear(&brake, offered, &parsed.calls).await {
+                                Err(held) => {
+                                    send_text(format!("\n\n{}", held.message()));
+                                    finish = "stop";
+                                }
+                                Ok(cleared) => {
+                                    let calls = tools::openai(&cleared);
+                                    open();
+                                    for call in calls.as_array().into_iter().flatten() {
+                                        let delta = json!({ "tool_calls": [call] });
+                                        send_data(chunk(delta, Value::Null).to_string());
+                                    }
+                                    finish = "tool_calls";
+                                }
                             }
-                            finish = "tool_calls";
                         }
                     }
                     // The usage goes with the last chunk, as OpenAI sends it.
@@ -3292,7 +4054,9 @@ async fn streamed(
                     send_data(last.to_string());
                 }
                 Err(e) => {
-                    let (_, Json(body)) = failure(&e, StatusCode::SERVICE_UNAVAILABLE);
+                    let gone = StatusCode::SERVICE_UNAVAILABLE;
+                    let now = *lock(&level);
+                    let (_, Json(body)) = failure(&e, gone, notices, now);
                     open();
                     send_data(body.to_string());
                 }
@@ -3323,16 +4087,50 @@ async fn joined(answer: &mut JoinHandle<Result<Completion>>) -> Result<Completio
 /// not fit, in the model's context or in a node's memory for it, is OpenAI's
 /// error for one longer than the context, which agents recognise to shorten
 /// it; anything else is said with `otherwise`.
-fn failure(e: &anyhow::Error, otherwise: StatusCode) -> (StatusCode, Json<Value>) {
+///
+/// Under a closed level the PCs an error names are the owner's: their codes go
+/// only to the app and the panel (`panel`).
+fn failure(
+    e: &anyhow::Error,
+    otherwise: StatusCode,
+    panel: bool,
+    level: Level,
+) -> (StatusCode, Json<Value>) {
+    let refused = e.downcast_ref::<NoAllowedPcs>();
+    let hide = !panel && (refused.is_some() || level != Level::Network);
+    let said = |message: String| match hide {
+        true => without_codes(&message),
+        false => message,
+    };
     let Some(message) = client::unfit(e) else {
-        let mut body = error_body(otherwise, format!("{e:#}"));
+        let message = match refused {
+            Some(NoAllowedPcs {
+                level,
+                why: WhyNot::NotListed(_),
+            }) if hide => NoAllowedPcs {
+                level: *level,
+                why: WhyNot::NotListed(Vec::new()),
+            }
+            .to_string(),
+            _ => format!("{e:#}"),
+        };
+        let mut body = error_body(otherwise, said(message));
         if let Some(code) = error_code(e) {
             body["error"]["code"] = code.into();
+        }
+        if let Some(refused) = refused {
+            mark_closed(&mut body, refused.why.code(), refused.level);
+            if let WhyNot::NotListed(peers) = &refused.why
+                && !hide
+            {
+                let peers: Vec<String> = peers.iter().map(PeerId::to_string).collect();
+                body["error"]["peers"] = peers.into();
+            }
         }
         return (otherwise, Json(body));
     };
     let body = json!({ "error": {
-        "message": message,
+        "message": said(message),
         "type": "invalid_request_error",
         "param": "messages",
         "code": "context_length_exceeded",
@@ -3340,8 +4138,26 @@ fn failure(e: &anyhow::Error, otherwise: StatusCode) -> (StatusCode, Json<Value>
     (StatusCode::BAD_REQUEST, Json(body))
 }
 
+/// `message` with each PC's code in it left out.
+fn without_codes(message: &str) -> String {
+    let apart = |c: char| !c.is_ascii_alphanumeric();
+    (message.split_inclusive(apart))
+        .map(|piece| {
+            let word = piece.trim_end_matches(apart);
+            // A code is longer than this; "11" or "161" parse as one too.
+            match word.len() >= 40 && word.parse::<PeerId>().is_ok() {
+                true => piece.replacen(word, "a PC", 1),
+                false => piece.to_string(),
+            }
+        })
+        .collect()
+}
+
 /// The `code` of a failure the app acts on, if `e` is one.
 fn error_code(e: &anyhow::Error) -> Option<&'static str> {
+    if e.downcast_ref::<NoAllowedPcs>().is_some() {
+        return Some(NO_ALLOWED_PCS_CODE);
+    }
     if e.downcast_ref::<client::NotDownloaded>().is_some() {
         return Some(iamule_control::NOT_DOWNLOADED_CODE);
     }
@@ -3396,10 +4212,266 @@ fn log_turn(done: &Completion) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brake::Held;
 
     /// The local token the tests' APIs are started with: never the real one.
     const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     use crate::router::Weight;
+
+    /// A chat of one message, with `extra` in its body: its status and its body.
+    async fn scoped(state: &Shared, headers: HeaderMap, extra: Value) -> (StatusCode, Value) {
+        let mut body = json!({ "messages": [{ "role": "user", "content": "hola" }] });
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        let response = chat_with(state, headers, body).await;
+        let status = response.status();
+        let body = body_of(response).await;
+        (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+    }
+
+    /// An API at `level` with this PC's node a made-up one, over a real node
+    /// that would answer for the whole network.
+    async fn api_at(
+        dir: &tempfile::TempDir,
+        level: Level,
+    ) -> (Arc<Api>, Shared, crate::coordinate::tests::Coordinating) {
+        use crate::coordinate::tests::coordinating;
+        use iamule_model::testing::TINY_LAYERS;
+
+        let path = tiny_file(dir);
+        let node = coordinating(&path, 0..TINY_LAYERS).await;
+        let asker = asker_of(&[(node.peer, node.addr.clone())], &path).await;
+        let asker = at_level(asker, dir.path(), level, iamule_net::PeerId::random(), &[]);
+        let api = Arc::new(Api::new(
+            asker,
+            false,
+            Some(MODEL),
+            dir.path().join("identity.clients"),
+            HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
+            dir.path().join("identity.status"),
+        ));
+        let state = shared(&api);
+        (api, state, node)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_question_never_falls_back_to_the_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, state, node) = api_at(&dir, Level::MyPcs).await;
+        for stream in [false, true] {
+            let asked = scoped(&state, HeaderMap::new(), json!({ "stream": stream }));
+            let (status, body) = asked.await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["error"]["code"], NO_ALLOWED_PCS_CODE, "{body}");
+            assert_eq!(body["error"]["cause"], "empty_list", "{body}");
+            assert_eq!(body["error"]["level"], "my_pcs", "{body}");
+        }
+        assert!(!api.asker.made_local());
+        assert_eq!(node.conversations().await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_cannot_widen_the_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, state, node) = api_at(&dir, Level::ThisPc).await;
+        let agent = api.agents.create("opencode").unwrap();
+        for wider in ["my_pcs", "network"] {
+            let extra = json!({ "iamule_scope": wider });
+            for headers in [
+                HeaderMap::new(),
+                headers_of(Some(&bearer_of(&agent.key)), None),
+                // The panel's origin without the token is anyone.
+                headers_of(None, Some(PANEL_ORIGIN)),
+            ] {
+                let (status, body) = scoped(&state, headers, extra.clone()).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+                assert_eq!(body["error"]["code"], "scope_not_allowed", "{body}");
+            }
+        }
+        assert_eq!(node.conversations().await, 0);
+        let app = panel_headers(PANEL_ORIGIN);
+        let (status, body) = scoped(&state, app, json!({ "iamule_scope": "network" })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unknown_level_is_a_bad_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_api, state, node) = api_at(&dir, Level::Network).await;
+        for unknown in [json!("lan"), json!(""), json!(5)] {
+            let extra = json!({ "iamule_scope": unknown });
+            let (status, body) = scoped(&state, HeaderMap::new(), extra).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"]["code"], "unknown_scope", "{body}");
+        }
+        assert_eq!(node.conversations().await, 0);
+        // Narrowing is anyone's.
+        let extra = json!({ "iamule_scope": "this_pc" });
+        let (status, body) = scoped(&state, HeaderMap::new(), extra).await;
+        assert_eq!(
+            body["error"]["code"], NO_ALLOWED_PCS_CODE,
+            "{status} {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn own_peers_need_the_local_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, state) = api_without_nodes(&dir).await;
+        let app = app(state, HeaderValue::from_static(PANEL_ORIGIN));
+        let token = iamule_control::LOCAL_TOKEN_HEADER;
+        let panel = [("origin", PANEL_ORIGIN), (token, TEST_TOKEN)];
+        let other = iamule_net::PeerId::random().to_string();
+        let add = json!({ "id": other, "name": "desk" });
+        let one = format!("{OWN_PEERS_PATH}/{other}");
+        let group = format!("{OWN_GROUPS_PATH}/1");
+        let named = json!({ "name": "home" });
+        let origin_only = [("origin", PANEL_ORIGIN)];
+        for headers in [&origin_only[..], &[]] {
+            for (method, uri, body) in [
+                (Method::GET, OWN_PEERS_PATH, None),
+                (Method::POST, OWN_PEERS_PATH, Some(add.clone())),
+                (Method::DELETE, one.as_str(), None),
+                (Method::POST, "/api/own-peers/invite", None),
+                (Method::POST, OWN_GROUPS_PATH, Some(named.clone())),
+                (Method::POST, group.as_str(), Some(named.clone())),
+                (Method::DELETE, group.as_str(), None),
+                (Method::GET, SCOPE_PATH, None),
+                (
+                    Method::POST,
+                    SCOPE_PATH,
+                    Some(json!({ "level": "network" })),
+                ),
+            ] {
+                let (status, _, got) = call(&app, method, uri, body, headers).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {got}");
+            }
+        }
+        // With no node running this PC's code is not known.
+        let posted = call(
+            &app,
+            Method::POST,
+            OWN_PEERS_PATH,
+            Some(add.clone()),
+            &panel,
+        );
+        assert_eq!(posted.await.2["error"]["code"], "no_node");
+        let me = iamule_net::PeerId::random().to_string();
+        let json = json!({ "node": me, "updated": crate::unix_now() });
+        let status_file = iamule_control::status_json_file(&api.status_file);
+        std::fs::write(status_file, json.to_string()).unwrap();
+        let posted = call(&app, Method::POST, OWN_PEERS_PATH, Some(add), &panel);
+        assert_eq!(posted.await.0, StatusCode::OK);
+        let own = json!({ "id": me });
+        let posted = call(&app, Method::POST, OWN_PEERS_PATH, Some(own), &panel);
+        assert_eq!(posted.await.2["error"]["code"], "own_id");
+        let (_, _, listed) = call(&app, Method::GET, OWN_PEERS_PATH, None, &panel).await;
+        assert_eq!(listed["me"], me);
+        assert_eq!(listed["peers"][0]["id"], other);
+        assert_eq!(listed["peers"][0]["connected"], false);
+        assert_eq!(listed["peers"][0]["unlisted"], false);
+        // An invitation is this PC's code and a secret; another's that cannot be reached
+        // lists nobody.
+        let invite = "/api/own-peers/invite";
+        let invited = call(&app, Method::POST, invite, None, &panel).await;
+        let code = invited.2["id"].as_str().unwrap().to_string();
+        assert!(code.starts_with(&format!("{me}-")), "{code}");
+        let mine = json!({ "id": code });
+        let posted = call(&app, Method::POST, OWN_PEERS_PATH, Some(mine), &panel);
+        assert_eq!(posted.await.2["error"]["code"], "own_id");
+        let far = json!({ "id": format!("{}-00", iamule_net::PeerId::random()) });
+        let posted = call(&app, Method::POST, OWN_PEERS_PATH, Some(far), &panel);
+        assert_eq!(posted.await.2["error"]["code"], "pc_unreachable");
+        let (_, _, listed) = call(&app, Method::GET, OWN_PEERS_PATH, None, &panel).await;
+        assert_eq!(listed["peers"].as_array().unwrap().len(), 1);
+        // Adding and inviting with no group made the first one.
+        assert_eq!(listed["groups"][0]["id"], 1);
+        assert_eq!(listed["groups"][0]["on"], true);
+        assert_eq!(listed["groups"][0]["peers"][0]["id"], other);
+        let made = call(&app, Method::POST, OWN_GROUPS_PATH, Some(named), &panel).await;
+        assert_eq!(made.2["id"], "2");
+        let second = format!("{OWN_GROUPS_PATH}/2");
+        let off = json!({ "name": "work", "on": false });
+        let changed = call(&app, Method::POST, &second, Some(off), &panel).await;
+        assert_eq!(changed.0, StatusCode::OK);
+        let in_second = json!({ "id": other, "group": 2 });
+        let posted = call(&app, Method::POST, OWN_PEERS_PATH, Some(in_second), &panel);
+        assert_eq!(posted.await.0, StatusCode::OK);
+        let to_second = json!({ "group": 2 });
+        let invited = call(&app, Method::POST, invite, Some(to_second), &panel).await;
+        assert_eq!(invited.0, StatusCode::OK);
+        let to_none = json!({ "group": 9 });
+        let invited = call(&app, Method::POST, invite, Some(to_none), &panel).await;
+        assert_eq!(invited.2["error"]["code"], "no_group");
+        let (_, _, listed) = call(&app, Method::GET, OWN_PEERS_PATH, None, &panel).await;
+        assert_eq!(listed["groups"][1]["name"], "work");
+        assert_eq!(listed["groups"][1]["on"], false);
+        assert_eq!(listed["groups"][1]["peers"][0]["name"], "desk");
+        assert_eq!(listed["peers"].as_array().unwrap().len(), 1);
+        let from_second = format!("{one}?group=2");
+        let removed = call(&app, Method::DELETE, &from_second, None, &panel).await;
+        assert_eq!(removed.2["removed"], true);
+        let gone = call(&app, Method::DELETE, &second, None, &panel).await;
+        assert_eq!(gone.2["removed"], true);
+        let gone = call(&app, Method::DELETE, &second, None, &panel).await;
+        assert_eq!(gone.2["error"]["code"], "no_group");
+        let removed = call(&app, Method::DELETE, &one, None, &panel).await;
+        assert_eq!(removed.2["removed"], true);
+        let level = json!({ "level": "this_pc" });
+        let set = call(&app, Method::POST, SCOPE_PATH, Some(level), &panel).await;
+        assert_eq!(set.0, StatusCode::OK);
+        let read = call(&app, Method::GET, SCOPE_PATH, None, &panel).await;
+        assert_eq!(read.2["level"], "this_pc");
+        // `iamule ask` and the node read that same file.
+        let file = iamule_control::beside(&api.status_file, iamule_control::SCOPE_FILE);
+        assert_eq!(iamule_control::read_level(&api.status_file), Level::ThisPc);
+        // A level that cannot be saved is an error, and does not read as the network.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let level = json!({ "level": "network" });
+        let set = call(&app, Method::POST, SCOPE_PATH, Some(level), &panel).await;
+        assert_eq!(set.0, StatusCode::INTERNAL_SERVER_ERROR);
+        let read = call(&app, Method::GET, SCOPE_PATH, None, &panel).await;
+        assert_eq!(read.2["level"], "this_pc");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_picks_only_what_the_allowed_pcs_serve() {
+        use crate::asker::tests::asker_of_models;
+        use crate::coordinate::tests::coordinating;
+        use iamule_model::testing::TINY_LAYERS;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let node = coordinating(&path, 0..TINY_LAYERS).await;
+        let nodes = [(node.peer, node.addr.clone())];
+        let asker = asker_of_models(&nodes, &path, &[BIG, SMALL]).await;
+        let me = iamule_net::PeerId::random();
+        let asker = at_level(asker, dir.path(), Level::MyPcs, me, &[node.peer]);
+        let api = Arc::new(Api::new(
+            asker,
+            false,
+            None,
+            dir.path().join("identity.clients"),
+            HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
+            dir.path().join("identity.status"),
+        ));
+        let picks = |level| {
+            let reach = api.asker.reach(level);
+            auto_pick(&api, &reach, false, false, Instant::now()).map(|pick| pick.model)
+        };
+        assert_eq!(picks(Level::Network), Some(BIG));
+        // The node is one of the list, and not this PC's.
+        assert_eq!(picks(Level::MyPcs), Some(BIG));
+        assert_eq!(picks(Level::ThisPc), None);
+        // Off the list, it serves nothing a closed question may use.
+        let list = crate::own_peers::file(&api.status_file);
+        assert!(crate::own_peers::remove(&list, None, &node.peer.to_string()).unwrap());
+        assert_eq!(picks(Level::MyPcs), None);
+    }
 
     /// A ready state holding `api`, as the server has it once started.
     fn shared(api: &Arc<Api>) -> Shared {
@@ -3414,7 +4486,7 @@ mod tests {
     use futures::StreamExt;
     use iamule_net::{NO_ROOM_MEMORY, NO_ROOM_QUOTA};
 
-    use crate::asker::tests::{MODEL, asker_of, asker_of_unserved};
+    use crate::asker::tests::{MODEL, asker_of, asker_of_unserved, at_level};
     use crate::client::ContextExceeded;
     use crate::node::tests::{TINY, tiny_file};
     use crate::remote::NoRoom;
@@ -3548,7 +4620,8 @@ mod tests {
                 iamule_control::MODEL_LOADING_CODE,
             ),
         ] {
-            let (_, Json(body)) = failure(&e, StatusCode::SERVICE_UNAVAILABLE);
+            let (_, Json(body)) =
+                failure(&e, StatusCode::SERVICE_UNAVAILABLE, true, Level::Network);
             assert_eq!(body["error"]["code"], code, "{body}");
         }
     }
@@ -3557,7 +4630,12 @@ mod tests {
     fn a_model_this_machine_may_not_download_has_its_own_code() {
         let refused = anyhow::Error::from(client::NotDownloaded("lacks its ends".into()))
             .context("cannot load qwen3-4b");
-        let (status, Json(body)) = failure(&refused, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, Json(body)) = failure(
+            &refused,
+            StatusCode::SERVICE_UNAVAILABLE,
+            true,
+            Level::Network,
+        );
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["error"]["code"], iamule_control::NOT_DOWNLOADED_CODE);
         let message = body["error"]["message"].as_str().unwrap();
@@ -3571,7 +4649,8 @@ mod tests {
             prompt: 4000,
             requested: 200,
         });
-        let (status, Json(body)) = failure(&exceeded, StatusCode::BAD_REQUEST);
+        let (status, Json(body)) =
+            failure(&exceeded, StatusCode::BAD_REQUEST, true, Level::Network);
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"]["code"], "context_length_exceeded");
         assert_eq!(body["error"]["type"], "invalid_request_error");
@@ -3580,7 +4659,12 @@ mod tests {
         // A coordinator says it with the same words, and it goes the same way.
         let said = exceeded.to_string();
         let refused = anyhow::Error::from(client::ContextTooLong(said.clone()));
-        let (status, Json(body)) = failure(&refused, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, Json(body)) = failure(
+            &refused,
+            StatusCode::SERVICE_UNAVAILABLE,
+            true,
+            Level::Network,
+        );
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"]["code"], "context_length_exceeded");
         assert_eq!(body["error"]["message"], said);
@@ -3597,6 +4681,8 @@ mod tests {
             let (status, Json(body)) = failure(
                 &anyhow::Error::from(refusal),
                 StatusCode::SERVICE_UNAVAILABLE,
+                true,
+                Level::Network,
             );
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(body["error"]["code"], "context_length_exceeded");
@@ -3605,7 +4691,8 @@ mod tests {
         }
         // Anything else is still the network's trouble.
         let gone = anyhow::anyhow!("the network no longer covers the model");
-        let (status, Json(body)) = failure(&gone, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, Json(body)) =
+            failure(&gone, StatusCode::SERVICE_UNAVAILABLE, true, Level::Network);
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["error"]["type"], "server_error");
         assert!(body["error"].get("code").is_none());
@@ -3637,8 +4724,10 @@ mod tests {
             id: "chatcmpl-1".into(),
             created: 0,
             notices,
+            level: Arc::new(Mutex::new(Level::Network)),
             tools: None,
             forced: None,
+            brake: Watch::Panel,
         }
     }
 
@@ -4068,7 +5157,7 @@ mod tests {
         ));
         let state: Shared = Arc::new(OnceLock::new());
         state.set(api.clone()).ok();
-        let response = status(State(state)).await;
+        let response = status(State(state), HeaderMap::new()).await;
         assert_eq!(response.status(), StatusCode::OK);
         let text = body_of(response).await;
         let body: Value = serde_json::from_str(&text).unwrap();
@@ -4160,7 +5249,7 @@ mod tests {
         let state: Shared = Arc::new(OnceLock::new());
         state.set(api).ok();
         let reviewing = async || {
-            let response = status(State(state.clone())).await;
+            let response = status(State(state.clone()), HeaderMap::new()).await;
             let body: Value = serde_json::from_str(&body_of(response).await).unwrap();
             body["reviewing"].clone()
         };
@@ -4207,6 +5296,23 @@ mod tests {
             decide(Some(&other), "/v1/models", Method::GET),
             Cors::Pass
         ));
+        // Every `/api/` route, the downloads too: the app sends no `Origin`.
+        for path in [
+            DOWNLOADS_PATH,
+            AGENTS_PATH,
+            SCOPE_PATH,
+            "/api/agents/a/model",
+        ] {
+            assert!(matches!(
+                decide(Some(&other), path, Method::GET),
+                Cors::Deny
+            ));
+            assert!(matches!(
+                decide(Some(&panel), path, Method::GET),
+                Cors::Allowed
+            ));
+            assert!(matches!(decide(None, path, Method::GET), Cors::Pass));
+        }
     }
 
     /// The panel's polling is not a client and gets CORS; the OpenAI routes
@@ -4423,6 +5529,9 @@ mod tests {
             &Why::client(),
         );
         t.advance(10);
+        let other = [("origin", "http://127.0.0.1:1234")];
+        let (status, ..) = call(&app, Method::GET, DOWNLOADS_PATH, None, &other).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _, body) = call(&app, Method::GET, DOWNLOADS_PATH, None, &[]).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["active"], true);
@@ -4762,7 +5871,7 @@ mod tests {
     #[tokio::test]
     async fn each_answer_says_which_model_wrote_it() {
         assert_eq!(
-            answer(&turn_of(json!({ "messages": [] })), &done())["model"],
+            answer(&turn_of(json!({ "messages": [] })), &done()).await["model"],
             "qwen3-14b"
         );
 
@@ -5039,6 +6148,95 @@ mod tests {
     }
 
     /// `origin` with the tests' local token, as the panel and the app send them.
+    #[test]
+    fn only_the_app_and_the_panel_are_told_the_codes_of_the_owners_pcs() {
+        let pc = PeerId::random();
+        let code = pc.to_string();
+        let causes = [
+            WhyNot::NotListed(vec![pc]),
+            WhyNot::Unreachable(vec![format!("{pc}: connection to /p2p/{pc} refused")]),
+        ];
+        let gone = StatusCode::SERVICE_UNAVAILABLE;
+        for why in causes {
+            let cause = why.code();
+            let e = anyhow::Error::from(NoAllowedPcs {
+                level: Level::MyPcs,
+                why,
+            });
+            // Even if the question started open and was narrowed on the way.
+            for level in [Level::MyPcs, Level::Network] {
+                let (_, Json(body)) = failure(&e, gone, false, level);
+                assert!(!body.to_string().contains(&code), "{body}");
+                assert_eq!(body["error"]["cause"], cause, "{body}");
+                let (_, Json(body)) = failure(&e, gone, true, level);
+                assert!(body.to_string().contains(&code), "{body}");
+            }
+        }
+        let ranges = anyhow::anyhow!("layers 11..20 of 161 are missing");
+        let (_, Json(body)) = failure(&ranges, gone, false, Level::MyPcs);
+        assert_eq!(body["error"]["message"], "layers 11..20 of 161 are missing");
+        let stopped = anyhow::anyhow!("{pc}, which was writing the answer, stopped");
+        let (_, Json(body)) = failure(&stopped, gone, false, Level::MyPcs);
+        let said = "a PC, which was writing the answer, stopped";
+        assert_eq!(body["error"]["message"], said);
+        let (_, Json(body)) = failure(&stopped, gone, false, Level::Network);
+        assert!(body.to_string().contains(&code), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_status_says_the_level_only_with_the_local_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Arc::new(Api::new(
+            asker_of(&[], &tiny_file(&dir)).await,
+            false,
+            Some(MODEL),
+            dir.path().join("clients"),
+            HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
+            dir.path().join("identity.status"),
+        ));
+        let mut wrong = HeaderMap::new();
+        wrong.insert(
+            iamule_control::LOCAL_TOKEN_HEADER,
+            HeaderValue::from_static("not-the-token"),
+        );
+        for (headers, told) in [
+            (HeaderMap::new(), false),
+            (wrong, false),
+            (panel_headers(PANEL_ORIGIN), true),
+        ] {
+            let response = status(State(shared(&api)), headers).await;
+            let body: Value = serde_json::from_str(&body_of(response).await).unwrap();
+            assert_eq!(body.get("own_scope").is_some(), told, "{body}");
+            assert_eq!(body["model"]["chosen"], MODEL.to_string());
+        }
+    }
+
+    /// A model outside the ladder is chosen by hand: held whole, the app must not warn
+    /// that it is not, nor take it for one Auto has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_scope_tells_the_models_chosen_by_hand_apart() {
+        use crate::asker::tests::{Fake, asker_of_models, fake_saying};
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let both = [ModelId::Qwen3_4b, ModelId::Qwen35_0_8b];
+        let (peer, at, _) = fake_saying(Fake::Notes, true).await;
+        let mut api = Api::new(
+            asker_of_models(&[(peer, at)], &path, &both).await,
+            false,
+            None,
+            dir.path().join("clients"),
+            HeaderValue::from_static(PANEL_ORIGIN),
+            Some(TEST_TOKEN.into()),
+            dir.path().join("identity.status"),
+        );
+        api.offered = [ModelId::Qwen3_4b].into();
+        let told = own_scope(&api)["coverage"]["network"].clone();
+        assert_eq!(told["models"], json!(["qwen3-4b"]), "{told}");
+        assert_eq!(told["by_hand"], json!(["qwen3.5-0.8b"]), "{told}");
+        assert_eq!(told["vision"], json!(["qwen3.5-0.8b"]), "{told}");
+    }
+
     fn panel_headers(origin: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(ORIGIN, HeaderValue::from_str(origin).unwrap());
@@ -5113,7 +6311,9 @@ mod tests {
         let saved = dir.path().join(iamule_control::MODEL_FILE);
         assert_eq!(std::fs::read_to_string(saved).unwrap(), "");
 
-        let status = status(State(shared(&api))).await.into_response();
+        let status = status(State(shared(&api)), HeaderMap::new())
+            .await
+            .into_response();
         let body: Value = serde_json::from_str(&body_of(status).await).unwrap();
         // No node serves anything here, so following the network chooses nothing.
         assert!(body["model"]["chosen"].is_null(), "{body}");
@@ -5179,7 +6379,9 @@ mod tests {
         let body: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(body["chosen"], "qwen3-14b");
         assert_eq!(api.asker.fixed(), Some(ModelId::Qwen3_14b));
-        let status = status(State(shared(&api))).await.into_response();
+        let status = status(State(shared(&api)), HeaderMap::new())
+            .await
+            .into_response();
         let body: Value = serde_json::from_str(&body_of(status).await).unwrap();
         assert_eq!(body["model"]["chosen"], "qwen3-14b");
     }
@@ -5467,7 +6669,7 @@ mod tests {
             Some(TEST_TOKEN.into()),
             dir.path().join("identity.status"),
         );
-        let named = |name| model_for(&api, &Caller::Unknown, Some(name)).0;
+        let named = |name| model_for(&api, &Caller::Unknown, Some(name), &Reach::network()).0;
         assert_eq!(named("qwen3-14b"), Some(b));
         assert_eq!(api.asker.model(named("auto")).await, MODEL);
     }
@@ -5992,14 +7194,16 @@ mod tests {
             stop: Vec::new(),
             asked: None,
             routed: Some(BIG),
+            reach: Reach::network(),
             notices: false,
             tools: None,
             forced: None,
+            brake: Watch::Panel,
             asking: None,
         };
         // This test machine holds no part of the model, so the fallback is refused;
         // the refusal names the model it tried to load, which is the local one.
-        let client = api.asker.local();
+        let client = api.asker.local(WholeNetwork::of(Level::Network).unwrap());
         client.pieces.set(dir.path().join("pieces")).unwrap();
         let response = generate_here(&client, turn).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -6019,7 +7223,8 @@ mod tests {
         }))
         .unwrap();
         let now = Instant::now();
-        let (model, route) = routed(&api, None, &heavy, false, None, now).expect("Auto routes");
+        let (model, route) =
+            routed(&api, None, &heavy, false, None, &Reach::network(), now).expect("Auto routes");
         assert_eq!(model, BIG);
         assert_eq!(route.weight, Weight::Heavy);
         assert_eq!(route.skipped, None);
@@ -6028,10 +7233,11 @@ mod tests {
             "messages": [{ "role": "user", "content": "x" }],
         }))
         .unwrap();
-        let (model, _) = routed(&api, None, &light, false, None, now).expect("Auto routes");
+        let (model, _) =
+            routed(&api, None, &light, false, None, &Reach::network(), now).expect("Auto routes");
         assert_eq!(model, BIG);
         // A named model is not routed.
-        assert!(routed(&api, Some(BIG), &light, false, None, now).is_none());
+        assert!(routed(&api, Some(BIG), &light, false, None, &Reach::network(), now).is_none());
     }
 
     #[test]
@@ -6293,9 +7499,12 @@ mod tests {
             id: "opencode".into(),
             model: Some(MODEL.to_string()),
         };
-        assert_eq!(model_for(&api, &fixed, Some("gpt-4o")), (Some(MODEL), None));
         assert_eq!(
-            model_for(&api, &Caller::Unknown, Some("gpt-4o")),
+            model_for(&api, &fixed, Some("gpt-4o"), &Reach::network()),
+            (Some(MODEL), None)
+        );
+        assert_eq!(
+            model_for(&api, &Caller::Unknown, Some("gpt-4o"), &Reach::network()),
             (None, None)
         );
         let gone = Caller::Agent {
@@ -6303,7 +7512,7 @@ mod tests {
             model: Some("no-such-model".into()),
         };
         assert_eq!(
-            model_for(&api, &gone, Some(&MODEL.to_string())),
+            model_for(&api, &gone, Some(&MODEL.to_string()), &Reach::network()),
             (None, Some("no-such-model".into()))
         );
     }
@@ -7095,9 +8304,11 @@ mod tests {
             stop: Vec::new(),
             asked: None,
             routed: None,
+            reach: Reach::network(),
             notices: false,
             tools,
             forced,
+            brake: Watch::Panel,
             asking: None,
         }
     }
@@ -7434,11 +8645,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_answer_that_calls_a_tool_gives_openai_tool_calls() {
+    #[tokio::test]
+    async fn an_answer_that_calls_a_tool_gives_openai_tool_calls() {
         let mut called = done();
         called.text = CALL.into();
-        let body = answer(&turn_of(asking_weather()), &called);
+        let body = answer(&turn_of(asking_weather()), &called).await;
         let choice = &body["choices"][0];
         assert_eq!(choice["finish_reason"], "tool_calls");
         assert_eq!(choice["message"]["role"], "assistant");
@@ -7452,20 +8663,20 @@ mod tests {
 
         // Only a call: no content.
         called.text = CALL.trim_start_matches("I will check.\n").into();
-        let body = answer(&turn_of(asking_weather()), &called);
+        let body = answer(&turn_of(asking_weather()), &called).await;
         assert_eq!(body["choices"][0]["message"]["content"], Value::Null);
 
         // Without tools offered, the same text is an answer.
         called.text = CALL.into();
         let plain = turn_of(json!({ "messages": [{ "role": "user", "content": "Hi" }] }));
-        let body = answer(&plain, &called);
+        let body = answer(&plain, &called).await;
         assert_eq!(body["choices"][0]["message"]["content"], CALL);
         assert_eq!(body["choices"][0]["finish_reason"], "stop");
         assert!(body["choices"][0]["message"].get("tool_calls").is_none());
 
         // A call that does not read stays text.
         called.text = "<tool_call>\n{\"name\": \n</tool_call>".into();
-        let body = answer(&turn_of(asking_weather()), &called);
+        let body = answer(&turn_of(asking_weather()), &called).await;
         assert_eq!(body["choices"][0]["finish_reason"], "stop");
         assert_eq!(
             body["choices"][0]["message"]["content"],
@@ -7773,13 +8984,13 @@ mod tests {
         assert_eq!(gpt.last().unwrap().role, "user");
     }
 
-    #[test]
-    fn a_forced_answer_gives_tool_calls() {
+    #[tokio::test]
+    async fn a_forced_answer_gives_tool_calls() {
         let mut called = done();
         called.text =
             "{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>"
                 .into();
-        let body = answer(&turn_of(forcing(json!("required"))), &called);
+        let body = answer(&turn_of(forcing(json!("required"))), &called).await;
         let choice = &body["choices"][0];
         assert_eq!(choice["finish_reason"], "tool_calls");
         assert_eq!(choice["message"]["content"], Value::Null);
@@ -7793,7 +9004,7 @@ mod tests {
         );
 
         called.text = "{\"city\": \"Paris\"}}\n</tool_call>".into();
-        let body = answer(&turn_of(forcing(weather_function())), &called);
+        let body = answer(&turn_of(forcing(weather_function())), &called).await;
         assert_eq!(
             body["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
             "get_weather"
@@ -7801,7 +9012,7 @@ mod tests {
 
         // An answer cut before its call ends stays text, without the prefill.
         called.text = "{\"name\": \"get_wea".into();
-        let body = answer(&turn_of(forcing(json!("required"))), &called);
+        let body = answer(&turn_of(forcing(json!("required"))), &called).await;
         assert_eq!(
             body["choices"][0]["message"]["content"],
             "{\"name\": \"get_wea"
@@ -7857,8 +9068,10 @@ mod tests {
             id: "x".into(),
             created: 0,
             notices: false,
+            level: Arc::new(Mutex::new(Level::Network)),
             tools: None,
             forced: None,
+            brake: Watch::Panel,
         };
         let (pieces, read) = mpsc::unbounded_channel::<Streamed>();
         let (_taken, took) = oneshot::channel();
@@ -8033,7 +9246,15 @@ mod tests {
             let api = Arc::new(api);
             let body = user_says(json!([image_part(&picture_url())]));
             let request: ChatRequest = serde_json::from_value(body.clone()).unwrap();
-            let chosen = routed(&api, None, &request, true, None, Instant::now());
+            let chosen = routed(
+                &api,
+                None,
+                &request,
+                true,
+                None,
+                &Reach::network(),
+                Instant::now(),
+            );
             // What the app is told Auto would pick for a question with images.
             let status = snapshot(api.clone()).await.expect("a status");
             assert_eq!(
@@ -8183,5 +9404,206 @@ mod tests {
         let (status, _) = refusal_of(&shared(&Arc::new(api)), body).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(started.elapsed() >= grace / 2);
+    }
+
+    /// A gate with nobody to ask until the app looks for questions.
+    fn gate(dir: &tempfile::TempDir) -> Gate {
+        let agents = Arc::new(Agents::load(dir.path().join("identity.agents")));
+        Gate {
+            brake: Arc::new(Brake::new(agents, &dir.path().join("identity.clients"))),
+            agent: None,
+        }
+    }
+
+    /// A call that needs the person, with a mark in its name and its arguments.
+    const RISKY: &str = "Sure.\n<tool_call>\n{\"name\": \"run_XMARK\", \"arguments\": \
+                         {\"line\": \"XMARK\"}}\n</tool_call>";
+    const READ: &str = "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"filePath\": \
+                        \"a.rs\"}}\n</tool_call>";
+
+    fn braked_turn(gate: &Gate) -> Turn {
+        let tool = |name: &str| json!({ "type": "function", "function": { "name": name } });
+        let mut turn = turn_of(json!({
+            "tools": [tool("run_XMARK"), tool("read")],
+            "messages": [{ "role": "user", "content": "go" }],
+        }));
+        turn.brake = Watch::Agent(gate.clone());
+        turn
+    }
+
+    async fn whole_of(turn: &Turn, text: &str) -> Value {
+        let mut called = done();
+        called.text = text.into();
+        answer(turn, &called).await
+    }
+
+    async fn stream_of(turn: &Turn, text: &str) -> String {
+        let (pieces, read) = mpsc::unbounded_channel::<Streamed>();
+        let text = text.to_string();
+        let answer = async move {
+            pieces.send(Streamed::Text(text.clone())).unwrap();
+            let mut called = done();
+            called.text = text;
+            Ok(called)
+        };
+        let (_, took) = oneshot::channel();
+        body_of(streamed(turn.chunks(), qwen(), answer, read, took).await).await
+    }
+
+    /// Allows the first question that shows up.
+    async fn allow_next(brake: &Brake) {
+        loop {
+            if let Some(question) = brake.questions()["questions"].get(0) {
+                let id = question["id"].as_str().unwrap().to_string();
+                brake.reply(&id, true, None).unwrap();
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_call_never_reaches_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let turn = braked_turn(&gate(&dir));
+        let whole = whole_of(&turn, RISKY).await;
+        assert_eq!(whole["choices"][0]["finish_reason"], "stop", "{whole}");
+        assert_eq!(
+            whole["choices"][0]["message"]["content"],
+            format!("Sure.\n\n{}", Held::Nobody.message())
+        );
+        let stream = stream_of(&turn, RISKY).await;
+        assert!(stream.contains("nobody to ask"), "{stream}");
+        assert!(stream.contains(r#""finish_reason":"stop""#), "{stream}");
+        for body in [whole.to_string(), stream] {
+            assert!(!body.contains("XMARK"), "{body}");
+            assert!(!body.contains("tool_calls"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_risky_call_holds_them_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let turn = braked_turn(&gate(&dir));
+        let both = format!("{READ}\n{RISKY}");
+        for body in [
+            whole_of(&turn, &both).await.to_string(),
+            stream_of(&turn, &both).await,
+        ] {
+            assert!(!body.contains("XMARK"), "{body}");
+            assert!(!body.contains("tool_calls"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_goes_through_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let turn = braked_turn(&gate(&dir));
+        let whole = whole_of(&turn, READ).await;
+        assert_eq!(
+            whole["choices"][0]["finish_reason"], "tool_calls",
+            "{whole}"
+        );
+        let stream = stream_of(&turn, READ).await;
+        assert!(
+            stream.contains(r#""finish_reason":"tool_calls""#),
+            "{stream}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forced_call_is_held_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut turn = turn_of(forcing(json!("required")));
+        turn.brake = Watch::Agent(gate(&dir));
+        let text =
+            "{\"name\": \"get_weather\", \"arguments\": {\"city\": \"XMARK\"}}\n</tool_call>";
+        for body in [
+            whole_of(&turn, text).await.to_string(),
+            stream_of(&turn, text).await,
+        ] {
+            assert!(!body.contains("XMARK"), "{body}");
+            assert!(!body.contains("tool_calls"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn allowed_once_goes_out_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = gate(&dir);
+        let turn = braked_turn(&gate);
+        gate.brake.questions();
+        let (whole, ()) = tokio::join!(whole_of(&turn, RISKY), allow_next(&gate.brake));
+        let call = &whole["choices"][0]["message"]["tool_calls"][0]["function"];
+        assert_eq!(call["name"], "run_XMARK");
+        assert_eq!(call["arguments"], r#"{"line":"XMARK"}"#);
+        let (stream, ()) = tokio::join!(stream_of(&turn, RISKY), allow_next(&gate.brake));
+        assert!(
+            stream.contains(r#""arguments":"{\"line\":\"XMARK\"}""#),
+            "{stream}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_stream_stays_alive_while_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = gate(&dir);
+        let turn = braked_turn(&gate);
+        gate.brake.questions();
+        let stream = stream_of(&turn, RISKY).await;
+        assert!(stream.lines().any(|line| line.starts_with(':')), "{stream}");
+        assert!(stream.contains("nobody answered"), "{stream}");
+        assert!(!stream.contains("XMARK"), "{stream}");
+    }
+
+    #[tokio::test]
+    async fn only_the_app_sees_and_answers_questions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_api, app) = agents_app(&dir).await;
+        let token = (iamule_control::LOCAL_TOKEN_HEADER, TEST_TOKEN);
+        let panel = ("origin", PANEL_ORIGIN);
+        let answer = "/api/questions/0123456789abcdef";
+        for (method, uri, body) in [
+            (Method::GET, QUESTIONS_PATH, None),
+            (Method::POST, answer, Some(json!({ "allow": true }))),
+        ] {
+            for headers in [
+                &[][..],
+                &[panel][..],
+                &[token][..],
+                &[("origin", "http://evil.example"), token][..],
+                &[panel, token, ("host", "evil.example")][..],
+            ] {
+                let (status, ..) = call(&app, method.clone(), uri, body.clone(), headers).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{uri} {headers:?}");
+            }
+        }
+        let headers = [panel, token];
+        let (status, _, body) = call(&app, Method::GET, QUESTIONS_PATH, None, &headers).await;
+        assert_eq!((status, body), (StatusCode::OK, json!({ "questions": [] })));
+        let allow = Some(json!({ "allow": true }));
+        let (status, ..) = call(&app, Method::POST, answer, allow, &headers).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn changing_the_brake_needs_the_local_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, app) = agents_app(&dir).await;
+        let id = api.agents.create("opencode").unwrap().id;
+        assert!(api.agents.add_folder(&id, "/p").unwrap());
+        let brake = format!("/api/agents/{id}/brake");
+        let off = Some(json!({ "brake": false }));
+        let without = [("origin", PANEL_ORIGIN)];
+        let (status, ..) = call(&app, Method::POST, &brake, off.clone(), &without).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(api.agents.get(&id).unwrap().brake);
+        let (status, _, body) = call(&app, Method::POST, &brake, off, &[]).await;
+        assert_eq!((status, &body["brake"]), (StatusCode::OK, &json!(false)));
+        assert_eq!(body["folders"], json!(["/p"]));
+        let remove = format!("/api/agents/{id}/folders/remove");
+        let folder = Some(json!({ "folder": "/p" }));
+        let (status, _, body) = call(&app, Method::POST, &remove, folder, &[]).await;
+        assert_eq!((status, &body["folders"]), (StatusCode::OK, &json!([])));
     }
 }

@@ -4,7 +4,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use i_slint_backend_testing::ElementHandle;
-use iamule_desktop::{AppWindow, Page};
+use iamule_desktop::bridge::Models;
+use iamule_desktop::scope::{OwnGroup, OwnPeer, OwnPeers};
+use iamule_desktop::{AppWindow, OwnPcs, Page};
 use slint::ComponentHandle;
 
 fn window() -> AppWindow {
@@ -14,10 +16,22 @@ fn window() -> AppWindow {
     // After the window: building it picks the system's language.
     iamule_desktop::i18n::select("es");
     window.set_page(Page::Settings);
-    // Tall enough for the six cards: the testing backend hides what the ScrollView clips.
+    // Tall enough for the longest tab: the testing backend hides what the ScrollView clips.
     window
         .window()
         .set_size(slint::PhysicalSize::new(1100, 1400));
+    window
+}
+
+const GENERAL: i32 = 0;
+const PRIVACY: i32 = 1;
+const THIS_PC: i32 = 2;
+const MODELS: i32 = 3;
+
+/// The window with a tab of Settings open.
+fn window_at(tab: i32) -> AppWindow {
+    let window = window();
+    window.set_settings_tab(tab);
     window
 }
 
@@ -45,26 +59,223 @@ fn calls() -> Rc<RefCell<Vec<String>>> {
     Rc::default()
 }
 
+/// A group on, with one computer, and another off with one too.
+fn two_groups() -> OwnPeers {
+    let group = |id, name: &str, on, pc: &str| OwnGroup {
+        id,
+        name: name.into(),
+        on,
+        peers: vec![OwnPeer {
+            id: format!("12D3{pc}"),
+            name: pc.into(),
+            connected: false,
+            unlisted: false,
+        }],
+    };
+    OwnPeers {
+        me: Some("12D3me".into()),
+        groups: vec![
+            group(1, "Casa", true, "Salón"),
+            group(2, "Trabajo", false, "Mesa"),
+        ],
+    }
+}
+
+/// The Privacy tab showing [`two_groups`], and what its buttons ask for.
+fn groups_shown() -> (AppWindow, Models, Rc<RefCell<Vec<String>>>) {
+    let window = window_at(PRIVACY);
+    window
+        .window()
+        .set_size(slint::PhysicalSize::new(1100, 3000));
+    let models = Models::attach(&window, iamule_control::API_HTTP);
+    models.show_own_pcs(&window, Some(&two_groups()));
+    let asked = calls();
+    let pcs = window.global::<OwnPcs>();
+    pcs.on_add({
+        let asked = asked.clone();
+        move |group, id, name| asked.borrow_mut().push(format!("add {group} {id} {name}"))
+    });
+    pcs.on_remove({
+        let asked = asked.clone();
+        move |group, id| asked.borrow_mut().push(format!("remove {group} {id}"))
+    });
+    pcs.on_invite({
+        let asked = asked.clone();
+        move |group| asked.borrow_mut().push(format!("invite {group}"))
+    });
+    pcs.on_create_group({
+        let asked = asked.clone();
+        move |name| asked.borrow_mut().push(format!("create {name}"))
+    });
+    pcs.on_rename_group({
+        let asked = asked.clone();
+        move |group, name| asked.borrow_mut().push(format!("rename {group} {name}"))
+    });
+    pcs.on_switch_group({
+        let asked = asked.clone();
+        move |group, on| asked.borrow_mut().push(format!("switch {group} {on}"))
+    });
+    pcs.on_remove_group({
+        let asked = asked.clone();
+        move |group| asked.borrow_mut().push(format!("delete {group}"))
+    });
+    (window, models, asked)
+}
+
 #[test]
-fn the_settings_page_lists_its_settings() {
+fn a_group_shows_its_computers_and_adds_and_removes() {
+    let (window, models, asked) = groups_shown();
+    // The first group starts unfolded, the others folded.
+    assert!(missing(&window, "Quitar el equipo Mesa"));
+    click(&window, "Copiar código de Casa");
+    assert_eq!(asked.borrow_mut().pop().as_deref(), Some("invite 1"));
+    find(&window, "Fuera de tu red");
+    window.set_internet(true);
+    find(&window, "No conectado");
+    // Connected, but it has to list this computer too: that is said beside it.
+    let mut refusing = two_groups();
+    refusing.groups[0].peers[0].connected = true;
+    refusing.groups[0].peers[0].unlisted = true;
+    models.show_own_pcs(&window, Some(&refusing));
+    find(&window, "No tiene este PC: añádelo otra vez");
+    models.show_own_pcs(&window, Some(&two_groups()));
+    click(&window, "Quitar el equipo Salón");
+    // The form is closed until asked for.
+    assert!(missing(&window, "Código del otro equipo"));
+    click(&window, "Añadir un equipo al grupo Casa");
+    find(&window, "Código del otro equipo").set_accessible_value("wrong");
+    click(&window, "Cancelar");
+    assert!(missing(&window, "Código del otro equipo"));
+    assert_eq!(window.global::<OwnPcs>().get_new_code(), "");
+    click(&window, "Añadir un equipo al grupo Casa");
+    find(&window, "Código del otro equipo").set_accessible_value("12D3new");
+    find(&window, "Nombre (opcional)").set_accessible_value("Portátil");
+    // A new reading of the list leaves the form as it was.
+    models.show_own_pcs(&window, Some(&refusing));
+    click(&window, "Añadir");
+    assert_eq!(
+        *asked.borrow(),
+        ["remove 1 12D3Salón", "add 1 12D3new Portátil"]
+    );
+    // Not twice while the other computer answers.
+    window.global::<OwnPcs>().set_adding_now(true);
+    find(&window, "Añadiendo…");
+    assert!(missing(&window, "Añadir"));
+}
+
+#[test]
+fn groups_are_switched_made_renamed_and_deleted() {
+    let (window, _models, asked) = groups_shown();
+    let switch = |name: &str| find(&window, name).accessible_checked();
+    assert_eq!(switch("Encender el grupo Casa"), Some(true));
+    assert_eq!(switch("Encender el grupo Trabajo"), Some(false));
+    click(&window, "Encender el grupo Trabajo");
+    click(&window, "Desplegar el grupo Trabajo");
+    find(&window, "Quitar el equipo Mesa");
+    assert!(missing(&window, "Quitar el equipo Salón"));
+    click(&window, "Cambiar el nombre del grupo Trabajo");
+    find(&window, "Nombre del grupo").set_accessible_value("Taller");
+    click(&window, "Guardar el nombre del grupo Trabajo");
+    // One with computers is not deleted at the first press.
+    click(&window, "Borrar el grupo Trabajo");
+    click(&window, "Confirmar el borrado del grupo Trabajo");
+    click(&window, "Nuevo grupo");
+    find(&window, "Nombre del grupo nuevo").set_accessible_value("Amigos");
+    click(&window, "Crear");
+    assert_eq!(
+        *asked.borrow(),
+        [
+            "switch 2 true",
+            "rename 2 Taller",
+            "delete 2",
+            "create Amigos"
+        ]
+    );
+    // With "only my groups" off, anyone answers: the switches say nothing.
+    window.global::<OwnPcs>().set_level_index(2);
+    let casa = find(&window, "Encender el grupo Casa");
+    assert_eq!(casa.accessible_enabled(), Some(false));
+}
+
+const TABS: [(&str, &[&str]); 4] = [
+    ("General", &["Tema", "Seguir en la bandeja al cerrar"]),
+    (
+        "Privacidad",
+        &[
+            "Conectar a internet",
+            "Red local",
+            "Solo agentes con clave",
+            "Buscar en internet desde el chat",
+            "Decir al modelo el hardware de este equipo",
+        ],
+    ),
+    (
+        "Este PC",
+        &[
+            "Compartir mi GPU y memoria",
+            "RAM para IAMule",
+            "Memoria de la GPU para IAMule",
+        ],
+    ),
+    (
+        "Modelos",
+        &["Descargar trozos de modelos", "Carpeta de modelos"],
+    ),
+];
+
+#[test]
+fn each_tab_shows_its_settings_and_only_those() {
     let window = window();
-    find(&window, "Conectar a internet");
-    find(&window, "Compartir mi GPU y memoria");
-    find(&window, "Seguir en la bandeja al cerrar");
-    find(&window, "Solo agentes con clave");
-    find(&window, "Tema");
-    find(&window, "Carpeta de modelos");
-    find(&window, "Decir al modelo el hardware de este equipo");
-    find(&window, "Buscar en internet desde el chat");
-    assert!(missing(&window, "Llegará en una próxima versión."));
+    for (tab, settings) in TABS {
+        click(&window, tab);
+        assert_eq!(find(&window, tab).accessible_checked(), Some(true), "{tab}");
+        for setting in settings {
+            find(&window, setting);
+        }
+        for (other, settings) in TABS {
+            for setting in settings.iter().filter(|_| other != tab) {
+                assert!(missing(&window, setting), "{setting} is not in {tab}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_keyboard_moves_among_the_tabs_and_the_last_one_is_kept() {
+    let window = window();
+    click(&window, "General");
+    let press = |key: slint::platform::Key| {
+        let text: slint::SharedString = key.into();
+        window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.clone() });
+        window
+            .window()
+            .dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
+    };
+    // Tab reaches the first tab; the arrows move from there.
+    press(slint::platform::Key::Tab);
+    press(slint::platform::Key::RightArrow);
+    assert_eq!(window.get_settings_tab(), PRIVACY);
+    press(slint::platform::Key::LeftArrow);
+    assert_eq!(window.get_settings_tab(), GENERAL);
+    press(slint::platform::Key::LeftArrow);
+    assert_eq!(window.get_settings_tab(), MODELS);
+    window.set_page(Page::Home);
+    window.set_page(Page::Settings);
+    assert_eq!(window.get_settings_tab(), MODELS);
 }
 
 #[test]
 fn the_defaults_are_local_sharing_tray_on_and_no_key_needed() {
     let window = window();
+    window.set_settings_tab(PRIVACY);
     let internet = find(&window, "Conectar a internet").accessible_checked();
+    window.set_settings_tab(THIS_PC);
     let share = find(&window, "Compartir mi GPU y memoria").accessible_checked();
+    window.set_settings_tab(GENERAL);
     let tray = find(&window, "Seguir en la bandeja al cerrar").accessible_checked();
+    window.set_settings_tab(PRIVACY);
     let key = find(&window, "Solo agentes con clave").accessible_checked();
     assert_eq!(
         (internet, share, tray, key),
@@ -74,28 +285,30 @@ fn the_defaults_are_local_sharing_tray_on_and_no_key_needed() {
 
 #[test]
 fn the_settings_internet_switch_is_the_same_one_as_home() {
-    let window = window();
+    let window = window_at(PRIVACY);
     let called = Rc::new(Cell::new(None));
     window.on_internet_toggled({
         let called = called.clone();
         move |on| called.set(Some(on))
     });
+    let on = || find(&window, "Conectar a internet").accessible_checked();
     click(&window, "Conectar a internet");
     assert_eq!(called.get(), Some(true));
-    assert_eq!(
-        find(&window, "Conectar a internet").accessible_checked(),
-        Some(false)
-    );
+    // The code decides: the switch and its text still show the saved mode.
+    assert_eq!(on(), Some(false));
+    find(&window, "Red local");
+    assert!(missing(&window, "Internet"));
     window.set_internet(true);
-    assert_eq!(
-        find(&window, "Conectar a internet").accessible_checked(),
-        Some(true)
-    );
+    assert_eq!(on(), Some(true));
+    find(&window, "Internet");
+    assert!(missing(&window, "Red local"));
+    click(&window, "Conectar a internet");
+    assert_eq!(called.get(), Some(false));
 }
 
 #[test]
 fn the_sharing_switch_asks_through_its_callback_and_shows_what_is_saved() {
-    let window = window();
+    let window = window_at(THIS_PC);
     let called = Rc::new(Cell::new(None));
     window.on_share_toggled({
         let called = called.clone();
@@ -118,7 +331,7 @@ fn the_sharing_switch_asks_through_its_callback_and_shows_what_is_saved() {
 
 #[test]
 fn the_download_switch_asks_through_its_callback_and_shows_what_is_saved() {
-    let window = window();
+    let window = window_at(MODELS);
     let called = Rc::new(Cell::new(None));
     window.on_download_toggled({
         let called = called.clone();
@@ -151,7 +364,7 @@ fn the_tray_switch_fires_its_callback() {
 
 #[test]
 fn the_hardware_switch_is_off_by_default_and_fires_its_callback() {
-    let window = window();
+    let window = window_at(PRIVACY);
     let label = "Decir al modelo el hardware de este equipo";
     assert_eq!(find(&window, label).accessible_checked(), Some(false));
     let called = Rc::new(Cell::new(None));
@@ -165,9 +378,9 @@ fn the_hardware_switch_is_off_by_default_and_fires_its_callback() {
 
 #[test]
 fn the_web_search_switch_is_off_by_default_says_where_searches_go_and_fires_its_callback() {
-    let window = window();
+    let window = window_at(PRIVACY);
     assert!(!window.get_web_search());
-    let hint = "Las búsquedas salen de este equipo hacia el buscador elegido (DuckDuckGo, o tu instancia SearXNG). Apagado por defecto; vale para los chats nuevos.";
+    let hint = "Las búsquedas salen de este equipo hacia el buscador elegido (DuckDuckGo, o tu instancia SearXNG). Apagado por defecto.";
     assert!(!missing(&window, hint));
     let seen = calls();
     window.on_search_toggled({
@@ -184,7 +397,9 @@ fn the_web_search_switch_is_off_by_default_says_where_searches_go_and_fires_its_
 
 #[test]
 fn the_searxng_field_sends_what_was_typed() {
-    let window = window();
+    let window = window_at(PRIVACY);
+    // Only asked for while the chat searches.
+    window.set_web_search(true);
     let seen = calls();
     window.on_searxng_chosen({
         let seen = seen.clone();
@@ -197,7 +412,7 @@ fn the_searxng_field_sends_what_was_typed() {
 
 #[test]
 fn the_key_switch_is_disabled_until_the_api_says_its_value() {
-    let window = window();
+    let window = window_at(PRIVACY);
     window.set_require_key_known(false);
     assert_eq!(
         find(&window, "Solo agentes con clave").accessible_enabled(),
@@ -219,7 +434,7 @@ fn the_key_switch_is_disabled_until_the_api_says_its_value() {
 
 #[test]
 fn the_key_switch_shows_what_the_api_says_not_the_click() {
-    let window = window();
+    let window = window_at(PRIVACY);
     window.set_require_key_known(true);
     let called = Rc::new(Cell::new(None));
     window.on_require_key_toggled({
@@ -241,18 +456,9 @@ fn the_key_switch_shows_what_the_api_says_not_the_click() {
 
 #[test]
 fn read_only_disables_internet_sharing_and_the_folder() {
-    let window = window();
+    let window = window_at(PRIVACY);
     window.set_require_key_known(true);
     window.set_read_only(true);
-    let internet = find(&window, "Conectar a internet");
-    let share = find(&window, "Compartir mi GPU y memoria");
-    let key = find(&window, "Solo agentes con clave");
-    let change = find(&window, "Añadir carpeta");
-    assert_eq!(internet.accessible_enabled(), Some(false));
-    assert_eq!(share.accessible_enabled(), Some(false));
-    assert_eq!(key.accessible_enabled(), Some(false));
-    assert_eq!(change.accessible_enabled(), Some(false));
-
     let clicks = counter();
     window.on_internet_toggled({
         let clicks = clicks.clone();
@@ -266,11 +472,21 @@ fn read_only_disables_internet_sharing_and_the_folder() {
         let clicks = clicks.clone();
         move |_| clicks.set(clicks.get() + 1)
     });
-    click(&window, "Conectar a internet");
-    click(&window, "Compartir mi GPU y memoria");
-    click(&window, "Solo agentes con clave");
+    for (tab, label) in [
+        (PRIVACY, "Conectar a internet"),
+        (PRIVACY, "Solo agentes con clave"),
+        (THIS_PC, "Compartir mi GPU y memoria"),
+    ] {
+        window.set_settings_tab(tab);
+        assert_eq!(find(&window, label).accessible_enabled(), Some(false));
+        click(&window, label);
+    }
     assert_eq!(clicks.get(), 0);
+    window.set_settings_tab(MODELS);
+    let add = find(&window, "Añadir carpeta");
+    assert_eq!(add.accessible_enabled(), Some(false));
 
+    window.set_settings_tab(GENERAL);
     assert_eq!(
         find(&window, "Seguir en la bandeja al cerrar").accessible_enabled(),
         Some(true)
@@ -359,7 +575,7 @@ fn choosing_a_language_by_name_is_sent_and_the_selector_follows_it() {
 
 #[test]
 fn a_folder_cannot_be_added_before_the_list_is_known() {
-    let window = window();
+    let window = window_at(MODELS);
     find(&window, "Carpeta de modelos").set_accessible_value("D:\\c");
     assert_eq!(
         find(&window, "Añadir carpeta").accessible_enabled(),
@@ -369,7 +585,7 @@ fn a_folder_cannot_be_added_before_the_list_is_known() {
 
 #[test]
 fn the_folders_are_listed_and_edited() {
-    let window = window();
+    let window = window_at(MODELS);
     let list = |names: &[&str]| {
         let rows: Vec<slint::SharedString> = names.iter().map(|n| (*n).into()).collect();
         slint::ModelRc::new(slint::VecModel::from(rows))
@@ -418,7 +634,7 @@ fn the_folders_are_listed_and_edited() {
 
 #[test]
 fn the_pick_button_asks_for_the_native_dialog() {
-    let window = window();
+    let window = window_at(MODELS);
     let picks = counter();
     window.on_pick_models_folder({
         let picks = picks.clone();
@@ -443,7 +659,7 @@ fn the_pick_button_asks_for_the_native_dialog() {
 
 #[test]
 fn a_locked_folder_cannot_be_changed() {
-    let window = window();
+    let window = window_at(MODELS);
     window.set_models_folder_locked(true);
     assert_eq!(
         find(&window, "Carpeta de modelos").accessible_enabled(),
@@ -473,43 +689,6 @@ fn the_settings_notice_is_shown_when_there_is_one() {
     find(&window, text);
 }
 
-const SECTIONS: [(&str, &[&str]); 6] = [
-    ("Sección Apariencia", &["Tema"]),
-    (
-        "Sección Red",
-        &["Conectar a internet", "Solo agentes con clave"],
-    ),
-    ("Sección Modelos y carpetas", &["Carpeta de modelos"]),
-    ("Sección Rendimiento y GPU", &["Compartir mi GPU y memoria"]),
-    (
-        "Sección Memoria",
-        &["RAM para IAMule", "Memoria de la GPU para IAMule"],
-    ),
-    ("Sección Avanzado", &["Seguir en la bandeja al cerrar"]),
-];
-
-#[test]
-fn the_settings_are_grouped_in_six_titled_sections_in_order() {
-    let window = window();
-    let mut previous_bottom = 0.0;
-    for (section, settings) in SECTIONS {
-        let group = find(&window, section);
-        let (top, bottom) = (
-            group.absolute_position().y,
-            group.absolute_position().y + group.size().height,
-        );
-        assert!(
-            top >= previous_bottom,
-            "{section} comes after the section before it"
-        );
-        for setting in settings {
-            let y = find(&window, setting).absolute_position().y;
-            assert!(top <= y && y < bottom, "{setting} belongs to {section}");
-        }
-        previous_bottom = bottom;
-    }
-}
-
 #[test]
 fn the_network_section_does_not_shadow_the_sidebar_entry() {
     let window = window();
@@ -521,7 +700,7 @@ fn the_network_section_does_not_shadow_the_sidebar_entry() {
 
 #[test]
 fn the_memory_sliders_show_the_saved_shares_and_save_both() {
-    let window = window();
+    let window = window_at(THIS_PC);
     let ram = find(&window, "RAM para IAMule");
     let gpu = find(&window, "Memoria de la GPU para IAMule");
     assert_eq!(ram.accessible_value().as_deref(), Some("70"));
@@ -560,7 +739,7 @@ fn the_memory_sliders_show_the_saved_shares_and_save_both() {
 
 #[test]
 fn a_share_fixed_by_a_variable_says_so_in_place_of_its_hint() {
-    let window = window();
+    let window = window_at(THIS_PC);
     let shown = |label: &str| ElementHandle::find_by_accessible_label(&window, label).count();
     let fixed = "La variable IAMULE_GPU_SHARE fija este reparto.";
     let hint = "Parte de la memoria libre (más la que IAMule ya usa) que puede tomar el nodo.";

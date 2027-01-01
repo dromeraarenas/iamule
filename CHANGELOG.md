@@ -11,13 +11,21 @@ of each tag are its section below.
 
 ### Added
 
+- Desktop app: while a model is being prepared, the startup screen and the chat that waits for it show which one, with a progress bar of what this PC has read and the time left.
+- IAMule asks you before handing your agent (OpenCode, Continue…) an order it does not recognise as reading, since the answer may come from a stranger's computer. The desktop app asks in a small window on top; `iamule api` asks in its terminal. "Always allow in this folder" lets an agent with a key create, change and delete files there until you remove it in its page, where asking can also be turned off. Terminal commands are always asked about, and so are writes with a relative path, which includes the file changes of Continue. New `iamule api --allow-folder <DIR>`.
 - Pictures are read on an NVIDIA GPU when the engine that computes the text already uses CUDA through ggml and there is memory to spare at that moment (the `mmproj` plus some 1.25 GiB); otherwise on the CPU, as before. No layer or conversation is given up for it.
 - A question with several pictures says which one is being read (`3 of 8`).
+- Desktop app: a simpler home screen, with icons instead of labels. The box you write in wraps and grows up to eight lines (Enter sends, Shift+Enter breaks the line); loading a model is a thin bar over it with its percentage; the header has the model and the computers seen; chats and agents take one line each; About, the theme and the language are in Settings.
+- Desktop app: Settings has four tabs (General, Privacy, This PC, Models). The Credits screen is gone: the Network screen lists each computer with what it serves, its latency and the priority it gives this one. Downloads lists only models, one row each. Copy, write again and save sit in a row under each answer.
 - Desktop app: each chat of the list has its own delete button, which replaces "Delete chat" above the conversation.
 - Internal, not wired yet: reading a video as frames with their timestamps plus its sound (#252).
+- Internal, not wired yet: a layer request can name PCs to leave out. Layer requests no longer say whose question they belong to: the node that receives one goes by who sends it.
+- Choose who receives your questions: only this PC (`this_pc`), this PC and your groups of computers (`my_pcs`) or the whole network (still the default). The desktop app has one switch, "Only my groups", and the groups in Settings → Privacy, each with its own switch; the code of a group, which works once and for 10 minutes, joins two PCs from either of them. Turning a group off cuts an answer that could be reaching it, and the chat says why. The API takes the `iamule_scope` field, which an agent can only use to narrow the saved level, and the new routes `/api/own-peers`, `/api/own-groups` and `/api/scope`. When the allowed PCs cannot answer it fails with `no_allowed_pcs` and never goes to the network; web search is off meanwhile, and model downloads still use the network. **Update all your PCs together:** the chat, layer and gateway protocols changed, so earlier 0.13.0 test builds no longer work with this one.
 - `iamule ask --local --measure FILE` appends where the time of the answer went: computing and network of each node, and this machine's share. Figures only, never the text.
 - API: tool calling with MiniCPM5-15B-A2.5B, in its own `<function name="…">` format, so agents can use it. Its past answers now keep their reasoning in the prompt, as its chat template does. A node of an earlier version that coordinates the answer drops the marks of the calls.
+- Desktop chat: drop one or several files on the window to attach them to the open chat, as the paperclip does; the chat is highlighted while they are over it, and a folder is refused with a notice. Not available on Linux under Wayland.
 - Desktop chat: ask while an answer is being written, in the same chat or another. Questions wait in a visible queue and go one at a time, in the order they were asked; each keeps the model chosen and the files attached when it was written, and can be edited or removed. "Stop" and a failure pause the queue of that chat until "Continue"; after a restart every queue is paused, so nothing is sent by itself.
+- Desktop chat: a question goes out at once when a computer it may reach already holds the whole model, without waiting for this PC to load.
 - Desktop chat: switching to another chat no longer stops the answer, and the chats list says which one is being written, which are waiting and which have a new answer.
 - Desktop chat: "Regenerate" the last answer, with a button of two circling arrows; also a question whose answer was stopped before anything was written, after a restart too.
 - Desktop chat: the pages of a PDF without text of their own, as in a scan, are read on your PC with OCR (PP-OCRv6 tiny, 6 MB downloaded the first time) and go as text, also to a model that does not understand images. A page with little text, or mostly a photo or a chart, goes as a picture too to a model that does, among the 8 of a question, saying which are left out. If the OCR cannot be loaded, the pages go as pictures.
@@ -26,7 +34,13 @@ of each tag are its section below.
 
 ### Changed
 
-- Network: the network version goes to 0.13.0, so a 0.12.x node no longer finds a 0.13.0 one. A stage call now says where each of its rows sits for the rotary embedding, apart from how many rows the node's cache holds (`/iamule/stage/0.5.0`), in preparation for images (experimental, below). Text is computed as before.
+- Changing model no longer leaves a gap while the new one downloads: an automatic PC goes on answering with the model it has, fetches the new one beside it and then changes, in turns with the other PCs. When nobody else can answer with the old one it waits for five minutes without questions. The status file and `/api/status` say what it serves and what it prepares (`preparing`).
+- A PC that can serve the capable model alone stays on it: smaller PCs that only fit the last model of the ladder form their own group instead of pulling it down. The same group is also kept with less margin than is asked to form it, and each time a PC goes to a model and comes straight back it waits twice as long before moving up or following the others again (two hours at most); leaving a model that no longer fits never waits longer.
+- A question starts over at most 3 times in all when its chain breaks or a node loses what it had read, instead of 3 times for every call; then it fails and says so.
+- Network: what each node holds is announced with `/iamule/holdings/0.13.1`, which also says what it gets ready. Earlier test builds of 0.13.0 cannot take part, so update every PC together.
+- **Agents without the app or a terminal:** an order that is not recognised as reading is now denied when there is nobody to ask (a service, a script), unless the API is started with `--allow-folder` for the files it may change. Commands and the internet are denied there.
+- Network: the chat, stage and gateway protocols move to `/iamule/chat/0.3.0`, `/iamule/stage/0.6.0` and `/iamule/gateway/0.13.1`: earlier test builds of 0.13.0 cannot take part with these, so update every PC together.
+- Network: the network version goes to 0.13.0, so a 0.12.x node no longer finds a 0.13.0 one. A stage call now says where each of its rows sits for the rotary embedding, apart from how many rows the node's cache holds (`/iamule/stage/0.6.0`), in preparation for images (experimental, below). Text is computed as before.
 - Desktop chat: the model is told to answer in the language of your latest message, even if an attached file, audio or video is in another one, unless you ask for a different one. Chats already started keep their instructions.
 - Desktop chat: while the frames of a video are read it says which moment of the video is being watched, instead of counting images.
 - API: a message with an image or another media part is no longer dropped in silence: it is answered with an error that says the model cannot read it (503 with Auto when no connected node can).
@@ -37,6 +51,12 @@ of each tag are its section below.
 
 ### Fixed
 
+- An automatic node that was about to change to a model of this PC, and finds that its file is another one, no longer drops the answers under way: it goes on with the model it serves.
+- Desktop chat: a PDF with a page or a font its reader does not know, as in some Chinese and Japanese ones, is no longer refused as damaged. That page is read as a scanned one and the others keep their text. Chinese, Japanese and Korean text whose font the PDF does not carry is drawn with one of the PC.
+- Desktop chat: a question with a picture asked while the model loads no longer fails as soon as the load ends.
+- A node that serves layers only from disk lets the answers under way end before it changes model.
+- Desktop chat: attaching audio, video or a scanned PDF no longer waits for the review of a large model on disk.
+- Desktop chat: an answer saved as PDF writes Chinese, Japanese, Korean and symbols with another font of the PC instead of empty boxes, and says which characters no font has.
 - macOS: an automatic node starts. It read neither the memory nor the free disk of a Mac and stopped with "free memory is not known on this system".
 - An answer that falls into a loop, the same stretch over and over, is stopped and says so, instead of going on up to the length limit; this works with every model, on the node that generates it. The desktop app keeps one copy of the repeated stretch.
 - Desktop chat: switching chats starts the new one from empty rows, at its end, so nothing of the other one is left on screen.

@@ -1,20 +1,23 @@
 import { Button, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { Icon } from "icon.slint";
 import { Sidebar, Page } from "sidebar.slint";
-import { KeyValueList, KeyValue } from "simple.slint";
 import { AboutPage } from "about.slint";
 import { NetworkPage, PeerRow } from "network.slint";
-import { AgentRow, ActivityRow } from "agents.slint";
+import { AgentRow, ActivityRow, AllowedFolder } from "agents.slint";
+import { QuestionWindow, AskedCall } from "question.slint";
 import { HomePage, ChatRow } from "home.slint";
 import { ChatMessageRow, FileRow, QueuedRow, ChatBlock, BlockKind, ModelChoice, ChatModelState } from "chat.slint";
-import { ModelRow, NodeRow, SegmentRow, VoteRow } from "models.slint";
-import { SettingsPage } from "settings.slint";
+import { ModelRow, NodeRow, SegmentRow } from "models.slint";
+import { SettingsPage, OwnPcs, OwnPc, OwnGroup } from "settings.slint";
 import { DownloadsPage, TransferRow, DiskRow } from "downloads.slint";
 import { WelcomePage } from "welcome.slint";
 import { StartupPage, StartupRow, StartupMark } from "startup.slint";
 export { StartupRow, StartupMark }
+export { QuestionWindow, AskedCall, AllowedFolder }
+export { OwnPcs, OwnPc, OwnGroup }
 
-export { Page, Theme, KeyValue, TransferRow, PeerRow, DiskRow, ChatModelState, ModelRow, NodeRow, SegmentRow, VoteRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, FileRow, QueuedRow, ChatBlock, BlockKind, ModelChoice }
+export { Page, Theme, TransferRow, PeerRow, DiskRow, ChatModelState, ModelRow, NodeRow, SegmentRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, FileRow, QueuedRow, ChatBlock, BlockKind, ModelChoice }
 
 // A band over the page, of the color of what it says.
 component Band inherits Rectangle {
@@ -48,8 +51,6 @@ export component AppWindow inherits Window {
     in property <[string]> language-names;
     in property <[string]> language-codes;
     in property <int> language-index;
-    // The language the window shows now: its flag goes in the sidebar.
-    in property <string> language-current;
     in property <string> version;
 
     // The node: who can do what, and what to tell the person.
@@ -81,8 +82,21 @@ export component AppWindow inherits Window {
     in-out property <bool> welcome-download-touched;
     callback welcome-chosen(bool, bool);
     in-out property <bool> startup-visible;
+    // The dialogs of the home page.
+    in-out property <string> home-deleting-id;
+    in-out property <bool> home-naming;
+    // Whether a dialog or a screen covers the page. The dialogs of an agent are not
+    // here: they show only with one selected. A new one is added here.
+    out property <bool> dialog-open: root.welcome || root.startup-visible || root.confirm-internet
+        || root.confirm-update || root.chat-file-warning || ChatModelState.ask-title != ""
+        || root.home-deleting-id != "" || root.home-naming;
+    // Whether the chat panel is what the person sees: only then dropped files are attached.
+    out property <bool> chat-takes-drops: root.page == Page.home && root.selected-agent == ""
+        && !root.dialog-open && !ChatModelState.reading;
     in property <[StartupRow]> startup-rows;
     in property <string> startup-problem;
+    in property <string> startup-load;
+    in property <float> startup-fraction;
     callback startup-skip();
     // Home warns that nobody can connect to this PC from the internet; empty for no warning.
     in property <string> reach-notice;
@@ -104,22 +118,16 @@ export component AppWindow inherits Window {
     in property <string> data-state;
     in property <string> network-summary;
     in property <[PeerRow]> peers;
-    in property <[KeyValue]> traffic;
     in property <string> credits;
-    in property <string> credits-note;
     in property <[ModelRow]> models;
     in property <[NodeRow]> model-nodes;
     in property <[SegmentRow]> model-segments;
-    in property <[VoteRow]> votes;
     // The Downloads screen: every transfer, how the last download ended, and what this node sent.
     in property <[TransferRow]> transfers;
     in property <string> downloads-banner;
     in property <bool> downloads-banner-warn;
-    in property <[KeyValue]> sent;
-    in property <string> sent-total;
     in property <bool> downloads-active;
     callback download-resume(string);
-    in property <[KeyValue]> credit-rows;
     in-out property <int> selected-model: -1;
     // The models on this PC, on the Downloads screen.
     in property <[DiskRow]> on-disk;
@@ -128,6 +136,7 @@ export component AppWindow inherits Window {
     in property <bool> catalogue-fresh;
     callback model-delete(string);
     callback model-pin(string);
+    callback model-download(string);
     // On every page: what this PC serves; over the chat, also what the network does.
     in property <string> this-pc-line;
     in property <string> network-line;
@@ -154,7 +163,6 @@ export component AppWindow inherits Window {
     in property <string> chat-transcript;
     in property <bool> chat-busy;
     in property <string> chat-notice;
-    in property <string> chat-action;
     in property <[QueuedRow]> chat-queue;
     in property <bool> chat-paused;
     callback chat-continue();
@@ -177,9 +185,6 @@ export component AppWindow inherits Window {
     in property <[ModelChoice]> chat-model-rows;
     callback chat-model-query(string);
     in-out property <int> chat-model-index;
-    in property <string> chat-model-label;
-    in property <string> chat-context;
-    in property <[KeyValue]> node-summary;
     callback chat-new();
     callback chat-selected(string);
     callback chat-delete(string);
@@ -197,6 +202,13 @@ export component AppWindow inherits Window {
     in property <string> agent-base-url;
     // Key of the selected agent; empty for those without a key or without access.
     in property <string> agent-key;
+    // Whether the dangerous calls of the selected agent are asked about, when the
+    // API says, and the folders it may change files in without being asked.
+    in property <bool> agent-brake;
+    in property <bool> agent-brake-known;
+    in property <[AllowedFolder]> agent-folders;
+    callback agent-brake-chosen(string, bool);
+    callback agent-folder-removed(string, string);
     // 0 OpenCode, 1 Continue, 2 generic
     in-out property <int> config-kind;
     in property <string> config-text;
@@ -247,6 +259,11 @@ export component AppWindow inherits Window {
     in property <string> update-page;
     in property <string> update-network;
     in-out property <bool> confirm-update;
+    // The tab of Settings, kept while the app is open.
+    in-out property <int> settings-tab;
+    // The graphics card (Settings) and the network version (About).
+    in property <string> gpu-name;
+    in property <string> network-version;
     in property <bool> folder-hint;
     property <bool> folder-picker-enabled: !root.read-only && !root.models-folder-locked;
     callback share-toggled(bool);
@@ -297,12 +314,10 @@ export component AppWindow inherits Window {
             // An error is a slim band with an icon and its text, never an illustration.
             if root.notice != "": Band {
                 tint: Theme.bad;
-                Image {
+                Icon {
                     source: @image-url("icons/warning.svg");
                     colorize: Theme.bad;
-                    width: 20px;
-                    height: 20px;
-                    accessible-role: none;
+                    size: 20px;
                 }
                 Text {
                     text: root.notice;
@@ -314,12 +329,10 @@ export component AppWindow inherits Window {
             }
             if root.offline-notice != "": Band {
                 tint: Theme.warn;
-                Image {
+                Icon {
                     source: @image-url("icons/warning.svg");
                     colorize: Theme.warn;
-                    width: 20px;
-                    height: 20px;
-                    accessible-role: none;
+                    size: 20px;
                 }
                 Text {
                     text: root.offline-notice;
@@ -333,12 +346,10 @@ export component AppWindow inherits Window {
             }
             if root.page == Page.home && root.reach-notice != "": Band {
                 tint: (root.reach-open ? Theme.ok : Theme.warn);
-                if !root.reach-open: Image {
+                if !root.reach-open: Icon {
                     source: @image-url("icons/warning.svg");
                     colorize: Theme.warn;
-                    width: 20px;
-                    height: 20px;
-                    accessible-role: none;
+                    size: 20px;
                 }
                 Text {
                     text: root.reach-notice;
@@ -372,7 +383,8 @@ export component AppWindow inherits Window {
                     accessible-label: self.text;
                 }
             }
-            if root.this-pc-line != "": Band {
+            // On the home screen an icon beside the model says it.
+            if root.page != Page.home && root.this-pc-line != "": Band {
                 tint: !root.has-duty ? Theme.muted : root.duty-pinned ? Theme.warn : Theme.accent;
                 VerticalLayout {
                     horizontal-stretch: 1;
@@ -385,7 +397,7 @@ export component AppWindow inherits Window {
                         accessible-role: text;
                         accessible-label: self.text;
                     }
-                    if root.page == Page.home && root.network-line != "": Text {
+                    if root.page == Page.network && root.network-line != "": Text {
                         text: root.network-line;
                         color: Theme.muted;
                         font-size: Theme.font-small;
@@ -484,6 +496,8 @@ export component AppWindow inherits Window {
             Rectangle {
                 vertical-stretch: 1;
                 if root.page == Page.home: HomePage {
+                    deleting-id <=> root.home-deleting-id;
+                    naming <=> root.home-naming;
                     data-state: root.data-state;
                     chats: root.chats;
                     selected-chat <=> root.selected-chat;
@@ -491,7 +505,6 @@ export component AppWindow inherits Window {
                     chat-transcript: root.chat-transcript;
                     chat-busy: root.chat-busy;
                     chat-notice: root.chat-notice;
-                    chat-action: root.chat-action;
                     chat-queue: root.chat-queue;
                     chat-paused: root.chat-paused;
                     chat-continue => {
@@ -537,8 +550,21 @@ export component AppWindow inherits Window {
                     chat-model-query(query) => {
                         root.chat-model-query(query);
                     }
-                    chat-model-label: root.chat-model-label;
-                    chat-context: root.chat-context;
+                    duty-line: root.has-duty ? root.this-pc-line : "";
+                    duty-pinned: root.duty-pinned;
+                    duty-enabled: (!root.read-only || !root.duty-pinned) && root.can-back-to-auto;
+                    back-to-auto => {
+                        root.back-to-auto();
+                    }
+                    start-node => {
+                        root.start-clicked();
+                    }
+                    see-network => {
+                        root.page = Page.network;
+                    }
+                    see-credits => {
+                        root.page = Page.network;
+                    }
                     agents: root.agents;
                     activity: root.agent-activity;
                     selected-agent <=> root.selected-agent;
@@ -552,8 +578,6 @@ export component AppWindow inherits Window {
                     agents-notice: root.agents-notice;
                     internet: root.internet;
                     internet-enabled: !root.read-only;
-                    node-summary: root.node-summary;
-                    connection: root.connection;
                     folder-hint: root.folder-hint;
                     folder-picker-enabled: root.folder-picker-enabled;
                     pick-models-folder => {
@@ -601,6 +625,15 @@ export component AppWindow inherits Window {
                     agent-delete(id) => {
                         root.agent-delete(id);
                     }
+                    agent-brake: root.agent-brake;
+                    agent-brake-known: root.agent-brake-known;
+                    agent-folders: root.agent-folders;
+                    agent-brake-chosen(id, on) => {
+                        root.agent-brake-chosen(id, on);
+                    }
+                    agent-folder-removed(id, folder) => {
+                        root.agent-folder-removed(id, folder);
+                    }
                     config-kind-chosen(kind) => {
                         root.config-kind-chosen(kind);
                     }
@@ -610,26 +643,25 @@ export component AppWindow inherits Window {
                     internet-toggled(on) => {
                         root.internet-toggled(on);
                     }
+                    see-level => {
+                        root.settings-tab = 1;
+                        root.page = Page.settings;
+                    }
                 }
                 if root.page == Page.network: NetworkPage {
                     summary: root.network-summary;
                     data-state: root.data-state;
                     peers: root.peers;
-                    traffic: root.traffic;
                     credits: root.credits;
-                    credits-note: root.credits-note;
                     models: root.models;
                     nodes: root.model-nodes;
                     segments: root.model-segments;
-                    votes: root.votes;
                     selected-model <=> root.selected-model;
                 }
                 if root.page == Page.downloads: DownloadsPage {
                     transfers: root.transfers;
                     banner: root.downloads-banner;
                     banner-warn: root.downloads-banner-warn;
-                    sent: root.sent;
-                    sent-total: root.sent-total;
                     data-state: root.data-state;
                     read-only: root.read-only;
                     folder-hint: root.folder-hint;
@@ -640,13 +672,9 @@ export component AppWindow inherits Window {
                     fresh: root.catalogue-fresh;
                     delete(id) => { root.model-delete(id); }
                     pin(id) => { root.model-pin(id); }
+                    download(id) => { root.model-download(id); }
                     resume(id) => { root.download-resume(id); }
                     pick-models-folder => { root.pick-models-folder(); }
-                }
-                if root.page == Page.credits: KeyValueList {
-                    title: @tr("Credits");
-                    rows: root.credit-rows;
-                    empty-text: root.data-state != "" ? root.data-state : @tr("No data.");
                 }
                 if root.page == Page.settings: SettingsPage {
                     share: root.share;
@@ -703,9 +731,22 @@ export component AppWindow inherits Window {
                     models-folder-raised(v) => { root.models-folder-raised(v); }
                     pick-models-folder => { root.pick-models-folder(); }
                     internet-toggled(v) => { root.internet-toggled(v); }
+                    about => { root.page = Page.about; }
+                    tab <=> root.settings-tab;
+                    running: root.running;
+                    can-start: root.can-start;
+                    can-stop: root.can-stop;
+                    gpu-name: root.gpu-name;
+                    update-network: root.check-updates ? root.update-network : "";
+                    update-notes: root.update-notes;
+                    update-failed: root.update-failed;
+                    start-clicked => { root.start-clicked(); }
+                    stop-clicked => { root.stop-clicked(); }
+                    update-page-opened => { root.update-page-opened(root.update-page); }
                 }
                 if root.page == Page.about: AboutPage {
                     version: root.version;
+                    network-version: root.network-version;
                 }
             }
         }
@@ -716,42 +757,8 @@ export component AppWindow inherits Window {
         y: 0px;
         height: root.height;
         page <=> root.page;
-        running: root.running;
-        can-start: root.can-start;
-        can-stop: root.can-stop;
-        connection: root.connection;
-        connecting: root.connecting;
         downloads-active: root.downloads-active;
-        start-clicked => {
-            root.start-clicked();
-        }
-        stop-clicked => {
-            root.stop-clicked();
-        }
-        theme-chosen(theme) => {
-            root.theme-chosen(theme);
-        }
-        language-names: root.language-names;
-        language-codes: root.language-codes;
-        language-current: root.language-current;
-        language-chosen(code) => {
-            root.language-chosen(code);
-        }
-        app-version: root.version;
-        check-updates: root.check-updates;
-        update-version: root.update-version;
-        update-status: root.update-status;
-        update-notes: root.update-notes;
-        update-page: root.update-page;
-        update-network: root.update-network;
-        update-busy: root.update-busy;
-        update-failed: root.update-failed;
-        update-clicked => {
-            root.confirm-update = true;
-        }
-        update-page-opened(url) => {
-            root.update-page-opened(url);
-        }
+        update-waiting: root.check-updates && (root.update-version != "" || root.update-network != "");
     }
 
     // Over everything: nothing can be used until the question is answered.
@@ -767,6 +774,8 @@ export component AppWindow inherits Window {
     if root.startup-visible: StartupPage {
         rows: root.startup-rows;
         problem: root.startup-problem;
+        load: root.startup-load;
+        fraction: root.startup-fraction;
         skip => {
             root.startup-skip();
         }

@@ -1,17 +1,22 @@
-import { ListView, ScrollView, Spinner } from "std-widgets.slint";
+import { ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { KeyValue } from "simple.slint";
+import { Hint } from "sidebar.slint";
+import { Icon } from "icon.slint";
 import { EmptyState } from "empty.slint";
-import { NetworkModels, ModelRow, NodeRow, SegmentRow, VoteRow } from "models.slint";
+import { NetworkModels, ModelLayers, ModelRow, NodeRow, SegmentRow } from "models.slint";
 
+// A PC on the network.
 export struct PeerRow {
     peer: string,
-    short: string,
+    name: string,
     local: bool,
-    hardware: string,
+    // It holds layers now.
+    working: bool,
     serving: string,
     latency: string,
-    link: string,
+    // How soon it attends this PC; empty for this PC.
+    priority: string,
+    preferred: bool,
 }
 
 component Cell inherits Text {
@@ -20,27 +25,31 @@ component Cell inherits Text {
     vertical-alignment: center;
 }
 
-component Card inherits Rectangle {
-    in property <string> title;
-    background: transparent;
-    Rectangle {
-        drop-shadow-blur: Theme.shadow-blur;
-        drop-shadow-color: Theme.shadow-color;
-        drop-shadow-offset-y: 2px;
-        border-radius: Theme.radius-m;
-        background: Theme.surface;
+// The priority a PC gives this one, with what it means under the pointer.
+component Priority inherits Rectangle {
+    in property <string> text;
+    in property <bool> preferred;
+    width: 90px;
+    label := Rectangle {
+        x: 0px;
+        y: (parent.height - self.height) / 2;
+        width: named.preferred-width + Theme.space-l;
+        height: 22px;
+        border-radius: self.height / 2;
         border-width: 1px;
-        border-color: Theme.border;
-        VerticalLayout {
-            padding: Theme.space-m;
-            spacing: Theme.space-s;
-            Text {
-                text: root.title;
-                color: Theme.muted;
-                font-size: Theme.font-small;
-            }
-            @children
+        border-color: root.preferred ? Theme.accent : Theme.border;
+        named := Text {
+            text: root.text;
+            color: root.preferred ? Theme.accent : Theme.muted;
+            font-size: Theme.font-small;
+            accessible-description: @tr("How soon it attends you. It grows the more you work for that PC.");
         }
+    }
+    touch := TouchArea { }
+    if touch.has-hover: Hint {
+        x: root.width - self.width;
+        y: -self.height;
+        text: @tr("How soon it attends you. It grows the more you work for that PC.");
     }
 }
 
@@ -48,13 +57,10 @@ export component NetworkPage inherits Rectangle {
     in property <string> summary;
     in property <string> data-state;
     in property <[PeerRow]> peers;
-    in property <[KeyValue]> traffic;
     in property <string> credits;
-    in property <string> credits-note;
     in property <[ModelRow]> models;
     in property <[NodeRow]> nodes;
     in property <[SegmentRow]> segments;
-    in property <[VoteRow]> votes;
     in-out property <int> selected-model: -1;
 
     VerticalLayout {
@@ -78,6 +84,23 @@ export component NetworkPage inherits Rectangle {
                 text: root.data-state;
                 color: root.data-state == @tr("Starting…") ? Theme.muted : Theme.bad;
                 vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    source: @image-url("icons/credits.svg");
+                    colorize: Theme.text;
+                    size: 20px;
+                }
+            }
+            Text {
+                text: root.credits;
+                color: Theme.text;
+                font-size: Theme.font-title;
+                font-weight: 700;
+                vertical-alignment: center;
+                accessible-role: text;
+                accessible-label: @tr("Credits") + ": " + self.text;
             }
         }
         ScrollView {
@@ -114,76 +137,59 @@ export component NetworkPage inherits Rectangle {
                         body: @tr("Connect a node to see peers, latency and coverage.");
                     }
                 }
-                if root.peers.length > 0: table := Rectangle {
-                    height: min(320px, 30px + root.peers.length * 34px);
-                    // The header's and the rows', which leave room for the scrollbar.
-                    property <length> row-end: Theme.space-m + Theme.scrollbar;
+                if root.peers.length > 0: Rectangle {
                     background: Theme.surface;
                     border-radius: Theme.radius-m;
                     VerticalLayout {
-                        Rectangle {
+                        padding-left: Theme.space-m;
+                        padding-right: Theme.space-m;
+                        HorizontalLayout {
                             height: 30px;
-                            HorizontalLayout {
-                                padding-left: Theme.space-m;
-                                padding-right: table.row-end;
-                                spacing: Theme.space-m;
-                                Text { text: @tr("Peer"); color: Theme.muted; width: 110px; vertical-alignment: center; }
-                                Text { text: "Hardware"; color: Theme.muted; horizontal-stretch: 2; preferred-width: 0px; vertical-alignment: center; overflow: elide; }
-                                Text { text: @tr("Serves"); color: Theme.muted; horizontal-stretch: 2; preferred-width: 0px; vertical-alignment: center; overflow: elide; }
-                                Text { text: @tr("Latency"); color: Theme.muted; width: 70px; vertical-alignment: center; }
-                                Text { text: @tr("Connection"); color: Theme.muted; width: 140px; vertical-alignment: center; }
-                            }
+                            spacing: Theme.space-m;
+                            // The icons' column.
+                            Rectangle { width: 20px; }
+                            Text { text: "PC"; color: Theme.muted; width: 140px; vertical-alignment: center; }
+                            Text { text: @tr("Model"); color: Theme.muted; horizontal-stretch: 1; preferred-width: 0px; vertical-alignment: center; }
+                            Text { text: @tr("Latency"); color: Theme.muted; width: 70px; vertical-alignment: center; }
+                            Text { text: @tr("Priority"); color: Theme.muted; width: 90px; vertical-alignment: center; }
                         }
-                        ListView {
-                            for peer in root.peers: Rectangle {
-                                height: 34px;
-                                HorizontalLayout {
-                                    padding-left: Theme.space-m;
-                                    padding-right: table.row-end;
-                                    spacing: Theme.space-m;
-                                    Cell { text: peer.local ? @tr("This PC") : peer.short; width: 110px; font-weight: peer.local ? 700 : 400; }
-                                    Cell { text: peer.hardware; horizontal-stretch: 2; preferred-width: 0px; }
-                                    Cell { text: peer.serving; horizontal-stretch: 2; preferred-width: 0px; }
-                                    Cell { text: peer.latency; width: 70px; }
-                                    Cell { text: peer.link; width: 140px; }
+                        for peer in root.peers: HorizontalLayout {
+                            height: 36px;
+                            spacing: Theme.space-m;
+                            VerticalLayout {
+                                alignment: center;
+                                Icon {
+                                    source: @image-url("icons/pc.svg");
+                                    colorize: peer.working ? Theme.ok : Theme.muted;
+                                    size: 20px;
                                 }
                             }
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: Theme.space-m;
-                    height: 150px;
-                    Card {
-                        title: @tr("Traffic");
-                        for row in root.traffic: HorizontalLayout {
-                            Text { text: row.key; color: Theme.text; horizontal-stretch: 1; }
-                            Text { text: row.value; color: Theme.text; horizontal-alignment: right; }
-                        }
-                    }
-                    Card {
-                        title: @tr("Credits");
-                        Text {
-                            text: root.credits;
-                            color: Theme.text;
-                            font-size: Theme.font-hero;
-                            font-weight: 700;
-                        }
-                        Text {
-                            text: root.credits-note;
-                            color: Theme.muted;
+                            Cell { text: peer.name; width: 140px; font-weight: peer.local ? 700 : 400; }
+                            Cell { text: peer.serving; horizontal-stretch: 1; preferred-width: 0px; }
+                            Cell { text: peer.latency; width: 70px; }
+                            if peer.priority != "": Priority {
+                                text: peer.priority;
+                                preferred: peer.preferred;
+                            }
+                            if peer.priority == "": Rectangle { width: 90px; }
                         }
                     }
                 }
                 NetworkModels {
                     models: root.models;
-                    nodes: root.nodes;
-                    segments: root.segments;
-                    votes: root.votes;
                     selected-model <=> root.selected-model;
                 }
             }
         }
     }
-}
 
+    if root.selected-model >= 0 && root.selected-model < root.models.length: ModelLayers {
+        model: root.models[root.selected-model];
+        index: root.selected-model;
+        nodes: root.nodes;
+        segments: root.segments;
+        closed => {
+            root.selected-model = -1;
+        }
+    }
+}

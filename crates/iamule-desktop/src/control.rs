@@ -157,7 +157,7 @@ pub struct Args {
     pub quit: bool,
     /// Started with the system: stay out of the way.
     pub background: bool,
-    /// The screen to open on: `home`, `network`, `models`, `downloads`, `credits`,
+    /// The screen to open on: `home`, `network`, `models`, `downloads`,
     /// `settings` or `about`.
     pub page: Option<String>,
 }
@@ -241,7 +241,8 @@ pub fn page_named(name: &str) -> Option<crate::Page> {
         "network" => Page::Network,
         // The models screen is gone: what it did with the disk is on Downloads.
         "downloads" | "models" => Page::Downloads,
-        "credits" => Page::Credits,
+        // Credits are a figure of the Network screen.
+        "credits" => Page::Network,
         "settings" => Page::Settings,
         "about" => Page::About,
         _ => return None,

@@ -26,6 +26,8 @@ pub const DOWNLOAD_FILE: &str = "iamule-ui-download.txt";
 pub const LOAN_FILE: &str = "iamule-ui-loan.txt";
 /// How long a loan lasts without questions.
 pub const LOAN_SECS: u64 = 15 * 60;
+/// Which PCs a question may reach ([`Level`]).
+pub const SCOPE_FILE: &str = "iamule-ui-scope.txt";
 /// Exists once the PCs pinned by an older app went back to Auto. It holds the model
 /// this one was pinned to while the person has not answered the notice.
 pub const UNPINNED_FILE: &str = "iamule-ui-unpinned.txt";
@@ -46,6 +48,50 @@ impl Mode {
             Self::Internet => "internet",
         }
     }
+}
+
+/// Which PCs a question, and everything derived from it, may reach; the
+/// narrowest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    /// The node on this PC and no other.
+    ThisPc,
+    /// This PC and those of its list.
+    MyPcs,
+    /// The whole network.
+    Network,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThisPc => "this_pc",
+            Self::MyPcs => "my_pcs",
+            Self::Network => "network",
+        }
+    }
+
+    /// The level named `word` ([`Level::as_str`]).
+    pub fn parse(word: &str) -> Option<Self> {
+        [Self::ThisPc, Self::MyPcs, Self::Network]
+            .into_iter()
+            .find(|level| level.as_str() == word)
+    }
+}
+
+/// The saved level: the whole network with no file, and only this PC if the file
+/// cannot be read or says something else.
+pub fn read_level(identity: &Path) -> Level {
+    match fs::read_to_string(beside(identity, SCOPE_FILE)) {
+        Ok(text) => Level::parse(text.trim()).unwrap_or(Level::ThisPc),
+        Err(e) if e.kind() == ErrorKind::NotFound => Level::Network,
+        Err(_) => Level::ThisPc,
+    }
+}
+
+pub fn write_level(identity: &Path, level: Level) -> anyhow::Result<()> {
+    write_atomic(&beside(identity, SCOPE_FILE), level.as_str())
 }
 
 /// The saved mode; anything but `internet` is the safe one.
@@ -166,6 +212,13 @@ pub fn read_loan(identity: &Path, now: u64) -> Option<Loan> {
     })
 }
 
+/// The model lent last, in force or lapsed: [`end_loan`] forgets it.
+pub fn last_lent(identity: &Path) -> Option<String> {
+    let text = fs::read_to_string(beside(identity, LOAN_FILE)).ok()?;
+    let (id, _) = text.trim().split_once(' ')?;
+    is_model_id(id).then(|| id.to_string())
+}
+
 /// Lends `id`, or renews it, for [`LOAN_SECS`] from `now`.
 pub fn lend(identity: &Path, id: &str, now: u64) -> anyhow::Result<()> {
     let text = format!("{id} {}", now.saturating_add(LOAN_SECS));
@@ -254,6 +307,24 @@ pub fn answer_unpinned(identity: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_level_is_this_pc() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("identity.key");
+        let file = dir.path().join(SCOPE_FILE);
+        assert_eq!(read_level(&identity), Level::Network);
+        for level in [Level::ThisPc, Level::MyPcs, Level::Network] {
+            write_level(&identity, level).unwrap();
+            assert_eq!(read_level(&identity), level);
+        }
+        std::fs::write(&file, "everyone").unwrap();
+        assert_eq!(read_level(&identity), Level::ThisPc);
+        // Not to be read at all: a folder where the file should be.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(read_level(&identity), Level::ThisPc);
+    }
     use std::path::PathBuf;
 
     fn read_with(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {

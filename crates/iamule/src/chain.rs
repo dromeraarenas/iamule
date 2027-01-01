@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iamule_model::{ModelConfig, PieceId};
-use iamule_net::{Holdings, PeerId, Tramo};
+use iamule_net::{Holdings, PeerId, Scope, Tramo};
 use tokio::time::Instant;
 
 use crate::choose::{apart, overlap, span};
@@ -660,6 +660,9 @@ pub struct ChainFinder {
     /// (`ModelConfig::shared_tail`): its layers read the keys of earlier ones, so
     /// a hop cannot start inside it. `None` if no layer is tied to another.
     pub tail: Option<u32>,
+    /// The only nodes it may choose among: those of the question it serves
+    /// ([`ChainFinder::within`]).
+    pub scope: Scope,
 }
 
 /// A node's layers as the finder sees them when layers `tail..layers` must run
@@ -683,12 +686,31 @@ fn expand(range: &Range<u32>, tail: u32, layers: u32) -> Range<u32> {
 }
 
 impl ChainFinder {
+    /// A copy that chooses only among the nodes `scope` allows too, for one
+    /// question: the finder shared by the questions of a model stays as it is.
+    pub fn within(&self, scope: &Scope) -> Self {
+        Self {
+            scope: self.scope.narrowed(scope),
+            ..self.clone()
+        }
+    }
+
+    /// The nodes of `table` a chain or a coordinator may be chosen among. Every
+    /// choice reads them from here.
+    fn nodes<'a>(
+        &'a self,
+        table: &'a PeerTable,
+    ) -> impl Iterator<Item = (&'a PeerId, &'a PeerEntry)> {
+        let chain = table.chain_peers();
+        chain.filter(|(peer, _)| self.scope.allows(peer))
+    }
+
     /// The chain that would run the model right now with no trunk on any of
     /// `without` (they may still serve their experts).
     pub fn find(&self, without: &HashSet<LeftOut>) -> Result<Chain, Missing> {
         let Some(tail) = self.tail else {
             return choose_chain(
-                lock(&self.peers).chain_peers(),
+                self.nodes(&lock(&self.peers)),
                 without,
                 &self.model,
                 self.layers,
@@ -700,7 +722,7 @@ impl ChainFinder {
         // and give the hops their real layers back. The cost of the tail is
         // counted as one layer: a limitation (it only matters between chains).
         let layers = self.layers;
-        let collapsed: Vec<(PeerId, PeerEntry)> = (lock(&self.peers).chain_peers())
+        let collapsed: Vec<(PeerId, PeerEntry)> = (self.nodes(&lock(&self.peers)))
             .map(|(peer, entry)| {
                 let mut entry = entry.clone();
                 if let Some(Some(holdings)) = &mut entry.holdings {
@@ -749,14 +771,14 @@ impl ChainFinder {
     /// Whether the chain it would take now runs no layer from disk.
     pub(crate) fn covered_in_memory(&self) -> bool {
         self.find(&HashSet::new()).is_ok_and(|chain| {
-            disk_layers(&chain, lock(&self.peers).chain_peers(), &self.model) == 0
+            disk_layers(&chain, self.nodes(&lock(&self.peers)), &self.model) == 0
         })
     }
 
     /// What to tell the user when `chain` runs layers from disk: answers will be
     /// slow. `None` when it runs every layer in memory.
     pub fn slow_notice(&self, chain: &Chain) -> Option<String> {
-        let n = disk_layers(chain, lock(&self.peers).chain_peers(), &self.model);
+        let n = disk_layers(chain, self.nodes(&lock(&self.peers)), &self.model);
         let (layers, run) = if n == 1 {
             ("layer", "runs")
         } else {
@@ -805,7 +827,7 @@ impl ChainFinder {
             };
             h.taking.iter().any(tramo_fills) || h.disk_taking.iter().any(disk_fills)
         };
-        lock(&self.peers).chain_peers().any(|(_, entry)| {
+        self.nodes(&lock(&self.peers)).any(|(_, entry)| {
             matches!(&entry.holdings, Some(Some(h)) if h.model == self.model && fills(h))
         })
     }
@@ -896,6 +918,7 @@ impl ChainFinder {
             dense_layers: config.leading_dense as u32,
             coordinator: Rung::builtin(id).coordinator,
             tail: config.shared_tail().map(|t| t as u32),
+            scope: Scope::Everyone,
         }
     }
 
@@ -922,6 +945,7 @@ impl ChainFinder {
             dense_layers: first_experts.min(layers),
             coordinator: Rung::builtin(id).coordinator,
             tail: id.shared_tail(),
+            scope: Scope::Everyone,
         }
     }
 
@@ -930,7 +954,7 @@ impl ChainFinder {
     /// through them (every layer at their time per layer, and their latency);
     /// then those of the fastest chain now, the fastest per layer first; then
     /// the others holding something of it, the host of the coordinator first
-    /// ([`PeerTable::serving_host`]) and then those offering more memory.
+    /// ([`PeerTable::serving_host_where`]) and then those offering more memory.
     /// Among the last two groups, the nodes with the RAM a coordinator needs
     /// go before the rest, and the host first of them: it is the one that left
     /// the room for it. Ties go to the nearest.
@@ -940,7 +964,7 @@ impl ChainFinder {
     pub(crate) fn coordinators_by_tier(&self) -> Vec<(PeerId, Tier)> {
         let (holders, host) = {
             let table = lock(&self.peers);
-            let holders: Vec<Holder> = (table.chain_peers())
+            let holders: Vec<Holder> = (self.nodes(&table))
                 .filter_map(|(peer, entry)| match &entry.holdings {
                     Some(Some(h)) if h.model == self.model && entry.holds_something() => {
                         Some(Holder {
@@ -957,7 +981,8 @@ impl ChainFinder {
                 .collect();
             // The host of the coordinator, among the nodes that serve the model,
             // this PC's own node included.
-            (holders, table.serving_host(&self.model))
+            let host = table.serving_host_where(&self.model, |peer| self.scope.allows(peer));
+            (holders, host)
         };
         // The chain only matters when nobody holds the model whole.
         let chain = match holders.iter().any(|h| h.whole) {
@@ -1023,6 +1048,7 @@ impl ChainFinder {
             dense_layers: 0,
             coordinator: 0,
             tail: None,
+            scope: Scope::Everyone,
         }
     }
 }
@@ -1465,6 +1491,7 @@ mod tests {
             dense_layers: 0,
             coordinator: 0,
             tail: None,
+            scope: Scope::Everyone,
         }
     }
 
@@ -1882,6 +1909,7 @@ mod tests {
             dense_layers: 0,
             coordinator: 0,
             tail: None,
+            scope: Scope::Everyone,
         };
         let without = HashSet::from([LeftOut::Node(full)]);
         let nodes = |chain: Chain| chain.into_iter().map(|(peer, _)| peer).collect::<Vec<_>>();
@@ -1902,6 +1930,7 @@ mod tests {
             dense_layers: 0,
             coordinator: 0,
             tail: None,
+            scope: Scope::Everyone,
         };
         let mut heard = Vec::new();
         let started = tokio::time::Instant::now();
@@ -2253,5 +2282,73 @@ mod tests {
         assert!(qwen.coordinator > 0);
         let glm = ChainFinder::of_manifest(peers, ModelId::Glm47Flash);
         assert_eq!((glm.layers, glm.experts, glm.dense_layers), (47, 64, 1));
+    }
+
+    fn chain_nodes(finder: &ChainFinder) -> Vec<PeerId> {
+        let chain = finder.find(&HashSet::new()).unwrap();
+        chain.iter().map(|(peer, _)| *peer).collect()
+    }
+
+    #[test]
+    fn a_closed_chain_takes_only_listed_nodes() {
+        let [a, b, outsider] = [(); 3].map(|_| PeerId::random());
+        let nodes = [(a, 0..2, 50), (b, 2..4, 50), (outsider, 0..4, 1)];
+        let finder = ChainFinder::over(4, &nodes);
+        assert_eq!(chain_nodes(&finder), [outsider]);
+        let closed = finder.within(&Scope::only([a, b]));
+        assert_eq!(chain_nodes(&closed), [a, b]);
+        // Nothing opens it again, and the finder it came from stays as it was.
+        assert_eq!(chain_nodes(&closed.within(&Scope::Everyone)), [a, b]);
+        assert_eq!(
+            chain_nodes(&finder.within(&Scope::except([outsider]))),
+            [a, b]
+        );
+        assert_eq!(chain_nodes(&finder), [outsider]);
+    }
+
+    #[test]
+    fn coverage_counts_only_listed_nodes() {
+        let [a, outsider] = [(); 2].map(|_| PeerId::random());
+        let finder = ChainFinder::over(4, &[(a, 0..2, 1), (outsider, 2..4, 1)]);
+        assert!(finder.covered() && finder.covered_in_memory());
+        let closed = finder.within(&Scope::only([a]));
+        assert!(!closed.covered() && !closed.covered_in_memory());
+        let missing = closed.find(&HashSet::new()).unwrap_err();
+        assert_eq!(missing.layers, [2, 3]);
+        assert_eq!(closed.coordinators(), [a]);
+    }
+
+    /// The host of the coordinator is picked among the listed, not left without
+    /// one because a bigger PC outside the list would be it.
+    #[test]
+    fn the_host_is_picked_among_listed_nodes() {
+        let finder = ChainFinder {
+            coordinator: offer_bytes(4),
+            ..ChainFinder::over(10, &[])
+        };
+        let [able, host, outsider] = [(); 3].map(|_| PeerId::random());
+        with_ram(&finder, able, vec![tramo(0..3, true, 0..0)], (5, 2), (0, 1));
+        with_ram(&finder, host, vec![tramo(0..3, true, 0..0)], (9, 1), (0, 1));
+        let big = vec![tramo(0..3, true, 0..0)];
+        with_ram(&finder, outsider, big, (20, 1), (0, 1));
+        let closed = finder.within(&Scope::only([able, host]));
+        assert_eq!(closed.coordinators(), [host, able]);
+    }
+
+    #[tokio::test]
+    async fn a_replacement_stays_in_the_list() {
+        let [first, listed, outsider] = [(); 3].map(|_| PeerId::random());
+        let nodes = [(first, 0..4, 1), (listed, 0..4, 50), (outsider, 0..4, 2)];
+        let closed = ChainFinder::over(4, &nodes).within(&Scope::only([first, listed]));
+        assert_eq!(chain_nodes(&closed), [first]);
+        let cooling = Cooling::default();
+        cooling.cool(first);
+        let mut turn = crate::remote::TurnState::avoiding(cooling);
+        let chain = turn
+            .rechoose(&closed, 1, crate::remote::Recomputed::ChainBroke)
+            .await
+            .unwrap();
+        let replaced: Vec<PeerId> = chain.iter().map(|hop| hop.peer).collect();
+        assert_eq!(replaced, [listed]);
     }
 }

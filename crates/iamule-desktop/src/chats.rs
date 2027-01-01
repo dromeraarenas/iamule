@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use iamule_control::Level;
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::tr;
@@ -120,6 +121,9 @@ pub struct Asking {
     pub system: String,
     pub answer: String,
     pub writer: String,
+    /// As in [`Queued::level`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<Level>,
 }
 
 /// A question waiting for its turn to be asked.
@@ -135,6 +139,9 @@ pub struct Queued {
     pub system: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// Who could receive the questions when it was written: it never goes further.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<Level>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

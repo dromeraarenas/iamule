@@ -17,16 +17,29 @@ use crate::i18n::tr;
 use crate::library::Library;
 use crate::markdown::{self, Block};
 use crate::media::THUMB_SIDE;
-use crate::session::{ChatSession, said_again};
+use crate::scope::{self, Choice, OwnPeer, OwnPeers};
+use crate::session::{ChatSession, Wait, said_again};
 use crate::status::Status;
-use crate::view::{self, BusyKind, DownloadQuestion, SegmentKind, StateKind, TransferKind};
-use crate::{
-    ActivityRow, AgentRow, AppWindow, BlockKind, ChatBlock, ChatMessageRow, ChatModelState,
-    ChatRow, DiskRow, FileRow, KeyValue, ModelChoice, ModelRow, NodeRow, PeerRow, QueuedRow,
-    SegmentRow, TransferRow, VoteRow,
+use crate::view::{
+    self, BusyKind, DownloadQuestion, LineState, SegmentKind, StateKind, TransferKind,
 };
+use crate::{
+    ActivityRow, AgentRow, AllowedFolder, AppWindow, BlockKind, ChatBlock, ChatMessageRow,
+    ChatModelState, ChatRow, DiskRow, FileRow, ModelChoice, ModelRow, NodeRow, OwnGroup, OwnPc,
+    OwnPcs, PeerRow, QueuedRow, SegmentRow, TransferRow,
+};
+use iamule_control::visible;
 
-/// What the window says when the API does not give a status.
+/// A stopped download that no row of the list carries.
+fn error_row(row: view::TransferRow) -> TransferRow {
+    TransferRow {
+        title: row.title.into(),
+        reason: row.reason.into(),
+        hint: row.hint.into(),
+        resume: row.resume.into(),
+    }
+}
+
 /// What a page says while the node starts. The pages compare their `data-state` with the same text.
 pub fn starting() -> String {
     tr("Starting…")
@@ -106,10 +119,17 @@ fn chat_blocks(content: &str) -> Vec<ChatBlock> {
         .collect()
 }
 
+/// The question the open chat would send next.
+pub struct Draft<'a> {
+    /// The model the chat is fixed to; `None` is Auto.
+    pub fixed: Option<&'a str>,
+    /// Whether it carries pictures.
+    pub pictured: bool,
+}
+
 /// The models the window reads, kept to update them in place.
 pub struct Models {
     peers: Rc<VecModel<PeerRow>>,
-    traffic: Rc<VecModel<KeyValue>>,
     models: Rc<VecModel<ModelRow>>,
     on_disk: Rc<VecModel<DiskRow>>,
     /// The last catalogue the API gave: the Downloads screen lists its models too.
@@ -121,14 +141,25 @@ pub struct Models {
     chat_model: RefCell<Option<String>>,
     /// The closed selector's row without progress (its id is `auto` for a chat on Auto).
     chat_current: RefCell<view::ChatModelOption>,
+    /// The line and the bar of the model the chat waits for while this PC loads it.
+    loading: RefCell<Option<(String, f32)>>,
+    /// The last model this PC loaded for the wait now showing: what follows until the
+    /// first word is the end of that load, not another one.
+    loaded: RefCell<Option<String>>,
+    /// The person's own PCs as last listed: they name the rows of the Network screen.
+    own: RefCell<Vec<OwnPeer>>,
+    /// What the open chat's question waits for.
+    wait: RefCell<Option<Wait>>,
+    /// The id of the model this PC gets ready while another answers.
+    preparing: RefCell<Option<String>>,
     nodes: Rc<VecModel<NodeRow>>,
     segments: Rc<VecModel<SegmentRow>>,
-    votes: Rc<VecModel<VoteRow>>,
     transfers: Rc<VecModel<TransferRow>>,
-    sent: Rc<VecModel<KeyValue>>,
-    credits: Rc<VecModel<KeyValue>>,
     agents: Rc<VecModel<AgentRow>>,
     activity: Rc<VecModel<ActivityRow>>,
+    folders: Rc<VecModel<AllowedFolder>>,
+    own_groups: Rc<VecModel<OwnGroup>>,
+    own_pcs: Rc<VecModel<OwnPc>>,
     model_options: Rc<VecModel<SharedString>>,
     chats: Rc<VecModel<ChatRow>>,
     chat_queue: Rc<VecModel<QueuedRow>>,
@@ -150,17 +181,7 @@ pub struct Models {
     /// What is typed in the selector's search, and the rows it leaves.
     chat_model_query: RefCell<String>,
     chat_model_rows: Rc<VecModel<ModelChoice>>,
-    node_summary: Rc<VecModel<KeyValue>>,
     api_http: &'static str,
-}
-
-fn key_values(rows: Vec<(String, String)>) -> Vec<KeyValue> {
-    rows.into_iter()
-        .map(|(key, value)| KeyValue {
-            key: key.into(),
-            value: value.into(),
-        })
-        .collect()
 }
 
 /// Why the last order or download failed, on Downloads and on the chat; empty for none.
@@ -178,6 +199,7 @@ fn model_choice(index: i32, option: &view::ChatModelOption) -> ModelChoice {
         sub: option.sub.as_str().into(),
         help: option.help.as_str().into(),
         outcome: option.outcome.as_str().into(),
+        note: option.note.as_str().into(),
         bar: match option.usable {
             None => 0,
             Some(true) => 1,
@@ -212,15 +234,6 @@ fn busy_kind(kind: BusyKind) -> i32 {
     }
 }
 
-fn transfer_kind(kind: TransferKind) -> i32 {
-    match kind {
-        TransferKind::Active => 0,
-        TransferKind::Queued => 1,
-        TransferKind::Done => 2,
-        TransferKind::Stopped => 3,
-    }
-}
-
 fn segment_kind(kind: SegmentKind) -> i32 {
     match kind {
         SegmentKind::Serving => 0,
@@ -234,22 +247,26 @@ impl Models {
     pub fn attach(window: &AppWindow, api_http: &'static str) -> Self {
         let me = Self {
             peers: Rc::default(),
-            traffic: Rc::default(),
             models: Rc::default(),
             on_disk: Rc::default(),
             transfer_rows: RefCell::default(),
             chat_model: RefCell::default(),
             chat_current: RefCell::default(),
+            loading: RefCell::default(),
+            loaded: RefCell::default(),
+            own: RefCell::default(),
+            wait: RefCell::default(),
+            preparing: RefCell::default(),
             library: RefCell::default(),
             duty: RefCell::default(),
             nodes: Rc::default(),
             segments: Rc::default(),
-            votes: Rc::default(),
             transfers: Rc::default(),
-            sent: Rc::default(),
-            credits: Rc::default(),
             agents: Rc::default(),
             activity: Rc::default(),
+            folders: Rc::default(),
+            own_groups: Rc::default(),
+            own_pcs: Rc::default(),
             model_options: Rc::default(),
             chats: Rc::default(),
             chat_queue: Rc::default(),
@@ -262,21 +279,20 @@ impl Models {
             chat_options: RefCell::default(),
             chat_model_query: RefCell::default(),
             chat_model_rows: Rc::default(),
-            node_summary: Rc::default(),
             api_http,
         };
         window.set_peers(ModelRc::from(me.peers.clone()));
-        window.set_traffic(ModelRc::from(me.traffic.clone()));
         window.set_models(ModelRc::from(me.models.clone()));
         window.set_on_disk(ModelRc::from(me.on_disk.clone()));
         window.set_model_nodes(ModelRc::from(me.nodes.clone()));
         window.set_model_segments(ModelRc::from(me.segments.clone()));
-        window.set_votes(ModelRc::from(me.votes.clone()));
         window.set_transfers(ModelRc::from(me.transfers.clone()));
-        window.set_sent(ModelRc::from(me.sent.clone()));
-        window.set_credit_rows(ModelRc::from(me.credits.clone()));
         window.set_agents(ModelRc::from(me.agents.clone()));
         window.set_agent_activity(ModelRc::from(me.activity.clone()));
+        window.set_agent_folders(ModelRc::from(me.folders.clone()));
+        let pcs = window.global::<OwnPcs>();
+        pcs.set_groups(ModelRc::from(me.own_groups.clone()));
+        pcs.set_rows(ModelRc::from(me.own_pcs.clone()));
         window.set_agent_model_options(ModelRc::from(me.model_options.clone()));
         window.set_chats(ModelRc::from(me.chats.clone()));
         window.set_chat_queue(ModelRc::from(me.chat_queue.clone()));
@@ -284,13 +300,12 @@ impl Models {
         window.set_chat_attached(ModelRc::from(me.chat_attached.clone()));
         window.set_chat_model_options(ModelRc::from(me.chat_model_options.clone()));
         window.set_chat_model_rows(ModelRc::from(me.chat_model_rows.clone()));
-        window.set_node_summary(ModelRc::from(me.node_summary.clone()));
         me
     }
 
     /// Shows a fresh status.
     pub fn apply(&self, window: &AppWindow, status: &Status) {
-        let network = view::network_view(status);
+        let network = view::network_view(status, &self.own.borrow());
         sync_model(
             &self.peers,
             network
@@ -298,19 +313,18 @@ impl Models {
                 .into_iter()
                 .map(|row| PeerRow {
                     peer: row.peer.into(),
-                    short: row.short.into(),
+                    name: row.name.into(),
                     local: row.local,
-                    hardware: row.hardware.into(),
+                    working: row.working,
                     serving: row.serving.into(),
                     latency: row.latency.into(),
-                    link: row.link.into(),
+                    priority: row.priority.into(),
+                    preferred: row.preferred,
                 })
                 .collect(),
         );
-        sync_model(&self.traffic, key_values(network.traffic));
         window.set_network_summary(network.summary.into());
         window.set_credits(network.credits.into());
-        window.set_credits_note(network.credits_note.into());
 
         let models = view::models_view(status);
         let (mut rows, mut nodes, mut segments) = (Vec::new(), Vec::new(), Vec::new());
@@ -319,7 +333,7 @@ impl Models {
             rows.push(ModelRow {
                 name: model.name.clone().into(),
                 id: model.id.clone().into(),
-                nodes: model.nodes as i32,
+                spread: model.spread.clone().into(),
                 covered: model.covered.clone().into(),
                 fraction: model.fraction,
                 state: model.state.clone().into(),
@@ -351,21 +365,6 @@ impl Models {
         sync_model(&self.models, rows);
         sync_model(&self.nodes, nodes);
         sync_model(&self.segments, segments);
-        sync_model(
-            &self.votes,
-            models
-                .votes
-                .into_iter()
-                .map(|vote| VoteRow {
-                    short: vote.short.into(),
-                    local: vote.local,
-                    offer: vote.offer.into(),
-                    model: vote.model.into(),
-                    accepts: vote.accepts.into(),
-                })
-                .collect(),
-        );
-        sync_model(&self.credits, key_values(view::credits_view(status)));
         window.set_folder_hint(view::needs_folder_hint(status));
         window.set_review_notice(view::review_text(status).into());
         window.set_data_state(SharedString::new());
@@ -376,7 +375,7 @@ impl Models {
     pub fn show_library(&self, window: &AppWindow, library: Option<&Library>) {
         window.set_catalogue_fresh(library.is_some());
         let Some(library) = library else { return };
-        self.show_disk(window, library);
+        self.show_models(window, library);
         // A failed download says so until the next one starts (from here or the web
         // panel); an order's own notice (set by the caller) stays while the last
         // download did not fail.
@@ -397,27 +396,45 @@ impl Models {
         }
         *self.duty.borrow_mut() = duty.clone();
         if let Some(library) = self.library.borrow().as_ref() {
-            self.show_disk(window, library);
+            self.show_models(window, library);
         }
     }
 
-    fn show_disk(&self, window: &AppWindow, library: &Library) {
-        let view = view::disk_view(library, &self.duty.borrow());
+    /// The one list of models: what is on disk and what is coming, one row each.
+    fn show_models(&self, window: &AppWindow, library: &Library) {
+        let duty = self.duty.borrow();
+        let downloads = self.transfer_rows.borrow();
+        let transfers = downloads
+            .as_ref()
+            .map(|downloads| view::transfers_view(downloads, Some(library)))
+            .unwrap_or_default();
+        let (lines, errors) = view::model_list(library, &transfers, &duty);
         sync_model(
             &self.on_disk,
-            view.rows
+            lines
                 .into_iter()
-                .map(|row| DiskRow {
-                    id: row.id.into(),
-                    name: row.name.into(),
-                    size: row.size.into(),
-                    note: row.note.into(),
-                    can_delete: row.can_delete,
-                    can_pin: row.can_pin,
+                .map(|line| DiskRow {
+                    id: line.id.into(),
+                    name: line.name.into(),
+                    size: line.size.into(),
+                    note: line.note.into(),
+                    state: match line.state {
+                        LineState::Here => 0,
+                        LineState::Downloading => 1,
+                        LineState::Missing => 2,
+                    },
+                    fraction: line.fraction,
+                    can_delete: line.can_delete,
+                    can_pin: line.can_pin,
+                    can_get: line.can_get,
+                    reason: line.reason.into(),
+                    hint: line.hint.into(),
+                    resume: line.resume.into(),
                 })
                 .collect(),
         );
-        window.set_on_disk_total(view.total.into());
+        sync_model(&self.transfers, errors.into_iter().map(error_row).collect());
+        window.set_on_disk_total(view::disk_view(library, &duty).total.into());
     }
 
     /// Shows every transfer of the node and of the API. Without an answer (the API is
@@ -426,41 +443,31 @@ impl Models {
     pub fn show_downloads(&self, window: &AppWindow, downloads: Option<Downloads>) {
         *self.transfer_rows.borrow_mut() = downloads;
         self.show_chat_progress(window, self.library.borrow().as_ref());
+        let library = self.library.borrow();
+        if let Some(library) = library.as_ref() {
+            self.show_models(window, library);
+        }
         let transfers = self.transfer_rows.borrow();
         let Some(downloads) = transfers.as_ref() else {
-            sync_model(&self.transfers, Vec::new());
-            sync_model(&self.sent, Vec::new());
+            if library.is_none() {
+                sync_model(&self.transfers, Vec::new());
+            }
             window.set_downloads_banner(SharedString::new());
             window.set_downloads_banner_warn(false);
-            window.set_sent_total(SharedString::new());
             window.set_downloads_active(false);
             return;
         };
-        let library = self.library.borrow();
         let view = view::transfers_view(downloads, library.as_ref());
-        sync_model(
-            &self.transfers,
-            view.rows
+        if library.is_none() {
+            // No catalogue to make the list with: a stop is still said.
+            let stopped = view
+                .rows
                 .into_iter()
-                .map(|row| TransferRow {
-                    title: row.title.into(),
-                    purpose: row.purpose.into(),
-                    origin: row.origin.into(),
-                    progress: row.progress.into(),
-                    fraction: row.fraction,
-                    state: row.state.into(),
-                    kind: transfer_kind(row.kind),
-                    reason: row.reason.into(),
-                    hint: row.hint.into(),
-                    peers: row.peers.into(),
-                    resume: row.resume.into(),
-                })
-                .collect(),
-        );
-        sync_model(&self.sent, key_values(view.sent));
+                .filter(|row| row.kind == TransferKind::Stopped);
+            sync_model(&self.transfers, stopped.map(error_row).collect());
+        }
         window.set_downloads_banner(view.banner.into());
         window.set_downloads_banner_warn(view.banner_warn);
-        window.set_sent_total(view.sent_total.into());
         window.set_downloads_active(view.active);
     }
 
@@ -529,6 +536,20 @@ impl Models {
             options.into_iter().map(SharedString::from).collect(),
         );
         window.set_agent_model_index(index);
+        let brake = agent.and_then(|agent| agent.brake);
+        window.set_agent_brake(brake.unwrap_or(false));
+        window.set_agent_brake_known(brake.is_some());
+        sync_model(
+            &self.folders,
+            agent
+                .map_or(&[][..], |agent| agent.folders.as_slice())
+                .iter()
+                .map(|path| AllowedFolder {
+                    path: path.as_str().into(),
+                    shown: visible(path).into(),
+                })
+                .collect(),
+        );
         let key = agent.map_or("", |agent| agent.key.as_str());
         let base_url = agent_config::base_url(self.api_http);
         let kind = ConfigKind::of_index(window.get_config_kind());
@@ -555,6 +576,13 @@ impl Models {
         self.show_chat_model_rows(self.library.borrow().as_ref());
     }
 
+    /// Draws under the chat the load it waits for, or takes it away.
+    pub fn show_loading(&self, window: &AppWindow, loading: Option<(String, f32)>) {
+        if self.loading.replace(loading.clone()) != loading {
+            self.show_chat_progress(window, self.library.borrow().as_ref());
+        }
+    }
+
     /// The downloads as the chat shows them: in the closed selector, in the rows of the
     /// list and under it. Read again on every poll.
     fn show_chat_progress(&self, window: &AppWindow, library: Option<&Library>) {
@@ -562,9 +590,18 @@ impl Models {
         let chat_model = self.chat_model.borrow();
         let current = self.chat_current.borrow();
         let auto = current.id == "auto";
-        let shown = view::downloading_id(library, transfers.as_ref(), chat_model.as_deref(), auto);
-        let progress =
-            (shown.as_deref()).and_then(|id| view::chat_progress(library, transfers.as_ref(), id));
+        let shown = view::downloading_id(
+            library,
+            transfers.as_ref(),
+            chat_model.as_deref(),
+            auto,
+            self.preparing.borrow().as_deref(),
+        );
+        // With the node down and no list of transfers, the catalogue is old.
+        let stale = transfers.is_none() && self.duty.borrow().down.is_some();
+        let progress = (shown.as_deref())
+            .filter(|_| !stale)
+            .and_then(|id| view::chat_progress(library, transfers.as_ref(), id));
         let state = window.global::<ChatModelState>();
         let mut choice = model_choice(state.get_current().index, &current);
         if let (Some(id), Some((_, fraction))) = (shown.as_deref(), &progress) {
@@ -581,7 +618,54 @@ impl Models {
             }
         }
         state.set_current(choice);
-        let (line, fraction) = progress.unwrap_or_default();
+        // The bar over the box: a download says more than the load after it, and that
+        // more than a wait that gives no figures.
+        let (loading, wait) = (self.loading.borrow(), self.wait.borrow());
+        let preparing = wait.as_ref().filter(|wait| wait.bar).map(|wait| {
+            (wait.percent).map_or(view::UNKNOWN_FRACTION, |percent| f32::from(percent) / 100.0)
+        });
+        let mut loaded = self.loaded.borrow_mut();
+        match (wait.as_ref(), loading.as_ref()) {
+            (None, _) => *loaded = None,
+            (_, Some((model, _))) => *loaded = Some(model.clone()),
+            _ => {}
+        }
+        // Nothing heard yet of the question, or the parts that answer it are loading.
+        let ending = (wait.as_ref())
+            .is_some_and(|wait| wait.bar || (!wait.covers && wait.text == tr("Thinking…")));
+        // A download says more than the load after it, and that more than what the PC
+        // that answers says of its own: (label, fraction, what it is about, whether a download).
+        let bar = match progress {
+            Some((_, fraction)) => Some((
+                tr("Downloading model"),
+                fraction,
+                shown.clone().unwrap_or_default(),
+                true,
+            )),
+            None => match loading.as_ref() {
+                Some((model, fraction)) => {
+                    Some((tr("Loading model"), *fraction, model.clone(), false))
+                }
+                None => match loaded.as_ref().filter(|_| ending) {
+                    Some(model) => Some((tr("Loading model"), view::FULL, model.clone(), false)),
+                    None => preparing
+                        .map(|fraction| (tr("Loading model"), fraction, String::new(), false)),
+                },
+            },
+        };
+        // The bar stands for the text of the wait only when the wait is that load.
+        // "Thinking…" says nothing a load's own bar does not.
+        let thinking = tr("Thinking…");
+        let own = |wait: &Wait| {
+            (bar.as_ref())
+                .is_some_and(|(_, _, _, download)| wait.bar || (!download && wait.text == thinking))
+        };
+        let said = (wait.as_ref()).filter(|wait| !own(wait));
+        state.set_waiting(said.map_or_else(SharedString::new, |wait| (&wait.text).into()));
+        state.set_waiting_covers(wait.as_ref().is_some_and(|wait| wait.covers));
+        let (line, fraction, about, download) = bar.unwrap_or_default();
+        state.set_progress_of(about.into());
+        state.set_downloading(download);
         let failed = library.is_some_and(|l| {
             l.download.error.is_some() && l.download.id.as_deref() == chat_model.as_deref()
         });
@@ -594,6 +678,89 @@ impl Models {
         state.set_progress(line.into());
         state.set_fraction(fraction);
         self.show_chat_model_rows(library);
+    }
+
+    /// Shows who receives the questions and whether those PCs may not answer the
+    /// `draft` one.
+    pub fn show_level(
+        &self,
+        window: &AppWindow,
+        choice: &Choice,
+        status: Option<&Status>,
+        library: Option<&Library>,
+        duty: &view::Duty,
+        draft: Draft<'_>,
+    ) {
+        let Draft { fixed, pictured } = draft;
+        let shown = choice.shown();
+        let settings = window.global::<OwnPcs>();
+        settings.set_level_known(shown.is_some());
+        settings.set_level_index(shown.map_or(-1, scope::index_of));
+        settings.set_level_notice(choice.notice().into());
+        let state = window.global::<ChatModelState>();
+        state.set_level_notice(choice.notice().into());
+        let own = status.and_then(|status| status.own_scope.as_ref());
+        let warning = own.zip(shown).map(|(own, level)| {
+            let loads_here = view::chat_model_of(fixed, status).is_some_and(|id| {
+                view::chat_model_step(library, duty, id) == view::ChatModelStep::Lend
+                    || (duty.loading && duty.serves(id))
+            });
+            let model = fixed.map(|id| (id, view::name_of(library, id)));
+            scope::warning(own, level, model, loads_here, pictured)
+        });
+        state.set_level_warning(warning.unwrap_or_default().into());
+    }
+
+    /// Shows the person's groups of PCs; `None` from an API that has none.
+    pub fn show_own_pcs(&self, window: &AppWindow, listed: Option<&OwnPeers>) {
+        // A reading that failed, or a node that is stopped: the last list stands, but
+        // nobody is known to be connected.
+        let Some(listed) = listed else {
+            for (at, pc) in self.own_pcs.iter().enumerate() {
+                if pc.connected {
+                    let connected = false;
+                    self.own_pcs.set_row_data(at, OwnPc { connected, ..pc });
+                }
+            }
+            return;
+        };
+        *self.own.borrow_mut() = listed.computers();
+        let pcs = window.global::<OwnPcs>();
+        // The first group starts unfolded; from then on it is as the person leaves it.
+        if !pcs.get_known()
+            && let Some(first) = listed.groups.first()
+        {
+            pcs.set_open(first.id.to_string().into());
+        }
+        pcs.set_known(true);
+        pcs.set_any_on(!listed.none_on());
+        pcs.set_code(listed.me.as_deref().unwrap_or_default().into());
+        // The PCs before their groups: a group that appears finds its own already there.
+        sync_model(
+            &self.own_pcs,
+            (listed.groups.iter())
+                .flat_map(|group| group.peers.iter().map(move |pc| (group.id, pc)))
+                .map(|(group, pc)| OwnPc {
+                    group: group.to_string().into(),
+                    id: pc.id.as_str().into(),
+                    name: pc.shown().into(),
+                    code: view::short_peer(&pc.id).into(),
+                    connected: pc.connected,
+                    unlisted: pc.unlisted,
+                })
+                .collect(),
+        );
+        sync_model(
+            &self.own_groups,
+            (listed.groups.iter())
+                .map(|group| OwnGroup {
+                    id: group.id.to_string().into(),
+                    name: group.name.as_str().into(),
+                    on: group.on,
+                    count: group.peers.len() as i32,
+                })
+                .collect(),
+        );
     }
 
     /// The question before getting a model that is not on this PC, or none.
@@ -649,6 +816,9 @@ impl Models {
             self.chat_queue.set_vec(Vec::new());
             self.chat_attached.set_vec(Vec::new());
             self.chat_blocks.borrow_mut().clear();
+            // The load the other one waited for: the next look says if this one does too.
+            self.loading.replace(None);
+            self.loaded.replace(None);
         }
         let chats = session.chats();
         let saved = chats.iter().any(|chat| chat.id == open.id);
@@ -664,6 +834,7 @@ impl Models {
                 .zip(chats)
                 .map(|(row, chat)| ChatRow {
                     mark: view::mark_text(session.mark(chat.id)).into(),
+                    state: view::mark_state(session.mark(chat.id)),
                     id: row.id.into(),
                     title: row.title.into(),
                     when: row.when.into(),
@@ -742,7 +913,11 @@ impl Models {
         window.set_chat_transcript(transcript.into());
         window.set_chat_busy(session.busy());
         window.set_chat_notice(session.notice().into());
-        window.set_chat_action(session.action().into());
+        let wait = session.wait();
+        if *self.wait.borrow() != wait {
+            *self.wait.borrow_mut() = wait;
+            self.show_chat_progress(window, self.library.borrow().as_ref());
+        }
         sync_model(
             &self.chat_queue,
             (session.queued())
@@ -778,7 +953,7 @@ impl Models {
         let state = window.global::<ChatModelState>();
         state.set_current(model_choice(index as i32, &current));
         *self.chat_current.borrow_mut() = current;
-        state.set_uses(view::chat_uses(library, duty, status, fixed).into());
+        state.set_down(view::down_text(duty).unwrap_or_default().into());
         let chat_model = view::chat_model_of(fixed, status);
         let missing = chat_model.map(|id| view::missing_layers(library, id));
         state.set_missing(missing.unwrap_or_default().into());
@@ -799,16 +974,8 @@ impl Models {
         };
         state.set_privacy(privacy.into());
         *self.chat_model.borrow_mut() = chat_model.map(str::to_string);
+        *self.preparing.borrow_mut() = view::preparing_id(library, status).map(str::to_string);
         self.show_chat_progress(window, library);
-        window.set_chat_model_label(
-            view::model_label(
-                fixed,
-                view::chat_model_of(None, status),
-                session.answering(),
-            )
-            .into(),
-        );
-        window.set_chat_context(view::context_text(open.usage.as_ref()).into());
     }
 
     /// The blocks of the message at `at`: only the model's are Markdown.
@@ -862,9 +1029,24 @@ impl Models {
         Some(image)
     }
 
-    /// Shows the summary of the node in the foot of the home column.
-    pub fn show_summary(&self, status: Option<&Status>) {
-        sync_model(&self.node_summary, key_values(view::node_summary(status)));
+    /// Shows the graphics card (Settings) and the network version (About).
+    pub fn show_summary(&self, window: &AppWindow, status: Option<&Status>) {
+        window.set_gpu_name(view::gpu_text(status).into());
+        window.set_network_version(view::network_version(status).into());
+    }
+
+    /// Draws the computers over the chat and in the foot of the home column, and the
+    /// credits beside them.
+    pub fn show_computers(&self, window: &AppWindow, status: Option<&Status>) {
+        let chat_model = self.chat_model.borrow();
+        let (at_work, total) = view::computers(status, chat_model.as_deref());
+        let state = window.global::<ChatModelState>();
+        state.set_computers(ModelRc::from(Rc::new(VecModel::from(at_work))));
+        state.set_computer_count(i32::try_from(total).unwrap_or(i32::MAX));
+        let credits = status.and_then(|status| status.credits.value);
+        state.set_credits(credits.map_or_else(SharedString::new, |value| {
+            crate::i18n::decimal(value as f64, 0).into()
+        }));
     }
 
     /// Shows what the API gave: a status is applied; without one the last good rows stay

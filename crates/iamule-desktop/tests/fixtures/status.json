@@ -337,6 +337,7 @@
       }
     ]
   },
+  "preparing": null,
   "reviewing": null,
   "versions": {
     "app": "0.12.0",

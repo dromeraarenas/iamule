@@ -1,9 +1,11 @@
-import { Button, ScrollView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { KeyValue } from "simple.slint";
-import { AgentRow, ActivityRow, AgentDetail, NamingDialog, Confirm } from "agents.slint";
-import { ChatPanel, ChatMessageRow, ModelChoice, QueuedRow, FileRow, IconButton } from "chat.slint";
+import { Icon } from "icon.slint";
+import { AgentRow, ActivityRow, AllowedFolder, AgentDetail, NamingDialog, Confirm, Toggle } from "agents.slint";
+import { ChatPanel, ChatMessageRow, ModelChoice, QueuedRow, FileRow, IconButton, ChatModelState } from "chat.slint";
 import { FolderHint } from "folder_hint.slint";
+import { Hint } from "sidebar.slint";
+import { OwnPcs } from "settings.slint";
 
 // One entry of the chats list. `id` is what a click selects.
 export struct ChatRow {
@@ -12,63 +14,89 @@ export struct ChatRow {
     when: string,
     // "writing", "waiting" or "new answer"; empty for none.
     mark: string,
+    // The same, to draw it: 0 none, 1 writing, 2 waiting, 3 new answer.
+    state: int,
 }
 
-// A switch the code drives: it only paints `on`, and says when the person moves it.
-// What happens then (confirming, restarting the node) is decided outside.
-export component Toggle inherits Rectangle {
-    in property <bool> on;
-    in property <bool> enabled: true;
-    in property <string> label;
-    in property <bool> show-label: true;
-    callback toggled(bool);
-    height: 32px;
-    accessible-role: switch;
-    accessible-checkable: true;
-    accessible-checked: root.on;
-    accessible-enabled: root.enabled;
-    accessible-label: root.label;
-    accessible-action-default => {
-        if (root.enabled) {
-            root.toggled(!root.on);
+// Three dots that pulse in turn: an answer is being written. Its animation runs
+// only while it is on screen.
+component Dots inherits HorizontalLayout {
+    property <float> phase: mod(animation-tick(), 1200ms) / 1200ms;
+    spacing: Theme.space-xs;
+    alignment: center;
+    for i in 3: VerticalLayout {
+        alignment: center;
+        Rectangle {
+            width: 5px;
+            height: 5px;
+            border-radius: self.height / 2;
+            background: Theme.accent;
+            opacity: 0.35 + 0.65 * max(0, sin(360deg * root.phase - 60deg * i));
         }
     }
+}
+
+// A number with its icon; its name shows under the pointer and pressing it opens
+// its screen.
+component Figure inherits Rectangle {
+    in property <image> icon;
+    in property <string> value;
+    in property <string> label;
+    callback pressed();
+    height: 22px;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-value: root.value;
+    accessible-action-default => {
+        root.pressed();
+    }
+    focus := FocusScope {
+        width: 0px;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.pressed();
+                return accept;
+            }
+            reject
+        }
+    }
+    if focus.has-focus: Rectangle {
+        border-width: 1px;
+        border-color: Theme.accent;
+        border-radius: Theme.radius-s;
+    }
     HorizontalLayout {
-        spacing: (root.show-label && root.label != "") ? Theme.space-s : 0px;
-        Rectangle {
-            width: 38px;
-            height: 20px;
-            y: (parent.height - self.height) / 2;
-            border-radius: Theme.radius-l;
-            background: root.on ? Theme.accent : Theme.border;
-            opacity: root.enabled ? 1 : 0.5;
-            Rectangle {
-                x: root.on ? parent.width - self.width - 2px : 2px;
-                y: 2px;
-                width: 16px;
-                height: 16px;
-                border-radius: Theme.radius-m;
-                background: white;
+        spacing: Theme.space-xs;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                colorize: Theme.muted;
+                size: 18px;
             }
         }
-        if root.show-label && root.label != "": Text {
-            text: root.label;
-            color: root.enabled ? Theme.text : Theme.muted;
+        Text {
+            text: root.value;
+            color: Theme.muted;
             vertical-alignment: center;
-            horizontal-stretch: 1;
             accessible-role: none;
         }
     }
-    TouchArea {
-        enabled: root.enabled;
+    touch := TouchArea {
+        mouse-cursor: pointer;
         clicked => {
-            root.toggled(!root.on);
+            root.pressed();
         }
+    }
+    if touch.has-hover: Hint {
+        x: 0px;
+        y: -self.height - Theme.space-xs;
+        text: root.label;
     }
 }
 
-// The home screen: the chats and the connected agents in a column, with the node's
-// summary and the internet switch below; the open chat, or the selected agent, in the middle.
+// The home screen: the chats and the connected agents in a column, with the internet
+// switch, the computers and the credits below; the open chat, or the selected agent, in the middle.
 export component HomePage inherits Rectangle {
     in property <string> data-state;
     // The chats.
@@ -78,7 +106,6 @@ export component HomePage inherits Rectangle {
     in property <string> chat-transcript;
     in property <bool> chat-busy;
     in property <string> chat-notice;
-    in property <string> chat-action;
     in property <[QueuedRow]> chat-queue;
     in property <bool> chat-paused;
     callback chat-continue();
@@ -100,14 +127,20 @@ export component HomePage inherits Rectangle {
     in property <[ModelChoice]> chat-model-rows;
     callback chat-model-query(string);
     in-out property <int> chat-model-index;
-    in property <string> chat-model-label;
-    in property <string> chat-context;
+    // What this PC serves because the person wished it, and whether it can be taken back.
+    in property <string> duty-line;
+    in property <bool> duty-pinned;
+    in property <bool> duty-enabled;
+    callback back-to-auto();
+    callback see-network();
+    callback start-node();
+    callback see-credits();
     callback chat-new();
     callback chat-selected(string);
     callback chat-delete(string);
     // The chat whose deletion waits for the person, and its title. Held here, over the
     // list too, so choosing another chat cannot change which one is deleted.
-    property <string> deleting-id;
+    in-out property <string> deleting-id;
     property <string> deleting-title;
     callback chat-send(string);
     callback chat-stop();
@@ -126,6 +159,11 @@ export component HomePage inherits Rectangle {
     in property <string> config-text;
     in property <string> opencode-path;
     in property <string> agents-notice;
+    in property <bool> agent-brake;
+    in property <bool> agent-brake-known;
+    in property <[AllowedFolder]> agent-folders;
+    callback agent-brake-chosen(string, bool);
+    callback agent-folder-removed(string, string);
     callback agent-selected(string);
     callback agent-create(string);
     callback agent-model-chosen(string, string);
@@ -137,15 +175,21 @@ export component HomePage inherits Rectangle {
     // The node.
     in property <bool> internet;
     in property <bool> internet-enabled: true;
-    in property <[KeyValue]> node-summary;
-    in property <string> connection;
     in property <bool> folder-hint;
     in property <bool> folder-picker-enabled: true;
     callback internet-toggled(bool);
+    // The line of a limit on who receives the questions was pressed.
+    callback see-level();
     callback pick-models-folder();
 
     // The naming dialog: a property of the page, so a poll never closes it.
-    property <bool> naming;
+    in-out property <bool> naming;
+    // Bound to the window, which needs to know of these dialogs; a new page starts
+    // with none open.
+    init => {
+        root.deleting-id = "";
+        root.naming = false;
+    }
     property <string> typed-name;
     // The id of the agent being renamed; empty when the dialog adds one.
     property <string> renaming;
@@ -162,7 +206,7 @@ export component HomePage inherits Rectangle {
     HorizontalLayout {
         // The column.
         Rectangle {
-            width: 280px;
+            width: 250px;
             background: Theme.surface;
             VerticalLayout {
                 padding: Theme.space-m;
@@ -174,6 +218,8 @@ export component HomePage inherits Rectangle {
                     }
                 }
                 HorizontalLayout {
+                    // Over the list, so that the hint of its button is not covered.
+                    z: 1;
                     spacing: Theme.space-s;
                     Text {
                         text: "Chats";
@@ -182,9 +228,12 @@ export component HomePage inherits Rectangle {
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
-                    Button {
-                        text: @tr("+ New chat");
-                        clicked => {
+                    IconButton {
+                        label: @tr("New chat");
+                        tabbable: true;
+                        icon: @image-url("icons/plus.svg");
+                        hint-below: true;
+                        pressed => {
                             root.selected-agent = "";
                             root.chat-new();
                         }
@@ -198,7 +247,7 @@ export component HomePage inherits Rectangle {
                         spacing: Theme.space-xs;
                         alignment: start;
                         for row in root.chats: Rectangle {
-                            height: 44px;
+                            height: 36px;
                             border-radius: Theme.radius-m;
                             property <bool> open: root.selected-agent == "" && root.selected-chat == row.id;
                             background: open ? Theme.hover : transparent;
@@ -206,6 +255,7 @@ export component HomePage inherits Rectangle {
                             border-color: Theme.accent;
                             accessible-role: button;
                             accessible-label: row.title;
+                            accessible-description: row.mark == "" ? row.when : row.when + " · " + row.mark;
                             accessible-action-default => {
                                 root.selected-agent = "";
                                 root.selected-chat = row.id;
@@ -218,21 +268,36 @@ export component HomePage inherits Rectangle {
                                     root.chat-selected(row.id);
                                 }
                             }
-                            VerticalLayout {
+                            HorizontalLayout {
                                 padding-left: Theme.space-s;
                                 // Room for the trash button.
                                 padding-right: Theme.space-s + 28px;
-                                alignment: center;
+                                spacing: Theme.space-s;
                                 Text {
+                                    horizontal-stretch: 1;
                                     text: row.title;
                                     color: Theme.text;
                                     overflow: elide;
+                                    vertical-alignment: center;
                                 }
-                                Text {
-                                    text: row.mark == "" ? row.when : row.when + " · " + row.mark;
-                                    color: row.mark == "" ? Theme.muted : Theme.accent-text;
-                                    font-size: Theme.font-small;
-                                    overflow: elide;
+                                if row.state == 1: Dots { }
+                                if row.state == 2: VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: self.height / 2;
+                                        background: Theme.muted;
+                                    }
+                                }
+                                if row.state == 3: VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 8px;
+                                        height: 8px;
+                                        border-radius: self.height / 2;
+                                        background: Theme.accent;
+                                    }
                                 }
                             }
                             // Over the row, so pressing it does not choose the chat. Always
@@ -251,6 +316,8 @@ export component HomePage inherits Rectangle {
                                     return reject;
                                 }
                                 trash := IconButton {
+                                    hint-beside: true;
+                                    hint: @tr("Delete");
                                     label: @tr("Delete chat: {}", row.title);
                                     icon: @image-url("icons/trash.svg");
                                     opacity: touch.has-hover || self.hovered || keys.has-focus || (root.selected-agent == "" && root.selected-chat == row.id) ? 1 : 0;
@@ -266,24 +333,28 @@ export component HomePage inherits Rectangle {
                     }
                 }
                 HorizontalLayout {
+                    // Over the list, so that the hint of its button is not covered.
+                    z: 1;
                     spacing: Theme.space-s;
                     Text {
-                        text: @tr("Connected agents");
+                        text: @tr("Agents");
                         color: Theme.text;
                         font-weight: 700;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                         overflow: elide;
                     }
-                    Button {
-                        text: @tr("+ Agent");
-                        clicked => {
+                    IconButton {
+                        label: @tr("Add agent");
+                        tabbable: true;
+                        icon: @image-url("icons/plus.svg");
+                        pressed => {
                             root.open-naming("");
                         }
                     }
                 }
-                if root.agents.length == 0: Text {
-                    text: root.data-state != "" ? root.data-state : @tr("No agents yet. Create one to give it its key.");
+                if root.data-state != "" && root.agents.length == 0: Text {
+                    text: root.data-state;
                     color: Theme.muted;
                     wrap: word-wrap;
                 }
@@ -295,14 +366,16 @@ export component HomePage inherits Rectangle {
                         spacing: Theme.space-s;
                         alignment: start;
                         for row in root.agents: Rectangle {
-                            // Taller for the name of programs without a key, which wraps.
-                            height: row.known ? 62px : 90px;
+                            height: 36px;
                             border-radius: Theme.radius-m;
                             background: root.selected-agent == row.key ? Theme.hover : transparent;
                             border-width: root.selected-agent == row.key ? 1px : 0px;
                             border-color: Theme.accent;
                             accessible-role: button;
                             accessible-label: row.name;
+                            accessible-description: (row.busy != "" ? row.busy : row.state)
+                                + (row.model != "" ? " · " + row.model : "")
+                                + (row.usage != "" ? " · " + row.usage : "");
                             accessible-action-default => {
                                 root.selected-agent = row.key;
                                 root.agent-selected(row.key);
@@ -314,44 +387,34 @@ export component HomePage inherits Rectangle {
                                 }
                             }
                             HorizontalLayout {
-                                padding: Theme.space-m;
-                                spacing: Theme.space-m;
-                                Rectangle {
-                                    width: 10px;
-                                    height: 10px;
-                                    y: 8px;
-                                    border-radius: Theme.radius-s;
-                                    background: root.state-color(row);
-                                }
+                                padding-left: Theme.space-s;
+                                padding-right: Theme.space-s;
+                                spacing: Theme.space-s;
                                 VerticalLayout {
-                                    horizontal-stretch: 1;
                                     alignment: center;
-                                    Text {
-                                        text: row.name;
-                                        color: Theme.text;
-                                        font-weight: 700;
-                                        // Whole: which kind of program it is comes last.
-                                        wrap: row.known ? no-wrap : word-wrap;
-                                        overflow: elide;
+                                    Rectangle {
+                                        width: 8px;
+                                        height: 8px;
+                                        border-radius: self.height / 2;
+                                        background: root.state-color(row);
                                     }
-                                    Text {
-                                        text: (row.busy != "" ? row.busy : row.state) + (row.model != "" ? " · " + row.model : "");
-                                        color: Theme.muted;
-                                        font-size: Theme.font-small;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        text: row.usage;
-                                        color: Theme.muted;
-                                        font-size: Theme.font-small;
-                                        overflow: elide;
-                                    }
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: row.name;
+                                    color: Theme.text;
+                                    overflow: elide;
+                                    vertical-alignment: center;
                                 }
                                 if !row.known: VerticalLayout {
                                     alignment: center;
-                                    Button {
-                                        text: @tr("Add key");
-                                        clicked => {
+                                    IconButton {
+                                        hint-beside: true;
+                                        label: @tr("Add key");
+                                        tabbable: true;
+                                        icon: @image-url("icons/key.svg");
+                                        tint: Theme.warn;
+                                        pressed => {
                                             root.open-naming(row.preset);
                                         }
                                     }
@@ -365,44 +428,98 @@ export component HomePage inherits Rectangle {
                     height: 1px;
                     background: Theme.border;
                 }
-                Toggle {
-                    label: @tr("Connect to the internet");
-                    on: root.internet;
-                    enabled: root.internet-enabled;
-                    toggled(on) => {
-                        root.internet-toggled(on);
+                HorizontalLayout {
+                    spacing: Theme.space-s;
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            source: @image-url("icons/globe.svg");
+                            colorize: Theme.text;
+                            size: 18px;
+                        }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        // Which of the two it is now, beside the switch, as in Settings.
+                        text: root.internet ? "Internet" : @tr("Local network");
+                        horizontal-alignment: right;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                    Toggle {
+                        horizontal-stretch: 0;
+                        label: @tr("Connect to the internet");
+                        show-label: false;
+                        on: root.internet;
+                        enabled: root.internet-enabled;
+                        toggled(on) => {
+                            root.internet-toggled(on);
+                        }
+                    }
+                }
+                // Only with a limit on who receives the questions.
+                if OwnPcs.level-known && OwnPcs.level-index < 2: HorizontalLayout {
+                    spacing: Theme.space-s;
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            source: OwnPcs.level-index == 0 ? @image-url("icons/pc.svg") : @image-url("icons/mine.svg");
+                            colorize: Theme.accent;
+                            size: 18px;
+                        }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: OwnPcs.level-index == 0 ? @tr("Only this PC") : @tr("Only my groups");
+                        color: Theme.accent;
+                        overflow: elide;
+                        accessible-role: button;
+                        accessible-label: self.text;
+                        accessible-action-default => {
+                            root.see-level();
+                        }
+                        limit := FocusScope {
+                            width: 0px;
+                            key-pressed(event) => {
+                                if (event.text == Key.Return || event.text == " ") {
+                                    root.see-level();
+                                    return accept;
+                                }
+                                reject
+                            }
+                        }
+                        if limit.has-focus: Rectangle {
+                            border-width: 1px;
+                            border-color: Theme.accent;
+                            border-radius: Theme.radius-s;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.see-level();
+                            }
+                        }
                     }
                 }
                 HorizontalLayout {
-                    spacing: Theme.space-s;
-                    Text {
-                        text: @tr("Node connection");
-                        color: Theme.muted;
-                        font-size: Theme.font-small;
+                    spacing: Theme.space-l;
+                    alignment: start;
+                    if ChatModelState.computer-count > 0: Figure {
+                        icon: @image-url("icons/pc.svg");
+                        value: ChatModelState.computer-count;
+                        label: @tr("Computers: {}", ChatModelState.computer-count);
+                        pressed => {
+                            root.see-network();
+                        }
                     }
-                    Text {
-                        text: root.connection;
-                        color: Theme.text;
-                        font-size: Theme.font-small;
-                        horizontal-alignment: right;
-                        horizontal-stretch: 1;
-                        overflow: elide;
-                    }
-                }
-                for row in root.node-summary: HorizontalLayout {
-                    spacing: Theme.space-s;
-                    Text {
-                        text: row.key;
-                        color: Theme.muted;
-                        font-size: Theme.font-small;
-                    }
-                    Text {
-                        text: row.value;
-                        color: Theme.text;
-                        font-size: Theme.font-small;
-                        horizontal-alignment: right;
-                        horizontal-stretch: 1;
-                        overflow: elide;
+                    Figure {
+                        icon: @image-url("icons/credits.svg");
+                        value: ChatModelState.credits;
+                        label: @tr("Credits");
+                        pressed => {
+                            root.see-credits();
+                        }
                     }
                 }
             }
@@ -415,7 +532,6 @@ export component HomePage inherits Rectangle {
                 transcript: root.chat-transcript;
                 busy: root.chat-busy;
                 notice: root.chat-notice;
-                action: root.chat-action;
                 queue: root.chat-queue;
                 paused: root.chat-paused;
                 resume => {
@@ -462,8 +578,18 @@ export component HomePage inherits Rectangle {
                 model-query(query) => {
                     root.chat-model-query(query);
                 }
-                model-label: root.chat-model-label;
-                context: root.chat-context;
+                duty-line: root.duty-line;
+                duty-pinned: root.duty-pinned;
+                duty-enabled: root.duty-enabled;
+                back-to-auto => {
+                    root.back-to-auto();
+                }
+                start-node => {
+                    root.start-node();
+                }
+                see-network => {
+                    root.see-network();
+                }
                 send(text) => {
                     root.chat-send(text);
                 }
@@ -492,6 +618,15 @@ export component HomePage inherits Rectangle {
                 config-text: root.config-text;
                 opencode-path: root.opencode-path;
                 notice: root.agents-notice;
+                brake: root.agent-brake;
+                brake-known: root.agent-brake-known;
+                folders: root.agent-folders;
+                brake-chosen(id, on) => {
+                    root.agent-brake-chosen(id, on);
+                }
+                folder-removed(id, folder) => {
+                    root.agent-folder-removed(id, folder);
+                }
                 model-chosen(id, model) => {
                     root.agent-model-chosen(id, model);
                 }

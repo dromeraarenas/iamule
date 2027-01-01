@@ -58,6 +58,8 @@ fn note(phase: &Startup) -> Option<String> {
 /// The screen while it is shown: it remembers when it last moved.
 pub struct Splash {
     marks: Option<[StartupMark; 4]>,
+    /// Bytes read of the model loading: growing, it is not stalled.
+    read: u64,
     since: Instant,
     drawn: Option<View>,
 }
@@ -66,6 +68,7 @@ impl Splash {
     pub fn new(now: Instant) -> Self {
         Self {
             marks: None,
+            read: 0,
             since: now,
             drawn: None,
         }
@@ -109,17 +112,30 @@ impl Splash {
             }
         };
         let marks = [started, network, load, prepare];
-        if self.marks != Some(marks) {
+        let read = match seen.phase {
+            Some(Startup::Loading {
+                progress: Some(progress),
+                ..
+            }) => progress.done,
+            _ => 0,
+        };
+        if self.marks != Some(marks) || self.read != read {
             self.marks = Some(marks);
+            self.read = read;
             self.since = now;
         }
         let stalled = now.duration_since(self.since) >= STALL;
         View {
             marks,
+            // With a bar, its line names it.
             model: match seen.phase {
-                Some(Startup::Loading { model } | Startup::Warming { model }) => {
-                    Some(model.clone())
-                }
+                Some(
+                    Startup::Loading {
+                        model,
+                        progress: None,
+                    }
+                    | Startup::Warming { model },
+                ) => Some(model.clone()),
                 _ => None,
             },
             note: seen.phase.and_then(note),
@@ -145,6 +161,7 @@ mod tests {
     fn loading() -> Startup {
         Startup::Loading {
             model: "qwen3-4b".into(),
+            progress: None,
         }
     }
 

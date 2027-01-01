@@ -3,6 +3,8 @@ import { Theme } from "theme.slint";
 
 export component AboutPage inherits Rectangle {
     in property <string> version;
+    // Empty while the node does not say it.
+    in property <string> network-version;
 
     VerticalLayout {
         padding: Theme.space-xl;
@@ -17,6 +19,12 @@ export component AboutPage inherits Rectangle {
         Text {
             text: @tr("Version {}", root.version);
             color: Theme.muted;
+        }
+        if root.network-version != "": Text {
+            text: @tr("Network version {}", root.network-version);
+            color: Theme.muted;
+            accessible-role: text;
+            accessible-label: self.text;
         }
         Text {
             text: "© 2026 David Romera Arenas";

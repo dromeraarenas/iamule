@@ -14,11 +14,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use clap::Args;
+use iamule_control::read_level;
 use iamule_net::{NodeConfig, PeerId};
 
-use crate::asker::{Asker, Heard, Question, Restart, is_left_to_this_machine};
+use crate::asker::{Asker, Heard, Question, Restart, WholeNetwork, is_left_to_this_machine};
 use crate::chain::COVERAGE_WAIT;
 use crate::client::{ChatClient, Downloads, Message, new_session, no_chain};
+use crate::ladder::Ladder;
 use crate::measure::Measured;
 use crate::models::ModelId;
 use crate::remote::Recomputed;
@@ -59,13 +61,23 @@ pub async fn run(
     }];
     let downloads = Downloads::asking(assume_yes);
     if args.local {
+        let level = read_level(status_file);
+        ensure!(
+            WholeNetwork::of(level).is_some(),
+            "--local shares the layers with the whole network, and the saved level is {}",
+            level.as_str()
+        );
         let client = ChatClient::start(config, model, downloads).await?;
         let measure = args.measure.as_deref();
         return generate_here(&client, model, question, args.max_tokens, measure).await;
     }
     let asker = Asker::start(config, model, downloads)?.on_node(status_file);
     let asked = model;
-    let model = asker.model(model).await;
+    // Read once: the question keeps the reach it was asked with.
+    let reach = asker.reach(asker.level());
+    let model = asker
+        .model_at(&reach, model, &Ladder::builtin().ids())
+        .await;
     if asked.is_none() {
         eprintln!("Model: {model}, the one the network serves.");
     }
@@ -101,7 +113,7 @@ pub async fn run(
         // the caches under, as a chat client does across its turns.
         conversation: Some(new_session()),
     };
-    let answered = asker.ask(asking, Restart::Always, &mut on).await;
+    let answered = asker.ask_at(&reach, asking, Restart::Always, &mut on).await;
     match answered {
         Ok(answered) => {
             println!();
@@ -116,11 +128,22 @@ pub async fn run(
             Ok(())
         }
         Err(e) if is_left_to_this_machine(&e) => {
+            // The level may have been lowered while the network was asked.
+            let Some(all) = WholeNetwork::of(asker.again(&reach).level()) else {
+                return Err(e);
+            };
             if said {
                 eprintln!("\n\n[the answer starts over on this machine]");
             }
             eprintln!("{e}: this machine writes the answer itself, the nodes running the layers.");
-            generate_here(&asker.local(), Some(model), question, args.max_tokens, None).await
+            generate_here(
+                &asker.local(all),
+                Some(model),
+                question,
+                args.max_tokens,
+                None,
+            )
+            .await
         }
         Err(e) => Err(e),
     }

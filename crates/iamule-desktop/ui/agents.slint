@@ -105,6 +105,81 @@ export component CopyField inherits Rectangle {
     }
 }
 
+// A switch the code drives: it only paints `on`, and says when the person moves it.
+// What happens then (confirming, restarting the node) is decided outside.
+export component Toggle inherits Rectangle {
+    in property <bool> on;
+    in property <bool> enabled: true;
+    in property <string> label;
+    in property <bool> show-label: true;
+    callback toggled(bool);
+    height: 32px;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-enabled: root.enabled;
+    accessible-label: root.label;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.toggled(!root.on);
+        }
+    }
+    HorizontalLayout {
+        spacing: (root.show-label && root.label != "") ? Theme.space-s : 0px;
+        Rectangle {
+            width: 38px;
+            height: 20px;
+            y: (parent.height - self.height) / 2;
+            border-radius: Theme.radius-l;
+            background: root.on ? Theme.accent : Theme.border;
+            opacity: root.enabled ? 1 : 0.5;
+            Rectangle {
+                x: root.on ? parent.width - self.width - 2px : 2px;
+                y: 2px;
+                width: 16px;
+                height: 16px;
+                border-radius: Theme.radius-m;
+                background: white;
+            }
+        }
+        if root.show-label && root.label != "": Text {
+            text: root.label;
+            color: root.enabled ? Theme.text : Theme.muted;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+    }
+    focus := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.toggled(!root.on);
+                return accept;
+            }
+            reject
+        }
+    }
+    if focus.has-focus: Rectangle {
+        border-width: 1px;
+        border-color: Theme.accent;
+        border-radius: Theme.radius-m;
+    }
+    TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.toggled(!root.on);
+        }
+    }
+}
+
+// A folder an agent may change files in: as it is, and as it is shown.
+export struct AllowedFolder {
+    path: string,
+    shown: string,
+}
+
 // A question with two buttons, over the whole panel.
 export component Confirm inherits Rectangle {
     in property <string> question;
@@ -179,6 +254,13 @@ export component AgentDetail inherits Rectangle {
     in property <string> config-text;
     in property <string> opencode-path;
     in property <string> notice;
+    // Its dangerous calls are asked about; `brake-known` is false for an API that
+    // does not hold any.
+    in property <bool> brake;
+    in property <bool> brake-known;
+    in property <[AllowedFolder]> folders;
+    callback brake-chosen(string, bool);
+    callback folder-removed(string, string);
     callback model-chosen(string, string);
     callback revoke(string);
     // The agent id and its current name: the page opens the naming dialog.
@@ -191,6 +273,7 @@ export component AgentDetail inherits Rectangle {
     property <bool> confirm-revoke;
     property <bool> confirm-delete;
     property <bool> confirm-opencode;
+    property <bool> confirm-brake-off;
 
     function format-label(kind: int) -> string {
         kind == 0 ? "OpenCode" : kind == 1 ? "Continue" : @tr("Generic")
@@ -257,6 +340,58 @@ export component AgentDetail inherits Rectangle {
                             text: @tr("Delete");
                             clicked => {
                                 root.confirm-delete = true;
+                            }
+                        }
+                    }
+                }
+                // Above the connection, which is long: it is seen without scrolling.
+                if root.key != "" && root.brake-known: Rectangle {
+                    background: Theme.surface;
+                    border-radius: Theme.radius-m;
+                    VerticalLayout {
+                        padding: Theme.space-m;
+                        spacing: Theme.space-s;
+                        Toggle {
+                            label: @tr("Ask before dangerous orders");
+                            on: root.brake;
+                            toggled(on) => {
+                                if on {
+                                    root.brake-chosen(root.selected-agent, true);
+                                } else {
+                                    root.confirm-brake-off = true;
+                                }
+                            }
+                        }
+                        if !root.brake: Text {
+                            text: @tr("IAMule is not checking the orders of this agent.");
+                            color: Theme.warn;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: @tr("Folders where it may create, change and delete files without asking");
+                            color: Theme.text;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                        if root.folders.length == 0: Text {
+                            text: @tr("None.");
+                            color: Theme.muted;
+                        }
+                        for folder in root.folders: HorizontalLayout {
+                            spacing: Theme.space-m;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: folder.shown;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                            Button {
+                                text: @tr("Remove");
+                                accessible-label: @tr("Remove folder {}", folder.shown);
+                                clicked => {
+                                    root.folder-removed(root.selected-agent, folder.path);
+                                }
                             }
                         }
                     }
@@ -362,6 +497,11 @@ export component AgentDetail inherits Rectangle {
                         }
                     }
                 }
+                if root.selected-agent != "": Text {
+                    text: @tr("Answers may come from strangers’ computers. IAMule asks you before handing your agent an order it does not recognise as reading, but it cannot know whether an answer is honest.");
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
                 if root.selected-agent != "": VerticalLayout {
                     spacing: Theme.space-s;
                     Text {
@@ -449,6 +589,20 @@ export component AgentDetail inherits Rectangle {
             }
             cancelled => {
                 root.confirm-delete = false;
+            }
+        }
+    }
+    for row in root.agents: VerticalLayout {
+        if root.confirm-brake-off && row.key == root.selected-agent: Confirm {
+            question: @tr("Stop asking for {}?", row.name);
+            detail: @tr("IAMule will no longer check its orders: whatever an answer tells it to do reaches the agent without asking you.");
+            yes: @tr("Stop asking");
+            confirmed => {
+                root.confirm-brake-off = false;
+                root.brake-chosen(row.key, false);
+            }
+            cancelled => {
+                root.confirm-brake-off = false;
             }
         }
     }

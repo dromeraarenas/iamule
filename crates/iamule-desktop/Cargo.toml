@@ -29,7 +29,7 @@ pdf-extract = "0.12.1"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
-slint = { version = "1.17.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "accessibility", "compat-1-2", "system-tray"] }
+slint = { version = "1.17.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "accessibility", "compat-1-2", "system-tray", "unstable-winit-030"] }
 sys-locale = "0.3.2"
 ttf-parser = "0.25"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }

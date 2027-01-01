@@ -15,6 +15,8 @@ use crate::chats::{Search, Source};
 pub const TOOL_NAME: &str = "web_search";
 /// What the system message of a chat that may search contains; tells such a chat apart.
 pub const TOOL_MARK: &str = "<tools>";
+/// How the text of [`tool_prompt`] begins.
+pub const TOOLS_HEADING: &str = "\n\n# Tools\n\n";
 /// Results given to the model, at most.
 pub const MAX_RESULTS: usize = 5;
 pub const SNIPPET_CHARS: usize = 300;
@@ -54,7 +56,7 @@ pub fn tool_prompt() -> String {
         },
     });
     format!(
-        "\n\n# Tools\n\nYou may call one function to search the web when the question needs \
+        "{TOOLS_HEADING}You may call one function to search the web when the question needs \
          current or factual information you are not sure of.\n\n{TOOL_MARK}\n{tool}\n</tools>\n\n\
          To search, answer with only this and nothing else:\n{CALL_OPEN}\n\
          {{\"name\": \"{TOOL_NAME}\", \"arguments\": {{\"query\": \"<your query>\"}}}}\n{CALL_CLOSE}\n\n\

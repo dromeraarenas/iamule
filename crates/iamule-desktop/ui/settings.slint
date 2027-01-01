@@ -1,70 +1,316 @@
 import { Button, ComboBox, LineEdit, ScrollView, Slider } from "std-widgets.slint";
+import { IconButton } from "chat.slint";
+import { Icon } from "icon.slint";
 import { Theme } from "theme.slint";
-import { Toggle } from "home.slint";
+import { Hint } from "sidebar.slint";
+import { Toggle, NameInput } from "agents.slint";
 
-component Divider inherits Rectangle {
-    height: 1px;
-    background: Theme.border;
+// A group of those PCs.
+export struct OwnGroup {
+    id: string,
+    // Empty for the one a list without groups is read as.
+    name: string,
+    // Whether the questions may go to its PCs.
+    on: bool,
+    count: int,
 }
 
-component SettingRow inherits HorizontalLayout {
-    in property <string> title;
-    in property <string> hint;
-
-    spacing: Theme.space-l;
-    alignment: space-between;
-
-    VerticalLayout {
-        spacing: Theme.space-xs;
-        horizontal-stretch: 1;
-        alignment: center;
-        Text {
-            text: root.title;
-            font-size: Theme.font-body;
-            font-weight: 600;
-            color: Theme.text;
-            accessible-role: none;
-        }
-        if root.hint != "": Text {
-            text: root.hint;
-            font-size: Theme.font-body;
-            color: Theme.muted;
-            wrap: word-wrap;
-        }
-    }
-    VerticalLayout {
-        alignment: center;
-        @children
-    }
+// A PC the person counts as theirs, in one of the groups.
+export struct OwnPc {
+    group: string,
+    id: string,
+    name: string,
+    // The end of its code.
+    code: string,
+    connected: bool,
+    // It does not have this PC on its own list, and so does not answer it.
+    unlisted: bool,
 }
 
-// One titled card of the Settings page.
-component SettingsSection inherits Rectangle {
-    in property <string> title;
+// Those groups and their PCs. A global: the fields being typed live past the page.
+export global OwnPcs {
+    // False with an API that has no list.
+    in property <bool> known;
+    // This PC's code; empty while IAMule is not running on it.
+    in property <string> code;
+    in property <[OwnGroup]> groups;
+    // The PCs of every group.
+    in property <[OwnPc]> rows;
+    // Whether a group that is on has a PC.
+    in property <bool> any-on;
+    // Why the last change to the list failed; empty if it did not.
+    in property <string> notice;
+    in-out property <string> new-code;
+    in-out property <string> new-name;
+    // The group that is unfolded; empty if none is.
+    in-out property <string> open;
+    // Whether the form that adds a computer is open.
+    in-out property <bool> adding;
+    // One is being added: the other computer may take a while to answer.
+    in property <bool> adding-now;
+    // Whether the form of a new group is open, and the name typed in it.
+    in-out property <bool> creating;
+    in-out property <string> new-group;
+    // The group being renamed, and the name typed for it.
+    in-out property <string> editing;
+    in-out property <string> renamed;
+    // The group with computers whose deletion waits for a second press.
+    in-out property <string> removing;
+    // A group, the code and the name of a computer.
+    callback add(string, string, string);
+    // A group and a computer.
+    callback remove(string, string);
+    // Asks for a code another computer joins the group with; it comes in `invited`,
+    // and is copied.
+    callback invite(string);
+    in property <string> invited;
+    in property <string> invited-group;
+    callback create-group(string);
+    callback rename-group(string, string);
+    callback switch-group(string, bool);
+    callback remove-group(string);
+    // Who may receive the questions: 0 this PC, 1 the listed computers, 2 anyone.
+    // Unknown with an API older than this app.
+    in property <bool> level-known;
+    in property <int> level-index;
+    // Why the last choice was not saved; empty if it was.
+    in property <string> level-notice;
+    callback level-chosen(int);
+}
 
-    drop-shadow-blur: Theme.shadow-blur;
-    drop-shadow-color: Theme.shadow-color;
-    drop-shadow-offset-y: 2px;
+// The explanation of a setting, under the pointer.
+component Tip inherits Rectangle {
+    in property <string> text;
+    height: lines.preferred-height;
     background: Theme.surface;
-    border-radius: Theme.radius-m;
     border-width: 1px;
     border-color: Theme.border;
-    accessible-role: groupbox;
-    accessible-label: @tr("Section {}", root.title);
-
-    VerticalLayout {
-        padding: Theme.space-l;
-        spacing: Theme.space-m;
+    border-radius: Theme.radius-m;
+    lines := VerticalLayout {
+        padding: Theme.space-s;
         Text {
-            text: root.title;
+            text: root.text;
             color: Theme.text;
-            font-size: Theme.font-title;
-            font-weight: 700;
-            // The card is named by its group label; a text role here would give "Red" a second
-            // element with the sidebar entry's name.
+            font-size: Theme.font-small;
+            wrap: word-wrap;
             accessible-role: none;
         }
-        @children
+    }
+}
+
+// One line of a setting: icon, name and control. Its explanation shows under the
+// pointer; what must not be missed is a note under the name.
+component SettingRow inherits Rectangle {
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <string> title;
+    in property <string> tip;
+    in property <string> note;
+    // The first row of a tab has no room above for its explanation.
+    in property <bool> first;
+
+    // The explanation, for screen readers.
+    if root.tip != "": Rectangle {
+        width: 0px;
+        height: 0px;
+        accessible-role: text;
+        accessible-label: root.tip;
+    }
+    hover := TouchArea { }
+    HorizontalLayout {
+        spacing: Theme.space-l;
+        if root.has-icon: VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                colorize: Theme.muted;
+                size: 20px;
+            }
+        }
+        VerticalLayout {
+            spacing: Theme.space-xs;
+            horizontal-stretch: 1;
+            alignment: center;
+            Text {
+                text: root.title;
+                font-size: Theme.font-body;
+                font-weight: 600;
+                color: Theme.text;
+                accessible-role: none;
+            }
+            if root.note != "": Text {
+                text: root.note;
+                font-size: Theme.font-small;
+                color: Theme.muted;
+                wrap: word-wrap;
+                accessible-role: text;
+                accessible-label: self.text;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            @children
+        }
+    }
+    if hover.has-hover && root.tip != "": Tip {
+        x: 0px;
+        y: root.first ? root.height : -self.height;
+        width: min(root.width, 480px);
+        text: root.tip;
+    }
+}
+
+// The rows of a tab, straight on the page: no panel behind them.
+component Rows inherits VerticalLayout {
+    // Together at the top, however tall the window is.
+    alignment: start;
+    spacing: Theme.space-l;
+}
+
+// One tab: icon and name, reached with Tab, chosen with Enter or Space, and the
+// arrows move among them.
+component TabButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <bool> active;
+    callback chosen();
+    callback step(int);
+    public function take-focus() {
+        keys.focus();
+    }
+    height: 36px;
+    width: row.preferred-width;
+    border-radius: Theme.radius-m;
+    background: root.active ? Theme.surface : touch.has-hover ? Theme.hover : transparent;
+    border-width: keys.has-focus ? 2px : root.active ? 1px : 0px;
+    border-color: keys.has-focus ? Theme.accent : Theme.border;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.active;
+    accessible-action-default => {
+        root.chosen();
+    }
+    row := HorizontalLayout {
+        padding-left: Theme.space-m;
+        padding-right: Theme.space-m;
+        spacing: Theme.space-s;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                colorize: root.active ? Theme.accent : Theme.muted;
+            }
+        }
+        Text {
+            text: root.text;
+            color: root.active ? Theme.text : Theme.muted;
+            font-weight: root.active ? 700 : 400;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    keys := FocusScope {
+        width: 0px;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.chosen();
+                return accept;
+            }
+            if (event.text == Key.RightArrow) {
+                root.step(1);
+                return accept;
+            }
+            if (event.text == Key.LeftArrow) {
+                root.step(-1);
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea {
+        clicked => {
+            root.chosen();
+        }
+    }
+}
+
+// A field to write in, with its name above and, under it, where to find what it asks.
+component Field inherits VerticalLayout {
+    in property <string> label;
+    in property <string> note;
+    in-out property <string> text;
+    alignment: start;
+    spacing: Theme.space-xs;
+    Text {
+        text: root.label;
+        font-size: Theme.font-small;
+        color: Theme.text;
+        accessible-role: none;
+    }
+    NameInput {
+        label: root.label;
+        text <=> root.text;
+    }
+    if root.note != "": Text {
+        text: root.note;
+        font-size: Theme.font-small;
+        color: Theme.muted;
+        wrap: word-wrap;
+    }
+}
+
+// The button that copies a group's code, with what that code is under the pointer.
+component CodeButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> copied;
+    callback pressed();
+    height: 32px;
+    width: content.preferred-width;
+    background: touch.has-hover ? Theme.hover : transparent;
+    border-width: keys.has-focus ? 2px : 1px;
+    border-color: keys.has-focus ? Theme.accent : Theme.border;
+    border-radius: Theme.radius-m;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.pressed(); }
+    content := HorizontalLayout {
+        padding-left: Theme.space-m;
+        padding-right: Theme.space-m;
+        spacing: Theme.space-s;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.copied ? @image-url("icons/check.svg") : @image-url("icons/copy.svg");
+                colorize: root.copied ? Theme.ok : Theme.muted;
+            }
+        }
+        Text {
+            text: root.copied ? @tr("Copied") : @tr("Copy code");
+            font-size: Theme.font-body;
+            color: Theme.text;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    keys := FocusScope {
+        width: 0px;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.pressed();
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.pressed(); }
+    }
+    if touch.has-hover: Hint {
+        x: 0px;
+        y: -self.height - Theme.space-xs;
+        text: @tr("Valid once, for 10 minutes");
     }
 }
 
@@ -156,15 +402,74 @@ export component SettingsPage inherits Rectangle {
     callback models-folder-raised(int);
     callback pick-models-folder();
     callback internet-toggled(bool);
+    callback about();
     callback memory-shares-chosen(int, int);
     callback updates-toggled(bool);
     callback update-clicked();
     callback update-check-clicked();
     callback cuda-clicked();
+    callback start-clicked();
+    callback stop-clicked();
+    callback update-page-opened();
+    // The node, to switch it on and off.
+    in property <bool> running;
+    in property <bool> can-start;
+    in property <bool> can-stop;
+    in property <string> gpu-name;
+    in property <string> update-network;
+    in property <string> update-notes;
+    in property <bool> update-failed;
+    // 0 General, 1 Privacy, 2 This PC, 3 Models; the window remembers it.
+    in-out property <int> tab;
 
+    // A hidden read-only field is the way to the clipboard (as `CopyField` does).
+    copier := TextInput {
+        visible: false;
+        read-only: true;
+    }
+    // The group whose code was just copied.
+    property <string> copied;
+    property <string> invited: OwnPcs.invited;
+    changed invited => {
+        copier.text = root.invited;
+        copier.select-all();
+        copier.copy();
+        root.copied = OwnPcs.invited-group;
+    }
+    Timer {
+        interval: 1500ms;
+        running: root.copied != "";
+        triggered => {
+            root.copied = "";
+        }
+    }
     in-out property <string> folder-text;
     in-out property <string> searxng-text: root.searxng-url;
     changed searxng-url => { root.searxng-text = root.searxng-url; }
+
+    // Closes what was open in a group.
+    function close-forms() {
+        OwnPcs.adding = false;
+        OwnPcs.new-code = "";
+        OwnPcs.new-name = "";
+        OwnPcs.editing = "";
+        OwnPcs.removing = "";
+    }
+    function go(to: int) {
+        root.tab = mod(to, 4);
+        if (root.tab == 0) {
+            general.take-focus();
+        } else if (root.tab == 1) {
+            privacy.take-focus();
+        } else if (root.tab == 2) {
+            this-pc.take-focus();
+        } else {
+            models.take-focus();
+        }
+    }
+    changed tab => {
+        scroll.viewport-y = 0px;
+    }
 
     VerticalLayout {
         padding: Theme.space-xl;
@@ -175,6 +480,39 @@ export component SettingsPage inherits Rectangle {
             color: Theme.text;
             font-size: Theme.font-hero;
             font-weight: 700;
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            spacing: Theme.space-s;
+            general := TabButton {
+                icon: @image-url("icons/settings.svg");
+                text: @tr("General");
+                active: root.tab == 0;
+                chosen => { root.tab = 0; }
+                step(by) => { root.go(root.tab + by); }
+            }
+            privacy := TabButton {
+                icon: @image-url("icons/lock.svg");
+                text: @tr("Privacy");
+                active: root.tab == 1;
+                chosen => { root.tab = 1; }
+                step(by) => { root.go(root.tab + by); }
+            }
+            this-pc := TabButton {
+                icon: @image-url("icons/pc.svg");
+                text: @tr("This PC");
+                active: root.tab == 2;
+                chosen => { root.tab = 2; }
+                step(by) => { root.go(root.tab + by); }
+            }
+            models := TabButton {
+                icon: @image-url("icons/box.svg");
+                text: @tr("Models");
+                active: root.tab == 3;
+                chosen => { root.tab = 3; }
+                step(by) => { root.go(root.tab + by); }
+            }
         }
 
         if root.settings-notice != "": Rectangle {
@@ -191,17 +529,44 @@ export component SettingsPage inherits Rectangle {
             }
         }
 
-        ScrollView {
+        scroll := ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
                 // Room for the scrollbar, so it never covers the content.
                 padding-right: Theme.scrollbar;
-                spacing: Theme.space-m;
+                alignment: start;
 
-                SettingsSection {
-                    title: @tr("Appearance");
-
-                    // Appearance: theme
+                if root.tab == 0: Rows {
+                    SettingRow {
+                        title: root.running ? @tr("IAMule is on") : @tr("IAMule is off");
+                        note: root.running ? @tr("Turned off, you cannot chat and this PC stops helping the others.") : @tr("Turn it on to chat and help the others.");
+                        HorizontalLayout {
+                            horizontal-stretch: 0;
+                            alignment: end;
+                            spacing: Theme.space-m;
+                            // As in Connection: what it is now, beside the switch.
+                            Text {
+                                text: root.running ? @tr("On") : @tr("Off");
+                                font-size: Theme.font-body;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                            Toggle {
+                                label: root.can-stop ? @tr("Stop IAMule") : @tr("Start IAMule");
+                                show-label: false;
+                                on: root.running;
+                                enabled: root.can-start || root.can-stop;
+                                toggled(on) => {
+                                    if (root.can-stop) {
+                                        root.stop-clicked();
+                                    } else if (root.can-start) {
+                                        root.start-clicked();
+                                    }
+                                }
+                            }
+                        }
+                    }
                     SettingRow {
                         title: @tr("Theme");
                         ComboBox {
@@ -226,8 +591,6 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
                     }
-
-                    // Appearance: language
                     SettingRow {
                         title: @tr("Language");
                         ComboBox {
@@ -244,32 +607,463 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
                     }
-                }
-
-                SettingsSection {
-                    title: @tr("Network");
-
-                    // Network: internet
                     SettingRow {
-                        title: @tr("Connect to the internet");
-                        hint: @tr("Off: only nodes on your local network.");
+                        title: @tr("Check for updates");
+                        tip: @tr("Once a day the app asks GitHub for the latest release, so GitHub sees this computer's IP address. Off: it only asks when you press Check now.");
+                        note: @tr("It contacts GitHub.");
                         Toggle {
-                            label: @tr("Connect to the internet");
+                            label: @tr("Check for updates");
                             show-label: false;
-                            on: root.internet;
-                            enabled: !root.read-only;
+                            on: root.check-updates;
                             toggled(on) => {
-                                root.internet-toggled(on);
+                                root.updates-toggled(on);
                             }
                         }
                     }
+                    // How it stands, asking now, and what there is to install.
+                    HorizontalLayout {
+                        spacing: Theme.space-m;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.update-status;
+                            font-size: Theme.font-body;
+                            color: root.update-failed ? Theme.warn : Theme.muted;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                        Button {
+                            text: @tr("Check now");
+                            enabled: !root.update-checking && !root.update-busy;
+                            clicked => {
+                                root.update-check-clicked();
+                            }
+                        }
+                        if root.update-version != "" || root.update-network != "": Button {
+                            text: @tr("Release notes");
+                            clicked => {
+                                root.update-page-opened();
+                            }
+                        }
+                        if root.update-version != "": Button {
+                            text: @tr("Update to {}", root.update-version);
+                            primary: true;
+                            enabled: !root.update-busy;
+                            clicked => {
+                                root.update-clicked();
+                            }
+                        }
+                    }
+                    if root.update-version == "" && root.update-network != "": Text {
+                        text: @tr("Nodes are running a newer network version: {}", root.update-network)
+                            + "\n" + @tr("Update IAMule when a release with it is out.");
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
+                    // Long release notes must not push the rest away.
+                    if root.update-version != "" && root.update-notes != "": Rectangle {
+                        max-height: 180px;
+                        clip: true;
+                        HorizontalLayout {
+                            Text {
+                                text: root.update-notes;
+                                color: Theme.text;
+                                font-size: Theme.font-small;
+                                wrap: word-wrap;
+                                accessible-role: text;
+                                accessible-label: self.text;
+                            }
+                        }
+                    }
+                    SettingRow {
+                        title: @tr("Keep running in the tray when closed");
+                        tip: @tr("Off: closing the window quits IAMule and stops the node.");
+                        Toggle {
+                            label: @tr("Keep running in the tray when closed");
+                            show-label: false;
+                            on: root.keep-in-tray;
+                            toggled(on) => {
+                                root.tray-toggled(on);
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            text: @tr("About");
+                            clicked => {
+                                root.about();
+                            }
+                        }
+                    }
+                }
 
-                    Divider {}
-
-                    // Network: key-only agents
+                if root.tab == 1: Rows {
+                    SettingRow {
+                        title: @tr("Connection");
+                        has-icon: true;
+                        icon: @image-url("icons/globe.svg");
+                        note: @tr("Changing it restarts IAMule.");
+                        HorizontalLayout {
+                            horizontal-stretch: 0;
+                            alignment: end;
+                            spacing: Theme.space-m;
+                            // Which of the two it is now, beside the switch.
+                            Text {
+                                text: root.internet ? "Internet" : @tr("Local network");
+                                font-size: Theme.font-body;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                accessible-role: text;
+                                accessible-label: self.text;
+                            }
+                            Toggle {
+                                label: @tr("Connect to the internet");
+                                show-label: false;
+                                on: root.internet;
+                                enabled: !root.read-only;
+                                toggled(on) => { root.internet-toggled(on); }
+                            }
+                        }
+                    }
+                    if OwnPcs.level-known: SettingRow {
+                        title: @tr("Only my groups");
+                        has-icon: true;
+                        icon: @image-url("icons/mine.svg");
+                        // Someone may have joined a group while this app was closed.
+                        note: OwnPcs.level-index == 0 && OwnPcs.any-on ? @tr("Only this PC answers now. Turn this off and on again for the groups to answer too.") : @tr("This PC and the groups that are on answer.");
+                        Toggle {
+                            label: @tr("Only my groups");
+                            show-label: false;
+                            on: OwnPcs.level-index == 0 || OwnPcs.level-index == 1;
+                            toggled(on) => {
+                                // With no computer in a group that is on, only this one is left.
+                                OwnPcs.level-chosen(!on ? 2 : OwnPcs.any-on ? 1 : 0);
+                            }
+                        }
+                    }
+                    if OwnPcs.level-notice != "": Text {
+                        text: OwnPcs.level-notice;
+                        font-size: Theme.font-body;
+                        color: Theme.bad;
+                        wrap: word-wrap;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
+                    // This PC and the person's groups, under the switch they belong to.
+                    if OwnPcs.known: VerticalLayout {
+                        padding-left: 20px + Theme.space-l;
+                        spacing: Theme.space-s;
+                        HorizontalLayout {
+                            spacing: Theme.space-m;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    border-radius: self.height / 2;
+                                    background: OwnPcs.code != "" ? Theme.ok : Theme.muted;
+                                }
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: OwnPcs.code != "" ? @tr("This PC") : @tr("Start IAMule on this computer to add others.");
+                                font-size: Theme.font-body;
+                                color: OwnPcs.code != "" ? Theme.text : Theme.muted;
+                                wrap: word-wrap;
+                            }
+                        }
+                        for group in OwnPcs.groups: card := Rectangle {
+                            property <string> title: group.name == "" ? @tr("Group") : group.name;
+                            property <bool> unfolded: OwnPcs.open == group.id;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            border-radius: Theme.radius-l;
+                            VerticalLayout {
+                                padding: Theme.space-m;
+                                spacing: Theme.space-s;
+                                HorizontalLayout {
+                                    spacing: Theme.space-m;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        IconButton {
+                                            label: card.unfolded ? @tr("Fold group {}", card.title) : @tr("Unfold group {}", card.title);
+                                            tabbable: true;
+                                            icon: card.unfolded ? @image-url("icons/chevron.svg") : @image-url("icons/chevron-right.svg");
+                                            pressed => {
+                                                OwnPcs.open = card.unfolded ? "" : group.id;
+                                                root.close-forms();
+                                            }
+                                        }
+                                    }
+                                    if OwnPcs.editing != group.id: Text {
+                                        text: card.title;
+                                        font-size: Theme.font-body;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    if OwnPcs.editing != group.id: Text {
+                                        horizontal-stretch: 1;
+                                        text: @tr("{n} computer" | "{n} computers" % group.count);
+                                        font-size: Theme.font-small;
+                                        color: Theme.muted;
+                                        vertical-alignment: center;
+                                    }
+                                    if OwnPcs.editing == group.id: NameInput {
+                                        horizontal-stretch: 1;
+                                        label: @tr("Group name");
+                                        text <=> OwnPcs.renamed;
+                                        accepted => {
+                                            if (OwnPcs.renamed != "") {
+                                                OwnPcs.rename-group(group.id, OwnPcs.renamed);
+                                            }
+                                        }
+                                    }
+                                    if OwnPcs.editing == group.id: Button {
+                                        text: @tr("Save");
+                                        accessible-label: @tr("Save the name of group {}", card.title);
+                                        enabled: OwnPcs.renamed != "";
+                                        clicked => {
+                                            OwnPcs.rename-group(group.id, OwnPcs.renamed);
+                                        }
+                                    }
+                                    if OwnPcs.editing == group.id: Button {
+                                        text: @tr("Cancel");
+                                        clicked => {
+                                            OwnPcs.editing = "";
+                                        }
+                                    }
+                                    Toggle {
+                                        horizontal-stretch: 0;
+                                        label: @tr("Turn on group {}", card.title);
+                                        show-label: false;
+                                        on: group.on;
+                                        // With the switch above off, anyone answers.
+                                        enabled: OwnPcs.level-index == 0 || OwnPcs.level-index == 1;
+                                        toggled(on) => {
+                                            OwnPcs.switch-group(group.id, on);
+                                        }
+                                    }
+                                }
+                                if card.unfolded: VerticalLayout {
+                                    padding-left: 24px + Theme.space-m;
+                                    spacing: Theme.space-s;
+                                    // No spacing: what belongs to other groups takes no room.
+                                    VerticalLayout {
+                                        for pc in OwnPcs.rows: VerticalLayout {
+                                            if pc.group == group.id: HorizontalLayout {
+                                                height: 32px;
+                                                spacing: Theme.space-m;
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    Rectangle {
+                                                        width: 8px;
+                                                        height: 8px;
+                                                        border-radius: self.height / 2;
+                                                        background: !pc.connected ? Theme.muted : pc.unlisted ? Theme.warn : Theme.ok;
+                                                        accessible-role: text;
+                                                        accessible-label: pc.connected ? @tr("Connected") : root.internet ? @tr("Not connected") : @tr("Outside your network");
+                                                    }
+                                                }
+                                                Text {
+                                                    text: pc.name;
+                                                    font-size: Theme.font-body;
+                                                    color: Theme.text;
+                                                    overflow: elide;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    // One without a name is called by its code already.
+                                                    text: pc.name == pc.code ? "" : pc.code;
+                                                    font-size: Theme.font-small;
+                                                    color: Theme.muted;
+                                                    vertical-alignment: center;
+                                                }
+                                                if pc.connected && pc.unlisted: Text {
+                                                    text: @tr("It does not have this PC: add it again");
+                                                    font-size: Theme.font-small;
+                                                    color: Theme.warn;
+                                                    vertical-alignment: center;
+                                                    accessible-role: text;
+                                                    accessible-label: self.text;
+                                                }
+                                                // One that is elsewhere cannot be reached from the local network.
+                                                if !pc.connected: Text {
+                                                    text: root.internet ? @tr("Not connected") : @tr("Outside your network");
+                                                    font-size: Theme.font-small;
+                                                    color: Theme.muted;
+                                                    vertical-alignment: center;
+                                                    accessible-role: none;
+                                                }
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    IconButton {
+                                                        label: @tr("Remove computer {}", pc.name);
+                                                        hint: @tr("Remove");
+                                                        tabbable: true;
+                                                        icon: @image-url("icons/trash.svg");
+                                                        pressed => {
+                                                            OwnPcs.remove(pc.group, pc.id);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !OwnPcs.adding: HorizontalLayout {
+                                        spacing: Theme.space-s;
+                                        Button {
+                                            text: @tr("Add computer");
+                                            accessible-label: @tr("Add computer to group {}", card.title);
+                                            clicked => {
+                                                OwnPcs.removing = "";
+                                                OwnPcs.adding = true;
+                                            }
+                                        }
+                                        if OwnPcs.code != "": CodeButton {
+                                            label: root.copied == group.id ? @tr("Copied") : @tr("Copy code of group {}", card.title);
+                                            copied: root.copied == group.id;
+                                            pressed => {
+                                                OwnPcs.invite(group.id);
+                                            }
+                                        }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            IconButton {
+                                                label: @tr("Rename group {}", card.title);
+                                                hint: @tr("Rename");
+                                                tabbable: true;
+                                                icon: @image-url("icons/edit.svg");
+                                                pressed => {
+                                                    OwnPcs.removing = "";
+                                                    OwnPcs.renamed = group.name;
+                                                    OwnPcs.editing = group.id;
+                                                }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            IconButton {
+                                                label: OwnPcs.removing == group.id ? @tr("Confirm deleting group {}", card.title) : @tr("Delete group {}", card.title);
+                                                hint: @tr("Delete");
+                                                tabbable: true;
+                                                icon: @image-url("icons/trash.svg");
+                                                tint: OwnPcs.removing == group.id ? Theme.bad : self.hovered ? Theme.text : Theme.muted;
+                                                pressed => {
+                                                    // One with computers takes a second press.
+                                                    if (group.count == 0 || OwnPcs.removing == group.id) {
+                                                        OwnPcs.removing = "";
+                                                        OwnPcs.remove-group(group.id);
+                                                    } else {
+                                                        OwnPcs.removing = group.id;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if OwnPcs.removing == group.id: Text {
+                                        text: @tr("Press the bin again to delete the group.");
+                                        font-size: Theme.font-small;
+                                        color: Theme.warn;
+                                        wrap: word-wrap;
+                                        accessible-role: text;
+                                        accessible-label: self.text;
+                                    }
+                                    if OwnPcs.adding: VerticalLayout {
+                                        spacing: Theme.space-m;
+                                        HorizontalLayout {
+                                            spacing: Theme.space-m;
+                                            Field {
+                                                horizontal-stretch: 2;
+                                                label: @tr("Code of the other computer");
+                                                note: @tr("There, press “Copy code” in one of its groups.");
+                                                text <=> OwnPcs.new-code;
+                                            }
+                                            Field {
+                                                horizontal-stretch: 1;
+                                                label: @tr("Name (optional)");
+                                                text <=> OwnPcs.new-name;
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: Theme.space-s;
+                                            Button {
+                                                text: OwnPcs.adding-now ? @tr("Adding…") : @tr("Add");
+                                                enabled: OwnPcs.new-code != "" && !OwnPcs.adding-now;
+                                                clicked => {
+                                                    OwnPcs.add(group.id, OwnPcs.new-code, OwnPcs.new-name);
+                                                }
+                                            }
+                                            Button {
+                                                text: @tr("Cancel");
+                                                clicked => {
+                                                    root.close-forms();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !OwnPcs.creating: HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                text: @tr("New group");
+                                clicked => {
+                                    OwnPcs.creating = true;
+                                }
+                            }
+                        }
+                        if OwnPcs.creating: HorizontalLayout {
+                            spacing: Theme.space-s;
+                            NameInput {
+                                horizontal-stretch: 1;
+                                label: @tr("Name of the new group");
+                                text <=> OwnPcs.new-group;
+                                accepted => {
+                                    if (OwnPcs.new-group != "") {
+                                        OwnPcs.create-group(OwnPcs.new-group);
+                                    }
+                                }
+                            }
+                            Button {
+                                text: @tr("Create");
+                                enabled: OwnPcs.new-group != "";
+                                clicked => {
+                                    OwnPcs.create-group(OwnPcs.new-group);
+                                }
+                            }
+                            Button {
+                                text: @tr("Cancel");
+                                accessible-label: @tr("Cancel the new group");
+                                clicked => {
+                                    OwnPcs.new-group = "";
+                                    OwnPcs.creating = false;
+                                }
+                            }
+                        }
+                        if OwnPcs.notice != "": Text {
+                            text: OwnPcs.notice;
+                            font-size: Theme.font-body;
+                            color: Theme.warn;
+                            wrap: word-wrap;
+                            accessible-role: text;
+                            accessible-label: self.text;
+                        }
+                    }
                     SettingRow {
                         title: @tr("Only agents with a key");
-                        hint: root.require-key-known ? @tr("Anything that arrives without a key is rejected.") : @tr("Start the node to change it.");
+                        has-icon: true;
+                        icon: @image-url("icons/key.svg");
+                        tip: root.require-key-known ? @tr("Anything that arrives without a key is rejected.") : @tr("Start the node to change it.");
                         Toggle {
                             label: @tr("Only agents with a key");
                             show-label: false;
@@ -280,85 +1074,64 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
                     }
-                }
-
-                SettingsSection {
-                    title: @tr("Models and folders");
-
-                    // Models and folders: models folder
-                    VerticalLayout {
-                        spacing: Theme.space-s;
-                        Text {
-                            text: @tr("Models folder");
-                            font-size: Theme.font-body;
-                            font-weight: 600;
-                            color: Theme.text;
-                            accessible-role: none;
-                        }
-                        Text {
-                            text: root.models-folder-locked ? @tr("Fixed by the IAMULE_MODELS_DIR variable.") : @tr("New downloads go to the first folder; a file is looked for in order. Changing the list restarts the node. Models already downloaded are not moved.");
-                            font-size: Theme.font-body;
-                            color: Theme.muted;
-                            wrap: word-wrap;
-                        }
-                        for folder[index] in root.models-folders: HorizontalLayout {
-                            spacing: Theme.space-m;
-                            Text {
-                                horizontal-stretch: 1;
-                                text: folder;
-                                font-size: Theme.font-body;
-                                color: Theme.text;
-                                overflow: elide;
-                                vertical-alignment: center;
-                            }
-                            Button {
-                                text: @tr("Move up");
-                                enabled: index > 0 && !root.read-only && !root.models-folder-locked;
-                                clicked => {
-                                    root.models-folder-raised(index);
-                                }
-                            }
-                            Button {
-                                text: @tr("Remove");
-                                enabled: root.models-folders.length > 1 && !root.read-only && !root.models-folder-locked;
-                                clicked => {
-                                    root.models-folder-removed(index);
-                                }
+                    SettingRow {
+                        title: @tr("Search the internet from the chat");
+                        has-icon: true;
+                        icon: @image-url("icons/search.svg");
+                        tip: @tr("Searches go from this computer to the chosen search engine (DuckDuckGo, or your SearXNG instance). Off by default.");
+                        note: @tr("Searches go to an outside search engine.");
+                        Toggle {
+                            label: @tr("Search the internet from the chat");
+                            show-label: false;
+                            on: root.web-search;
+                            toggled(on) => {
+                                root.search-toggled(on);
                             }
                         }
+                    }
+                    if root.web-search: SettingRow {
+                        title: @tr("Your own SearXNG instance (optional)");
+                        tip: @tr("Its address, for example https://searx.example.org. Empty: DuckDuckGo.");
                         HorizontalLayout {
                             spacing: Theme.space-m;
-                            Button {
-                                text: @tr("Choose folder…");
-                                enabled: !root.read-only && !root.models-folder-locked;
-                                clicked => {
-                                    root.pick-models-folder();
-                                }
-                            }
                             LineEdit {
-                                horizontal-stretch: 1;
-                                accessible-label: @tr("Models folder");
-                                text <=> root.folder-text;
-                                enabled: !root.read-only && !root.models-folder-locked;
+                                width: 220px;
+                                accessible-label: @tr("SearXNG instance");
+                                text <=> root.searxng-text;
                             }
                             Button {
-                                text: @tr("Add folder");
-                                enabled: !root.read-only && !root.models-folder-locked && root.models-folders.length > 0 && root.folder-text != "";
+                                text: @tr("Save");
+                                accessible-label: @tr("Save SearXNG instance");
+                                enabled: root.searxng-text != root.searxng-url;
                                 clicked => {
-                                    root.models-folder-chosen(root.folder-text);
+                                    root.searxng-chosen(root.searxng-text);
                                 }
+                            }
+                        }
+                    }
+                    SettingRow {
+                        title: @tr("Tell the model this computer's hardware");
+                        has-icon: true;
+                        icon: @image-url("icons/chip.svg");
+                        tip: @tr("The chat sends your system, CPU, RAM and GPU to whoever answers. Off by default.");
+                        Toggle {
+                            label: @tr("Tell the model this computer's hardware");
+                            show-label: false;
+                            on: root.tell-hardware;
+                            toggled(on) => {
+                                root.hardware-toggled(on);
                             }
                         }
                     }
                 }
 
-                SettingsSection {
-                    title: @tr("Performance and GPU");
-
-                    // Performance and GPU: sharing
+                if root.tab == 2: Rows {
                     SettingRow {
+                        z: 1;
+                        first: true;
                         title: @tr("Share my GPU and memory");
-                        hint: @tr("Off: this computer uses the network without serving models.");
+                        tip: @tr("Off: this computer uses the network without serving models.");
+                        note: @tr("Changing it restarts IAMule.");
                         Toggle {
                             label: @tr("Share my GPU and memory");
                             show-label: false;
@@ -369,30 +1142,19 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
                     }
-
-                    // Performance and GPU: downloading pieces of the network's models
-                    SettingRow {
-                        title: @tr("Download model pieces");
-                        hint: @tr("On: this node may download by itself the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Before moving up to a bigger model, the app asks you. Off: it serves only what is already on this computer. In Local mode it only downloads if you turned it on yourself.");
-                        Toggle {
-                            label: @tr("Download model pieces");
-                            show-label: false;
-                            on: root.download;
-                            enabled: !root.read-only;
-                            toggled(on) => {
-                                root.download-toggled(on);
-                            }
+                    if root.gpu-name != "": SettingRow {
+                        title: @tr("Graphics card");
+                        Text {
+                            text: root.gpu-name;
+                            color: Theme.muted;
+                            accessible-role: text;
+                            accessible-label: self.text;
                         }
                     }
-                }
-
-                SettingsSection {
-                    title: @tr("Memory");
-
-                    // Memory: RAM share
                     SettingRow {
                         title: @tr("RAM for IAMule");
-                        hint: root.ram-share-fixed != "" ? root.ram-share-fixed : @tr("Share of the free memory (plus what IAMule already uses) the node may take.");
+                        tip: root.ram-share-fixed != "" ? "" : @tr("Share of the free memory (plus what IAMule already uses) the node may take.");
+                        note: root.ram-share-fixed;
                         PercentSlider {
                             label: @tr("RAM for IAMule");
                             minimum: 30;
@@ -401,11 +1163,10 @@ export component SettingsPage inherits Rectangle {
                             value <=> root.ram-draft;
                         }
                     }
-
-                    // Memory: GPU share
                     SettingRow {
                         title: @tr("GPU memory for IAMule");
-                        hint: root.gpu-share-fixed != "" ? root.gpu-share-fixed : @tr("Share of the free memory (plus what IAMule already uses) the node may take.");
+                        tip: root.gpu-share-fixed != "" ? "" : @tr("Share of the free memory (plus what IAMule already uses) the node may take.");
+                        note: root.gpu-share-fixed;
                         PercentSlider {
                             label: @tr("GPU memory for IAMule");
                             minimum: 50;
@@ -414,14 +1175,13 @@ export component SettingsPage inherits Rectangle {
                             value <=> root.gpu-draft;
                         }
                     }
-
-                    // Memory: one save for both, since it restarts the node
+                    // One save for both, since it restarts the node.
                     HorizontalLayout {
                         spacing: Theme.space-m;
                         alignment: end;
                         Text {
-                            text: @tr("Saving restarts the node.");
-                            font-size: Theme.font-body;
+                            text: @tr("Saving restarts IAMule.");
+                            font-size: Theme.font-small;
                             color: Theme.muted;
                             vertical-alignment: center;
                         }
@@ -434,12 +1194,8 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
                     }
-                }
-
-                if root.cuda-status != "": SettingsSection {
-                    title: @tr("NVIDIA acceleration");
-
-                    HorizontalLayout {
+                    // NVIDIA acceleration, only with something to do.
+                    if root.cuda-button != "" || root.cuda-busy: HorizontalLayout {
                         spacing: Theme.space-m;
                         Text {
                             horizontal-stretch: 1;
@@ -460,115 +1216,73 @@ export component SettingsPage inherits Rectangle {
                     }
                 }
 
-                SettingsSection {
-                    title: @tr("Updates");
-
-                    // Updates: whether the app asks GitHub
+                if root.tab == 3: Rows {
                     SettingRow {
-                        title: @tr("Check for updates");
-                        hint: @tr("Once a day the app asks GitHub for the latest release, so GitHub sees this computer's IP address. Off: it only asks when you press Check now.");
+                        z: 1;
+                        first: true;
+                        title: @tr("Download model pieces");
+                        tip: @tr("On: this node may download by itself the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Before moving up to a bigger model, the app asks you. Off: it serves only what is already on this computer. In Local mode it only downloads if you turned it on yourself.");
+                        note: @tr("Changing it restarts IAMule.");
                         Toggle {
-                            label: @tr("Check for updates");
+                            label: @tr("Download model pieces");
                             show-label: false;
-                            on: root.check-updates;
+                            on: root.download;
+                            enabled: !root.read-only;
                             toggled(on) => {
-                                root.updates-toggled(on);
+                                root.download-toggled(on);
                             }
                         }
                     }
-
-                    // Updates: how it stands, asking now, and the button when a release is offered
-                    HorizontalLayout {
+                    SettingRow {
+                        title: @tr("Models folder");
+                        tip: root.models-folder-locked ? @tr("Fixed by the IAMULE_MODELS_DIR variable.") : @tr("New downloads go to the first folder; a file is looked for in order. Changing the list restarts the node. Models already downloaded are not moved.");
+                        note: root.models-folder-locked ? "" : @tr("Changing it restarts IAMule.");
+                    }
+                    for folder[index] in root.models-folders: HorizontalLayout {
                         spacing: Theme.space-m;
                         Text {
                             horizontal-stretch: 1;
-                            text: root.update-status;
+                            text: folder;
                             font-size: Theme.font-body;
-                            color: Theme.muted;
-                            wrap: word-wrap;
+                            color: Theme.text;
+                            overflow: elide;
                             vertical-alignment: center;
                         }
                         Button {
-                            text: @tr("Check now");
-                            enabled: !root.update-checking && !root.update-busy;
+                            text: @tr("Move up");
+                            enabled: index > 0 && !root.read-only && !root.models-folder-locked;
                             clicked => {
-                                root.update-check-clicked();
+                                root.models-folder-raised(index);
                             }
                         }
-                        if root.update-version != "": Button {
-                            text: @tr("Update to {}", root.update-version);
-                            primary: true;
-                            enabled: !root.update-busy;
+                        Button {
+                            text: @tr("Remove");
+                            enabled: root.models-folders.length > 1 && !root.read-only && !root.models-folder-locked;
                             clicked => {
-                                root.update-clicked();
+                                root.models-folder-removed(index);
                             }
                         }
                     }
-                }
-
-                SettingsSection {
-                    title: @tr("Advanced");
-
-                    // Advanced: tray
-                    SettingRow {
-                        title: @tr("Keep running in the tray when closed");
-                        hint: @tr("Off: closing the window quits IAMule and stops the node.");
-                        Toggle {
-                            label: @tr("Keep running in the tray when closed");
-                            show-label: false;
-                            on: root.keep-in-tray;
-                            enabled: true;
-                            toggled(on) => {
-                                root.tray-toggled(on);
+                    HorizontalLayout {
+                        spacing: Theme.space-m;
+                        Button {
+                            text: @tr("Choose folder…");
+                            enabled: !root.read-only && !root.models-folder-locked;
+                            clicked => {
+                                root.pick-models-folder();
                             }
                         }
-                    }
-
-                    // Advanced: what the chat tells the model
-                    SettingRow {
-                        title: @tr("Tell the model this computer's hardware");
-                        hint: @tr("The chat sends your system, CPU, RAM and GPU to whoever answers. Off by default.");
-                        Toggle {
-                            label: @tr("Tell the model this computer's hardware");
-                            show-label: false;
-                            on: root.tell-hardware;
-                            toggled(on) => {
-                                root.hardware-toggled(on);
-                            }
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            accessible-label: @tr("Models folder");
+                            text <=> root.folder-text;
+                            enabled: !root.read-only && !root.models-folder-locked;
                         }
-                    }
-
-                    // Advanced: web search from the chat
-                    SettingRow {
-                        title: @tr("Search the internet from the chat");
-                        hint: @tr("Searches go from this computer to the chosen search engine (DuckDuckGo, or your SearXNG instance). Off by default; applies to new chats.");
-                        Toggle {
-                            label: @tr("Search the internet from the chat");
-                            show-label: false;
-                            on: root.web-search;
-                            toggled(on) => {
-                                root.search-toggled(on);
-                            }
-                        }
-                    }
-
-                    SettingRow {
-                        title: @tr("Your own SearXNG instance (optional)");
-                        hint: @tr("Its address, for example https://searx.example.org. Empty: DuckDuckGo.");
-                        HorizontalLayout {
-                            spacing: Theme.space-m;
-                            LineEdit {
-                                horizontal-stretch: 1;
-                                accessible-label: @tr("SearXNG instance");
-                                text <=> root.searxng-text;
-                            }
-                            Button {
-                                text: @tr("Save");
-                                accessible-label: @tr("Save SearXNG instance");
-                                enabled: root.searxng-text != root.searxng-url;
-                                clicked => {
-                                    root.searxng-chosen(root.searxng-text);
-                                }
+                        Button {
+                            text: @tr("Add folder");
+                            enabled: !root.read-only && !root.models-folder-locked && root.models-folders.length > 0 && root.folder-text != "";
+                            clicked => {
+                                root.models-folder-chosen(root.folder-text);
                             }
                         }
                     }
@@ -577,4 +1291,3 @@ export component SettingsPage inherits Rectangle {
         }
     }
 }
-

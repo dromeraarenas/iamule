@@ -40,6 +40,7 @@ pub enum Refused {
     SlowPdf,
     LockedPdf,
     HeavyPdf,
+    Folder,
 }
 
 impl Refused {
@@ -62,6 +63,7 @@ impl Refused {
             Self::SlowPdf => tr("{} was not attached: reading this PDF takes too long."),
             Self::LockedPdf => tr("{} was not attached: this PDF needs a password."),
             Self::HeavyPdf => tr("{} was not attached: reading this PDF takes too much memory."),
+            Self::Folder => tr("{} was not attached: it is a folder."),
         };
         fill(&why, &[&name])
     }
@@ -103,6 +105,11 @@ pub fn read_picked(
             break;
         }
         let name = file_name(path);
+        // Before the extension: a folder named `a.png` must not reach the media reader.
+        if path.is_dir() {
+            read.push(Err(Refused::Folder.text(&name)));
+            continue;
+        }
         // The text of a PDF that also has pages without any.
         let mut own = None;
         let kind = match media::kind_of(path) {
@@ -122,8 +129,13 @@ pub fn read_picked(
                         Kind::Pdf
                     }
                     text => {
+                        let partial =
+                            (text.as_ref()).is_ok_and(|file| !unread_pages(&file.text).is_empty());
                         let text = text.map(without_breaks);
                         read.push(text.map_err(|why| why.text(&name)));
+                        if partial {
+                            read.push(Err(unread_text(&name)));
+                        }
                         continue;
                     }
                 }
@@ -195,16 +207,20 @@ pub fn read_picked(
             Err(Failure::Code(code)) => match own {
                 // What it has of its own still goes.
                 Some(own) => {
-                    let why =
-                        tr("{}: its pages without text could not be read, so they do not go.");
                     read.push(Ok(without_breaks(own)));
-                    read.push(Err(fill(&why, &[&name])));
+                    read.push(Err(unread_text(&name)));
                 }
                 None => read.push(Err(failure_text(&code, &name))),
             },
         }
     }
     read
+}
+
+/// The notice for a PDF that goes without some of its pages.
+fn unread_text(name: &str) -> String {
+    let why = tr("{}: its pages without text could not be read, so they do not go.");
+    fill(&why, &[&name])
 }
 
 /// The pages of a PDF's text that have none, numbered from 1.
@@ -666,6 +682,7 @@ mod tests {
             Refused::SlowPdf,
             Refused::LockedPdf,
             Refused::HeavyPdf,
+            Refused::Folder,
         ] {
             assert!(why.text("a.bin").contains("a.bin"), "{why:?}");
         }
@@ -720,6 +737,43 @@ mod tests {
             listed: true,
             used: (0, 0),
         }
+    }
+
+    #[test]
+    fn a_folder_is_refused_even_with_a_file_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("notes.txt");
+        fs::create_dir(&folder).unwrap();
+        let read = read_picked(
+            &[folder],
+            &readers(true),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert_eq!(read.len(), 1);
+        assert_eq!(
+            read[0].as_ref().unwrap_err(),
+            &Refused::Folder.text("notes.txt")
+        );
+    }
+
+    #[test]
+    fn a_drop_of_several_files_reads_each_and_says_why_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        fs::write(path("one.txt"), "uno").unwrap();
+        fs::write(path("two.md"), "dos").unwrap();
+        fs::write(path("tool.exe"), b"MZ").unwrap();
+        fs::create_dir(path("photos")).unwrap();
+        let paths = ["one.txt", "photos", "tool.exe", "gone.txt", "two.md"].map(path);
+        let read = read_picked(&paths, &readers(true), &AtomicBool::new(false), &mut |_| {});
+        assert_eq!(read.len(), 5);
+        assert_eq!(read[0].as_ref().unwrap().name, "one.txt");
+        let why = |at: usize| read[at].as_ref().unwrap_err();
+        assert_eq!(why(1), &Refused::Folder.text("photos"));
+        assert_eq!(why(2), &Refused::Unsupported.text("tool.exe"));
+        assert_eq!(why(3), &Refused::Unreadable.text("gone.txt"));
+        assert_eq!(read[4].as_ref().unwrap().name, "two.md");
     }
 
     #[test]
