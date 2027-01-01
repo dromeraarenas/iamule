@@ -21,6 +21,9 @@ pub enum Startup {
     Downloading,
     Loading {
         model: String,
+        /// How much of the weights is read, when that can be told.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<LoadProgress>,
     },
     Warming {
         model: String,
@@ -30,6 +33,17 @@ pub enum Startup {
     Nothing {
         why: Idle,
     },
+}
+
+/// How far a load of weights has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadProgress {
+    /// Bytes read, of the `total` this load has to read.
+    pub done: u64,
+    pub total: u64,
+    /// The time left, once what was read tells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<u64>,
 }
 
 /// Why a node loads nothing.
@@ -68,10 +82,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_loading_phase_without_progress_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("identity.key");
+        std::fs::write(
+            startup_file(&base),
+            r#"{"phase":"loading","model":"qwen3-4b"}"#,
+        )
+        .unwrap();
+        let loading = Startup::Loading {
+            model: "qwen3-4b".into(),
+            progress: None,
+        };
+        assert_eq!(read_startup(&base), Some(loading));
+    }
+
+    #[test]
     fn a_phase_written_beside_the_identity_is_read_back() {
         let dir = tempfile::tempdir().unwrap();
         let loading = Startup::Loading {
             model: "qwen3-4b".into(),
+            progress: Some(LoadProgress {
+                done: 500,
+                total: 1000,
+                eta_secs: Some(12),
+            }),
         };
         write_startup(&dir.path().join("identity.key"), &loading);
         assert!(dir.path().join("identity.startup.json").is_file());

@@ -1,4 +1,4 @@
-//! `/iamule/chat/0.2.0`: ask a node to answer a conversation.
+//! `/iamule/chat/0.3.0`: ask a node to answer a conversation.
 //!
 //! A client opens one stream per question and sends the request; the node,
 //! its coordinator, sends the answer back over the same stream as it is
@@ -9,7 +9,8 @@
 //! ```text
 //! request: model | n u32 | n × ( role | content | reasoning_content | images ) |
 //!          max_tokens ( 0u8 | 1u8 u32 ) |
-//!          n u32 | n × stop | conversation ( 0u8 | 1u8 u64 )
+//!          n u32 | n × stop | conversation ( 0u8 | 1u8 u64 ) |
+//!          scope (see `scope.rs`) | to ( 0u8 | 1u8 len u16 | peer id bytes )
 //! images:  n u32 | n × ( len u32 | the bytes of a PNG, JPEG or WebP )
 //! chunk:   0u8 | utf-8 text to the end of the frame                          (text)
 //!          1u8 | prompt u32 | completion u32 | cached u32 | finish u8          (done)
@@ -21,6 +22,10 @@
 //! node takes the end of the client's side as the client giving up, and stops
 //! answering: over yamux a dropped stream may look just like a closed one.
 //! [`ChatReply`] keeps its side open until it is dropped.
+//!
+//! A question naming another node in `to` is carried there by the node that
+//! takes it, and the answer back: only for a program on its own PC, one hop
+//! (it goes on without `to`), to a node its scope allows.
 
 use std::collections::HashMap;
 use std::io;
@@ -35,13 +40,14 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::protocol::{
-    MAX_MODEL_BYTES, Reader, check_size, invalid, put_count, put_text, read_answer_frame,
+    MAX_MODEL_BYTES, Reader, check_size, invalid, put_count, put_peer, put_text, read_answer_frame,
     read_frame, send_frame, whole,
 };
-use crate::{NetEvent, OwnClients};
+use crate::scope::{Scope, put_scope, read_scope};
+use crate::{Command, NetEvent, OwnClients, open_chat};
 
 /// See the module docs: the client keeps its side open while it waits.
-pub const CHAT_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/chat/0.2.0");
+pub const CHAT_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/chat/0.3.0");
 
 /// A long conversation is a few MB of text at most, and its images 12 MiB more.
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -118,6 +124,10 @@ pub struct ChatRequest {
     /// Chosen by the client and the same on every turn of one conversation,
     /// so the coordinator can reuse what it computed for the earlier turns.
     pub conversation: Option<u64>,
+    /// The PCs the question may reach, the coordinator's work for it included.
+    pub scope: Scope,
+    /// The node that is to answer, if not the one asked: see the module docs.
+    pub to: Option<PeerId>,
 }
 
 /// A piece of the answer. `Done` or `Error` is the last one. `Waiting` says
@@ -184,6 +194,9 @@ pub enum ChatErrorKind {
     CannotSee,
     /// An image of the question cannot be read: no coordinator would.
     BadImage,
+    /// The coordinator does not take a closed question from whoever asked:
+    /// it is not one of the PCs of its list, or is not itself in the scope.
+    NotListed,
     /// Anything else, including an answer cut short.
     Internal,
 }
@@ -216,6 +229,7 @@ impl ChatErrorKind {
             Self::NotCovered => 5,
             Self::CannotSee => 6,
             Self::BadImage => 7,
+            Self::NotListed => 8,
         }
     }
 
@@ -229,12 +243,13 @@ impl ChatErrorKind {
             5 => Self::NotCovered,
             6 => Self::CannotSee,
             7 => Self::BadImage,
+            8 => Self::NotListed,
             _ => Self::Internal,
         }
     }
 }
 
-fn encode_request(req: &ChatRequest) -> io::Result<Vec<u8>> {
+pub(crate) fn encode_request(req: &ChatRequest) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     put_text(&mut buf, &req.model, MAX_MODEL_BYTES, "model name")?;
     put_count(&mut buf, req.messages.len(), MAX_MESSAGES, "messages")?;
@@ -279,6 +294,15 @@ fn encode_request(req: &ChatRequest) -> io::Result<Vec<u8>> {
             buf.extend_from_slice(&id.to_le_bytes());
         }
     }
+    check_chat_scope(&req.scope)?;
+    put_scope(&mut buf, &req.scope)?;
+    match &req.to {
+        None => buf.push(0),
+        Some(to) => {
+            buf.push(1);
+            put_peer(&mut buf, to)?;
+        }
+    }
     check_size(&buf, MAX_REQUEST_BYTES)?;
     Ok(buf)
 }
@@ -294,7 +318,16 @@ fn check_image(len: usize, total: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn decode_request(buf: &[u8]) -> io::Result<ChatRequest> {
+/// A question names who it may reach, never who it may not: that is only for
+/// the calls of whoever coordinates it.
+fn check_chat_scope(scope: &Scope) -> io::Result<()> {
+    match scope {
+        Scope::Except(_) => Err(invalid("a question cannot leave PCs out".into())),
+        Scope::Everyone | Scope::Only(_) => Ok(()),
+    }
+}
+
+pub(crate) fn decode_request(buf: &[u8]) -> io::Result<ChatRequest> {
     let mut r = Reader(buf);
     let model = r.text(MAX_MODEL_BYTES, "model name")?;
     let n = r.count(MAX_MESSAGES, "messages")?;
@@ -345,6 +378,13 @@ fn decode_request(buf: &[u8]) -> io::Result<ChatRequest> {
         1 => Some(r.u64()?),
         tag => return Err(invalid(format!("unknown conversation tag {tag}"))),
     };
+    let scope = read_scope(&mut r)?;
+    check_chat_scope(&scope)?;
+    let to = match r.u8()? {
+        0 => None,
+        1 => Some(r.peer()?),
+        tag => return Err(invalid(format!("unknown forwarding tag {tag}"))),
+    };
     whole(&r)?;
     Ok(ChatRequest {
         model,
@@ -352,6 +392,8 @@ fn decode_request(buf: &[u8]) -> io::Result<ChatRequest> {
         max_tokens,
         stop,
         conversation,
+        scope,
+        to,
     })
 }
 
@@ -524,6 +566,7 @@ pub(crate) async fn accept(
     mut questions: libp2p_stream::IncomingStreams,
     events: mpsc::UnboundedSender<NetEvent>,
     own: OwnClients,
+    relay: Relay,
 ) {
     let gate = Gate::default();
     loop {
@@ -537,7 +580,8 @@ pub(crate) async fn accept(
         let own = own.contains(&peer);
         match gate.admit(peer, own) {
             Admission::Serve(place) => {
-                tokio::spawn(serve(peer, own, stream, events.clone(), place));
+                let (events, relay) = (events.clone(), relay.clone());
+                tokio::spawn(serve(peer, own, stream, events, relay, place));
             }
             Admission::Refuse(place) => {
                 tracing::debug!(%peer, "chat question refused: too many arriving");
@@ -548,6 +592,79 @@ pub(crate) async fn accept(
             }
             Admission::Drop => {
                 tracing::debug!(%peer, "chat question dropped: too many being refused");
+            }
+        }
+    }
+}
+
+/// What a node needs to carry a question of its own PC to another node, as
+/// itself.
+#[derive(Clone)]
+pub(crate) struct Relay {
+    pub(crate) me: PeerId,
+    /// Weak: carrying questions does not keep the node alive.
+    pub(crate) commands: mpsc::WeakUnboundedSender<Command>,
+    pub(crate) chat: libp2p_stream::Control,
+}
+
+impl Relay {
+    /// Asks `to` the question a client put to this node, and sends what it
+    /// answers through `reply`; `own`: the client runs on this PC. Returns once
+    /// `reply` closes, which drops the question put to `to` and so ends it there.
+    async fn carry(
+        self,
+        own: bool,
+        to: PeerId,
+        request: ChatRequest,
+        reply: mpsc::Sender<ChatChunk>,
+    ) {
+        let failed = |kind, message: String| ChatChunk::Error { kind, message };
+        if !own || !request.scope.allows(&to) {
+            // Not listed is what `to` itself says: a client this node does not know as
+            // its owner's was not refused by the PC it asks for.
+            let (kind, why) = match own {
+                false => (
+                    ChatErrorKind::Internal,
+                    "only programs on this PC ask through it",
+                ),
+                true => (
+                    ChatErrorKind::NotListed,
+                    "the question may not reach that PC",
+                ),
+            };
+            let _ = reply.send(failed(kind, why.into())).await;
+            return;
+        }
+        let Some(commands) = self.commands.upgrade() else {
+            return;
+        };
+        let asked = tokio::select! {
+            asked = open_chat(&commands, self.chat.clone(), to, &request) => asked,
+            () = reply.closed() => return,
+        };
+        drop(commands);
+        let mut answer = match asked {
+            Ok(answer) => answer,
+            Err(e) => {
+                let why = format!("cannot reach {to}: {e:#}");
+                let _ = reply.send(failed(ChatErrorKind::Internal, why)).await;
+                return;
+            }
+        };
+        loop {
+            // Cut short only when nothing will read it again.
+            let chunk = tokio::select! {
+                chunk = answer.next() => chunk,
+                () = reply.closed() => return,
+            };
+            let chunk = match chunk {
+                Some(Ok(chunk)) => chunk,
+                Some(Err(e)) => failed(ChatErrorKind::Internal, format!("{e:#}")),
+                None => return,
+            };
+            let last = chunk.is_last();
+            if reply.send(chunk).await.is_err() || last {
+                return;
             }
         }
     }
@@ -652,7 +769,8 @@ async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
 }
 
 /// Answers one question that came in on `stream`: reads the request, hands
-/// it to the consumer as [`NetEvent::ChatRequest`], and forwards the chunks
+/// it to the consumer as [`NetEvent::ChatRequest`] (or to `relay` if it names
+/// another node), and forwards the chunks
 /// the consumer sends to the client until the last one. Stops early, closing
 /// the consumer's channel, if the client goes away.
 async fn serve(
@@ -660,12 +778,13 @@ async fn serve(
     own: bool,
     stream: Stream,
     events: mpsc::UnboundedSender<NetEvent>,
+    relay: Relay,
     arriving: ArrivingPlace,
 ) {
     let (mut reader, mut writer) = stream.split();
     let read = timeout(REQUEST_TIMEOUT, read_request(&mut reader)).await;
     drop(arriving);
-    let request = match read {
+    let mut request = match read {
         Ok(Ok(request)) => request,
         Ok(Err(e)) => {
             tracing::debug!(%peer, "unreadable chat request: {e}");
@@ -677,16 +796,21 @@ async fn serve(
         }
     };
     let (reply, mut chunks) = mpsc::channel(REPLY_BUFFER);
-    if events
-        .send(NetEvent::ChatRequest {
-            peer,
-            own,
-            request,
-            reply,
-        })
-        .is_err()
-    {
-        return;
+    match request.to.take() {
+        Some(to) if to != relay.me => {
+            tokio::spawn(relay.carry(own, to, request, reply));
+        }
+        _ => {
+            let asked = NetEvent::ChatRequest {
+                peer,
+                own,
+                request,
+                reply,
+            };
+            if events.send(asked).is_err() {
+                return;
+            }
+        }
     }
     // The client sends nothing more: anything read means it is gone.
     let gone = async {
@@ -747,6 +871,8 @@ mod tests {
             max_tokens: Some(256),
             stop: vec!["</s>".into(), "\n\n".into()],
             conversation: Some(u64::MAX - 7),
+            scope: Scope::Everyone,
+            to: None,
         }
     }
 
@@ -852,7 +978,11 @@ mod tests {
     async fn the_new_error_kinds_round_trip() {
         assert_eq!(ChatErrorKind::CannotSee.code(), 6);
         assert_eq!(ChatErrorKind::BadImage.code(), 7);
-        for kind in [ChatErrorKind::CannotSee, ChatErrorKind::BadImage] {
+        for kind in [
+            ChatErrorKind::CannotSee,
+            ChatErrorKind::BadImage,
+            ChatErrorKind::NotListed,
+        ] {
             assert_eq!(ChatErrorKind::from_code(kind.code()), kind);
         }
     }
@@ -867,6 +997,8 @@ mod tests {
             max_tokens: None,
             stop: vec![],
             conversation: None,
+            scope: Scope::Everyone,
+            to: None,
         };
         assert_eq!(roundtrip_request(&bare).await, bare);
     }

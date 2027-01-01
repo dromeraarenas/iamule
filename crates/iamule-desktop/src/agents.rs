@@ -21,6 +21,11 @@ pub struct Agent {
     pub model: Option<String>,
     pub created: u64,
     pub revoked: bool,
+    /// Whether its dangerous calls are held for the person; `None` from an API
+    /// that does not hold any.
+    pub brake: Option<bool>,
+    /// Folders it may change files in without being asked.
+    pub folders: Vec<String>,
     pub requests: u64,
     pub last: Option<u64>,
     /// Requests in flight now; `None` when it has none (or the API is older).

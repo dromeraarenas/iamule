@@ -1,0 +1,281 @@
+// The bottom of a chat: the bar of what is being loaded and the box to write in.
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icon } from "icon.slint";
+import { Hint } from "sidebar.slint";
+
+// What is being loaded, with its percentage, over a thin bar. It only exists while
+// something loads, so its animation only runs then.
+export component LoadBar inherits Rectangle {
+    // "Loading model" or "Downloading model".
+    in property <string> label;
+    // Below 0 when the load says no figures.
+    in property <float> fraction;
+    // Which model it is about: with it or the label changing, another load starts.
+    in property <string> subject;
+    // Only a download leads somewhere.
+    in property <bool> clickable;
+    callback pressed();
+    function press() {
+        if (root.clickable) {
+            root.pressed();
+        }
+    }
+    function restart() {
+        root.reached = 0;
+        root.follow();
+    }
+    changed subject => {
+        root.restart();
+    }
+    changed label => {
+        root.restart();
+    }
+    property <bool> known: root.fraction >= 0;
+    // Above 1, full with no percentage to say.
+    property <bool> said: root.known && root.fraction <= 1;
+    // It never goes back within a load; a figure far behind is another load.
+    property <float> reached;
+    property <float> drawn: root.reached;
+    animate drawn { duration: 400ms; easing: ease-out; }
+    // 100 % is not shown: what is loaded is not ready yet.
+    property <string> percent: min(99, round(max(root.reached, root.fraction) * 100)) + " %";
+    property <float> sweep: mod(animation-tick(), 1400ms) / 1400ms;
+    function follow() {
+        if (root.fraction > root.reached || root.reached - root.fraction > 0.5) {
+            root.reached = max(0, root.fraction);
+        }
+    }
+    init => {
+        root.follow();
+    }
+    changed fraction => {
+        root.follow();
+    }
+
+    accessible-role: progress-indicator;
+    accessible-label: root.said ? root.label + " " + root.percent : root.label;
+    accessible-value: root.said ? root.percent : "";
+    accessible-action-default => {
+        root.press();
+    }
+
+    focus := FocusScope {
+        width: 0px;
+        enabled: root.clickable;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.press();
+                return accept;
+            }
+            reject
+        }
+    }
+    if focus.has-focus: Rectangle {
+        border-width: 1px;
+        border-color: Theme.accent;
+        border-radius: Theme.radius-s;
+    }
+    // Only as tall as its text and bar.
+    vertical-stretch: 0;
+    height: lines.preferred-height;
+    lines := VerticalLayout {
+        spacing: Theme.space-xs;
+        HorizontalLayout {
+            Text {
+                horizontal-stretch: 1;
+                text: root.label;
+                color: Theme.muted;
+                font-size: Theme.font-small;
+                accessible-role: none;
+            }
+            if root.said: Text {
+                text: root.percent;
+                color: Theme.muted;
+                font-size: Theme.font-small;
+                accessible-role: none;
+            }
+        }
+        track := Rectangle {
+            height: 4px;
+            border-radius: self.height / 2;
+            background: Theme.border;
+            clip: true;
+            if root.known: Rectangle {
+                x: 0px;
+                width: track.width * min(1, max(0, root.drawn));
+                background: Theme.accent;
+                clip: true;
+                Rectangle {
+                    width: 80px;
+                    x: (parent.width + self.width) * root.sweep - self.width;
+                    background: @linear-gradient(90deg, transparent 0%, Theme.shine 50%, transparent 100%);
+                }
+            }
+            if !root.known: Rectangle {
+                width: track.width * 0.3;
+                x: (track.width - self.width) * (root.sweep < 0.5 ? root.sweep * 2 : 2 - root.sweep * 2);
+                background: Theme.accent;
+            }
+        }
+    }
+    TouchArea {
+        enabled: root.clickable;
+        mouse-cursor: root.clickable ? pointer : default;
+        clicked => {
+            root.press();
+        }
+    }
+}
+
+// The text being written: its lines wrap and the box grows with them, up to eight;
+// from there it scrolls, with the cursor in sight. Enter sends, Shift+Enter breaks.
+export component Composer inherits Rectangle {
+    in property <string> label;
+    in property <string> placeholder;
+    in-out property <string> text <=> input.text;
+    callback accepted();
+    out property <bool> focused: input.has-focus;
+    public function take-focus() {
+        input.focus();
+    }
+    property <length> line: probe.preferred-height;
+    property <length> full: max(measure.preferred-height, root.line);
+    // The text's width: room is left for the scrollbar.
+    property <length> wide: root.width - Theme.scrollbar;
+
+    height: min(root.full, 8 * root.line);
+    accessible-role: text-input;
+    accessible-label: root.label;
+    accessible-value: root.text;
+    accessible-action-default => {
+        root.take-focus();
+    }
+    accessible-action-set-value(value) => {
+        root.text = value;
+    }
+    changed text => {
+        if (root.text == "") {
+            scroll.viewport-y = 0px;
+        }
+    }
+
+    // Only to see Enter before the field does: it never holds the focus itself.
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if (event.text == Key.Return && !event.modifiers.shift) {
+                // An input method still composing: its Enter sends nothing.
+                if (input.preedit-text == "") {
+                    root.accepted();
+                }
+                return accept;
+            }
+            reject
+        }
+        scroll := ScrollView {
+            width: 100%;
+            height: 100%;
+            viewport-width: self.visible-width;
+            viewport-height: max(self.visible-height, root.full);
+            // A TextInput does not say how tall it gets when it wraps: unseen Texts do.
+            probe := Text {
+                visible: false;
+                text: "M";
+                accessible-role: none;
+            }
+            measure := Text {
+                x: 0px;
+                y: 0px;
+                width: root.wide;
+                visible: false;
+                text: input.text + " ";
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+            if input.text == "": Text {
+                x: 0px;
+                y: 0px;
+                text: root.placeholder;
+                color: Theme.muted;
+                accessible-role: none;
+            }
+            input := TextInput {
+                x: 0px;
+                y: 0px;
+                width: root.wide;
+                height: root.full;
+                color: Theme.text;
+                single-line: false;
+                wrap: word-wrap;
+                cursor-position-changed(at) => {
+                    if (at.y + scroll.viewport-y < 0px) {
+                        scroll.viewport-y = -at.y;
+                    } else if (at.y + root.line + scroll.viewport-y > root.height) {
+                        scroll.viewport-y = root.height - at.y - root.line;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The one round button of the box: it sends, or stops what is being written.
+export component RoundButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> stop;
+    in property <bool> enabled: true;
+    callback pressed();
+    function press() {
+        if (root.enabled) {
+            root.pressed();
+        }
+    }
+
+    width: 34px;
+    height: 34px;
+    border-radius: self.height / 2;
+    background: root.enabled ? Theme.accent : Theme.border;
+    border-width: focus.has-focus && root.enabled ? 2px : 0px;
+    border-color: Theme.text;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        root.press();
+    }
+    if !root.stop: Icon {
+        source: @image-url("icons/send.svg");
+        colorize: Theme.on-accent;
+        size: 18px;
+    }
+    if root.stop: Rectangle {
+        width: 12px;
+        height: 12px;
+        border-radius: Theme.radius-xs;
+        background: Theme.on-accent;
+    }
+    focus := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.press();
+                return accept;
+            }
+            reject
+        }
+    }
+    area := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.press();
+        }
+    }
+    if area.has-hover: Hint {
+        x: root.width - self.width;
+        y: -self.height - Theme.space-xs;
+        text: root.label;
+    }
+}

@@ -1,14 +1,15 @@
-//! `/iamule/stage/0.5.0`: run a range of transformer layers on a peer.
+//! `/iamule/stage/0.6.0`: run a range of transformer layers on a peer.
 //!
 //! The client sends the hidden states entering a stage and gets back the hidden
 //! states leaving it. Every message is length-prefixed little-endian binary:
 //!
 //! ```text
-//! request:  asker_len u16 | asker bytes | session u64 | visit u8 | offset u32 | until u32
+//! request:  session u64 | visit u8 | offset u32 | until u32
 //!           | model_len u16 | model utf-8
 //!           | layers_start u32 | layers_end u32 | rows u32 | cols u32 | rows*cols f32
 //!           | positions: 0u8 | base u32                        (text)
 //!           |            1u8 | rows × (t u32 | h u32 | w u32)  (media)
+//!           | scope (see `scope.rs`)
 //! response: 0u8 | rows u32 | cols u32 | rows*cols f32 | compute_micros u32   (ok)
 //!           1u8 | len u32 | utf-8 message                 (error)
 //! ```
@@ -21,11 +22,9 @@
 //! that runs a node's trunk and, apart, a disk tramo of it detached from the trunk
 //! visits it twice, and each visit keeps its own caches there.
 //!
-//! `asker` is the PC whose question this is, even when a coordinator chose the
-//! chain and made the call. A node does not trust it from the network: it
-//! charges its quota, and keeps its caches, to the peer that sent the call (a
-//! coordinator's calls for several PCs share its quota). Only calls this node
-//! makes to itself keep the `asker` its own coordinator set.
+//! A request does not say whose question it is: a node charges its quota, and
+//! keeps its caches, to the peer whose connection brought the call (a
+//! coordinator's calls for several PCs share its quota).
 //!
 //! `offset` is only how many positions of `session` the stage must already hold
 //! in its KV cache. The stage drops anything beyond it before running, which is
@@ -35,6 +34,9 @@
 //! picture is no longer its place in the cache. Text is `0u8` and the position of
 //! the first row. A node older than this format would ignore them and compute
 //! wrong, hence the protocol's name. A request is read to its last byte.
+//!
+//! `scope` are the PCs the question behind the call may reach: the node asks no
+//! other for anything the call needs (experts).
 //!
 //! A request with `rows == 0` and no values tells the node a turn is over (the client
 //! finished it, or cut it), its positions a run from 0: `offset == 0` means nothing
@@ -56,7 +58,9 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::request_response;
 use libp2p::{PeerId, StreamProtocol};
 
-pub const STAGE_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/stage/0.5.0");
+use crate::scope::{Scope, put_scope, read_scope};
+
+pub const STAGE_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/stage/0.6.0");
 
 /// Prefix of the stage error that says the session's KV cache is gone (the
 /// node restarted, or dropped it after `SESSION_TTL`). A client that sees it
@@ -148,8 +152,9 @@ pub enum StagePositions {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StageRequest {
-    /// The PC whose question this is: the one the node charges and keeps the
-    /// cache for, not the coordinator that relayed the call.
+    /// The PC the node charges and keeps the cache for. Never sent: whoever
+    /// receives a call takes it from its connection, and only this node's own
+    /// work loop is told it by its coordinator.
     pub asker: PeerId,
     /// The model the client runs, as nodes announce it.
     pub model: String,
@@ -165,6 +170,8 @@ pub struct StageRequest {
     pub hidden: Activations,
     /// As many as `hidden` has rows, when they are a grid.
     pub positions: StagePositions,
+    /// The PCs the question may reach.
+    pub scope: Scope,
 }
 
 pub type StageResponse = Result<Activations, String>;
@@ -229,9 +236,14 @@ impl request_response::Codec for StageCodec {
     }
 }
 
+/// The `asker` of a request just decoded, until its receiver puts the peer that
+/// sent it: nobody's identity.
+pub(crate) fn no_asker() -> PeerId {
+    PeerId::from_bytes(&[0, 0]).expect("an empty identity multihash")
+}
+
 /// A stage request as it travels, without the frame around it.
 pub(crate) fn put_stage_request(buf: &mut Vec<u8>, req: &StageRequest) -> io::Result<()> {
-    put_peer(buf, &req.asker)?;
     buf.extend_from_slice(&req.session.to_le_bytes());
     buf.push(req.visit);
     buf.extend_from_slice(&req.offset.to_le_bytes());
@@ -239,7 +251,8 @@ pub(crate) fn put_stage_request(buf: &mut Vec<u8>, req: &StageRequest) -> io::Re
     put_model(buf, &req.model)?;
     put_layers(buf, &req.layers)?;
     put_activations(buf, &req.hidden);
-    put_positions(buf, &req.positions, req.hidden.rows)
+    put_positions(buf, &req.positions, req.hidden.rows)?;
+    put_scope(buf, &req.scope)
 }
 
 /// The positions of the `rows` rows just written, which the grid does not repeat.
@@ -613,11 +626,15 @@ impl<'a> Reader<'a> {
         Ok(layers)
     }
 
+    /// What [`put_peer`] wrote.
+    pub(crate) fn peer(&mut self) -> io::Result<PeerId> {
+        let len = self.u16()? as usize;
+        PeerId::from_bytes(self.take(len)?).map_err(|e| invalid(format!("bad peer id: {e}")))
+    }
+
     /// What [`put_stage_request`] wrote.
     pub(crate) fn stage_request(&mut self) -> io::Result<StageRequest> {
-        let len = self.u16()? as usize;
-        let asker = PeerId::from_bytes(self.take(len)?)
-            .map_err(|e| invalid(format!("bad asker id: {e}")))?;
+        let asker = no_asker();
         let session = self.u64()?;
         let visit = self.u8()?;
         let offset = self.u32()?;
@@ -626,6 +643,7 @@ impl<'a> Reader<'a> {
         let layers = self.layers()?;
         let hidden = self.activations()?;
         let positions = self.positions(&hidden)?;
+        let scope = read_scope(self)?;
         Ok(StageRequest {
             asker,
             model,
@@ -636,6 +654,7 @@ impl<'a> Reader<'a> {
             until,
             hidden,
             positions,
+            scope,
         })
     }
 
@@ -873,14 +892,9 @@ mod tests {
         assert!(read_frame(&mut wire, MAX_MESSAGE_BYTES).await.unwrap() == body);
     }
 
-    /// A fixed PC, so a request stays equal across an encode and a decode.
-    fn asker() -> PeerId {
-        PeerId::from_bytes(&[0, 2, 1, 1]).unwrap()
-    }
-
     fn sample_request() -> StageRequest {
         StageRequest {
-            asker: asker(),
+            asker: no_asker(),
             model: "Qwen3-30B-A3B-Q4_K_M.gguf".into(),
             layers: 12..24,
             session: 7,
@@ -894,6 +908,7 @@ mod tests {
                 compute_micros: 0,
             },
             positions: StagePositions::Run(42),
+            scope: Scope::Everyone,
         }
     }
 
@@ -1010,9 +1025,9 @@ mod tests {
         let good = encode(sample_request()).await.unwrap();
         let mut longer = good.clone();
         longer.push(0);
-        // `Run` is the last thing: its tag, then its base.
+        // `Run`'s tag and base, then the scope's tag, end it.
         let mut unknown = good.clone();
-        unknown[good.len() - 5] = 7;
+        unknown[good.len() - 6] = 7;
         for bad in [longer, unknown] {
             let err = decode(&bad).await.unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -1021,11 +1036,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_of_the_old_protocol_is_refused() {
-        // Stage 0.4.0 ended at the activations.
+        // Stage 0.4.0 ended at the activations, 0.5.0 at the positions.
         let new = raw(b"m", (0, 1));
         assert!(decode(&new).await.is_ok());
-        let err = decode(&new[..new.len() - 5]).await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        for cut in [6, 1] {
+            let err = decode(&new[..new.len() - cut]).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[tokio::test]
@@ -1054,7 +1071,7 @@ mod tests {
             "{CACHE_LOST}: session 7 has no cache"
         )));
         assert!(!is_cache_lost("layer 3 exploded"));
-        assert_eq!(STAGE_PROTOCOL.as_ref(), "/iamule/stage/0.5.0");
+        assert_eq!(STAGE_PROTOCOL.as_ref(), "/iamule/stage/0.6.0");
     }
 
     #[test]
@@ -1087,7 +1104,6 @@ mod tests {
     #[tokio::test]
     async fn a_request_cut_right_after_offset_is_a_read_error() {
         let mut buf = Vec::new();
-        put_peer(&mut buf, &asker()).unwrap();
         buf.extend_from_slice(&1u64.to_le_bytes());
         buf.push(0); // visit
         buf.extend_from_slice(&0u32.to_le_bytes());
@@ -1095,20 +1111,18 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
-    /// The identity of the asking PC travels with a call, and a corrupt one is
-    /// refused before anything runs on its behalf.
     #[tokio::test]
-    async fn a_request_carries_the_pc_that_asked() {
-        let req = sample_request();
-        let back = decode(&encode(req.clone()).await.unwrap()).await.unwrap();
-        assert_eq!(back.asker, req.asker);
-        let mut bad = Vec::new();
-        bad.extend_from_slice(&1u16.to_le_bytes());
-        bad.push(0xff);
-        assert_eq!(
-            decode(&bad).await.unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
+    async fn a_stage_request_names_no_asker() {
+        let secret = PeerId::random();
+        let named = StageRequest {
+            asker: secret,
+            ..sample_request()
+        };
+        let sent = encode(named).await.unwrap();
+        let id = secret.to_bytes();
+        assert!(!sent.windows(id.len()).any(|w| w == id));
+        assert_eq!(sent, encode(sample_request()).await.unwrap());
+        assert_eq!(decode(&sent).await.unwrap().asker, no_asker());
     }
 
     async fn decode(buf: &[u8]) -> io::Result<StageRequest> {
@@ -1131,7 +1145,6 @@ mod tests {
     /// A request with this model name (raw bytes) and layers, and no rows.
     fn raw(model: &[u8], layers: (u32, u32)) -> Vec<u8> {
         let mut buf = Vec::new();
-        put_peer(&mut buf, &asker()).unwrap();
         buf.extend_from_slice(&1u64.to_le_bytes());
         buf.push(0); // visit
         buf.extend_from_slice(&0u32.to_le_bytes());
@@ -1143,6 +1156,7 @@ mod tests {
         buf.extend_from_slice(&[0u8; 8]);
         buf.push(0); // positions: a run
         buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.push(0); // scope: everyone
         buf
     }
 
@@ -1178,7 +1192,6 @@ mod tests {
     #[tokio::test]
     async fn rejects_truncated_activations() {
         let mut buf = Vec::new();
-        put_peer(&mut buf, &asker()).unwrap();
         buf.extend_from_slice(&1u64.to_le_bytes());
         buf.push(0); // visit
         buf.extend_from_slice(&0u32.to_le_bytes());

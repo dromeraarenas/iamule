@@ -12,17 +12,17 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iamule_control::{
-    ControlError, DOWNLOAD_FILE, Governance, LOAN_SECS, Loan, MODEL_FILE, Mode, Owner,
+    ControlError, DOWNLOAD_FILE, Governance, LOAN_SECS, Level, Loan, MODEL_FILE, Mode, Owner,
     PANEL_ORIGIN, Startup, Supervisor, UPGRADE_FILE, answer_unpinned, api_addr, beside, config_dir,
-    default_identity, end_loan, expire_loan, lend, read_loan, read_saved_download, read_selected,
-    read_startup, read_status_json, release_old_pin, status_json_file, unpinned_notice,
-    write_atomic, write_switch,
+    default_identity, end_loan, expire_loan, last_lent, lend, read_loan, read_saved_download,
+    read_selected, read_startup, read_status_json, release_old_pin, status_json_file,
+    unpinned_notice, write_atomic, write_switch,
 };
 use iamule_desktop::agent_config;
 use iamule_desktop::agents::{Agent, AgentsReply, Entry};
 use iamule_desktop::attach::{self, Readers, TEXT_EXTENSIONS};
 use iamule_desktop::autostart;
-use iamule_desktop::bridge::{Models, set_order_notice};
+use iamule_desktop::bridge::{Draft, Models, set_order_notice};
 use iamule_desktop::chat::{self, Event, Request};
 use iamule_desktop::chats::{Attachment, ChatStore, Source};
 use iamule_desktop::client::{self, Fetch, Order};
@@ -37,6 +37,7 @@ use iamule_desktop::control::{
 };
 use iamule_desktop::cuda::{self, Cuda};
 use iamule_desktop::downloads::Downloads;
+use iamule_desktop::drops::{Change, DROP_SETTLE, Drops};
 use iamule_desktop::export;
 use iamule_desktop::hardware::Pc;
 use iamule_desktop::i18n::{self, fill, tr};
@@ -47,6 +48,8 @@ use iamule_desktop::media::{self, Kind, MediaReader};
 use iamule_desktop::pdf;
 use iamule_desktop::pdftext::{self, PdfReader};
 use iamule_desktop::preview;
+use iamule_desktop::questions::{self, Prompt};
+use iamule_desktop::scope::{self, OwnPeers, OwnScope};
 use iamule_desktop::search::{self, Engine};
 use iamule_desktop::session::ChatSession;
 use iamule_desktop::settings::{
@@ -64,8 +67,10 @@ use iamule_desktop::update::{
     step_text, to_ask, write_asked, write_checked,
 };
 use iamule_desktop::view;
-use iamule_desktop::{AppWindow, ChatModelState, Page, StartupRow, Tray};
+use iamule_desktop::{AppWindow, ChatModelState, OwnPcs, Page, StartupRow, Tray};
 use iamule_update::{InstallerOptions, Release, Step, Version, release_page};
+use slint::winit_030::winit::event::WindowEvent;
+use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{
     CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
 };
@@ -165,6 +170,16 @@ fn stop_orphans(identity: &Path, api_http: &str) {
     if matches!(supervisor.governance(), Governance::Running(Owner::App)) {
         supervisor.stop();
     }
+}
+
+/// Whether the node's phase file was written after `at`, in Unix seconds.
+fn ready_since(identity: &Path, at: u64) -> bool {
+    let written =
+        std::fs::metadata(iamule_control::startup_file(identity)).and_then(|file| file.modified());
+    written.is_ok_and(|written| {
+        let since = written.duration_since(std::time::UNIX_EPOCH);
+        since.is_ok_and(|since| since.as_secs() > at)
+    })
 }
 
 /// The installation's local token, read once it can be: the app sends it beside the
@@ -273,6 +288,10 @@ enum FromApi {
     Library(Option<Library>),
     /// Every transfer of the node and the API; `None` if the API did not give them.
     Downloads(Option<Downloads>),
+    /// The person's own PCs; `None` if the API did not give them.
+    OwnPeers(Option<OwnPeers>),
+    /// What the calls held for the person are doing.
+    Questions(questions::Event),
     /// The answer to an order of the person.
     Ordered(Result<Agent, String>, Order),
     /// An event of the answer of a chat generation.
@@ -321,8 +340,17 @@ fn poll_cuda(node_exe: PathBuf, tx: mpsc::Sender<FromApi>) {
     });
 }
 
+/// The folder an agent may be allowed to change files in.
+fn pick_agent_folder(start: &Path) -> Option<PathBuf> {
+    pick_folder_titled(&tr("Folder for the agent"), start)
+}
+
 fn pick_folder(start: &Path) -> Option<PathBuf> {
-    let mut dialog = rfd::FileDialog::new().set_title("Carpeta de modelos");
+    pick_folder_titled("Carpeta de modelos", start)
+}
+
+fn pick_folder_titled(title: &str, start: &Path) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
     if start.is_absolute() {
         dialog = dialog.set_directory(start);
     }
@@ -360,6 +388,10 @@ struct State {
     library: RefCell<Option<Library>>,
     /// What this PC serves by the person's wish, as read on the last poll.
     duty: RefCell<view::Duty>,
+    /// Whether no own PC was in a group that is on when last read.
+    own_empty: Cell<Option<bool>>,
+    /// Who receives the questions.
+    level: RefCell<scope::Choice>,
     /// A model picked in the chat that was not ready: its orders go on once it is.
     choose_when_ready: RefCell<Option<String>>,
     /// The model the chat last ordered what it needs for (see `prepare_chat_model`), so a
@@ -438,6 +470,8 @@ struct State {
     /// Set to have the next poll read the catalogue again; the poller also keeps it set
     /// while something is being fetched.
     reread_library: Arc<AtomicBool>,
+    /// A load or a question is waited for: the status is asked twice as often.
+    hurry: Arc<AtomicBool>,
     /// When the person last changed, from this app, what this PC serves.
     duty_changed_at: Cell<Option<Instant>>,
     /// Why the last pin or return to Auto failed; empty once one works.
@@ -516,6 +550,8 @@ impl State {
             last_poll: RefCell::new(None),
             library: RefCell::new(None),
             duty: RefCell::default(),
+            level: RefCell::default(),
+            own_empty: Cell::new(None),
             choose_when_ready: RefCell::new(None),
             chat_picked: RefCell::new(None),
             asking: RefCell::new(None),
@@ -554,6 +590,7 @@ impl State {
             upgrade_asked: RefCell::default(),
             upgrade_declined: RefCell::default(),
             reread_library: Arc::default(),
+            hurry: Arc::default(),
             duty_changed_at: Cell::default(),
             duty_error: RefCell::default(),
             retry_waits: Cell::default(),
@@ -691,13 +728,75 @@ impl State {
     /// Auto it names none: each turn goes to whichever is best then, and the message
     /// stays the same all the chat (the nodes' cache).
     fn system_for(&self, fixed: Option<&str>) -> String {
+        chat::system_prompt(fixed, self.hardware().as_deref(), self.searches())
+    }
+
+    /// What the model is told of this PC, if the person lets it.
+    fn hardware(&self) -> Option<String> {
         let status = self.status.borrow();
-        let hardware = self.tell_hardware.get().then(|| {
+        self.tell_hardware.get().then(|| {
             let device = status.as_ref().map(|s| s.nodes.local.device.as_str());
             let gpu = device.filter(|d| !matches!(*d, "" | "cpu" | "unknown"));
             self.this_pc.get_or_init(Pc::read).describe(gpu)
-        });
-        chat::system_prompt(fixed, hardware.as_deref(), self.search.get())
+        })
+    }
+
+    /// Whether the chat searches the web now: the switch of Settings, and never while
+    /// the questions are limited to some PCs, which a search would leave.
+    fn searches(&self) -> bool {
+        self.search.get() && !scope::closed(self.level.borrow().shown())
+    }
+
+    /// Gives the session who receives its questions, and what follows from that.
+    fn apply_level(&self) {
+        let (level, searches) = (self.level.borrow().shown(), self.searches());
+        let mut session = self.session.borrow_mut();
+        session.set_level(level);
+        session.set_search(searches);
+    }
+
+    /// Saves `level` as who may answer the person. `false` if it already was.
+    fn choose_level(&self, level: Level, orders: &mpsc::Sender<Order>) -> bool {
+        let Some(number) = self.level.borrow_mut().choose(level) else {
+            return false;
+        };
+        // One thread sends the orders, one at a time: they arrive as pressed.
+        let _ = orders.send(Order::SetLevel(level, number));
+        self.level_changed();
+        true
+    }
+
+    /// The groups on are now `empty` or not. Followed only as that changes, so that a level
+    /// chosen elsewhere stands; but with nobody in them, the first time too: the app may
+    /// have closed before it said so, and no question would be answered.
+    fn on_groups(&self, empty: bool, orders: &mpsc::Sender<Order>) {
+        // Not noted while there is no level to change.
+        if self.level.borrow().shown().is_none() {
+            return;
+        }
+        let before = self.own_empty.replace(Some(empty));
+        if before != Some(empty) && (empty || before.is_some()) {
+            self.follow_list(empty, orders);
+        }
+    }
+
+    /// With "only my groups" on, the level that goes with groups on that are now `empty` or
+    /// not: a computer added may answer from then on.
+    fn follow_list(&self, empty: bool, orders: &mpsc::Sender<Order>) {
+        let (from, to) = match empty {
+            true => (Level::MyPcs, Level::ThisPc),
+            false => (Level::ThisPc, Level::MyPcs),
+        };
+        if self.level.borrow().shown() == Some(from) {
+            self.choose_level(to, orders);
+        }
+    }
+
+    /// The level changed from this window: all that depends on it, at once.
+    fn level_changed(&self) {
+        self.apply_level();
+        self.update_system();
+        self.read_duty();
     }
 
     /// Gives the session the system message for the chats that start from now on.
@@ -705,6 +804,7 @@ impl State {
         let mut session = self.session.borrow_mut();
         let system = self.system_for(session.open().model.as_deref());
         session.set_system(system);
+        session.set_hardware(self.hardware());
     }
 
     /// Whether the node may still be loading its model, so that a refusal for lack of
@@ -886,11 +986,39 @@ impl State {
     /// The model of the question about to be asked, of whatever chat; else the one
     /// chosen in the open chat. `None` is Auto.
     fn question_model(&self) -> Option<String> {
-        let session = self.session.borrow();
-        match session.next_queued() {
-            Some((_, model)) if !self.retry_waits.get() => model.map(str::to_string),
-            _ => session.open().model.clone(),
+        let asked = {
+            let session = self.session.borrow();
+            match session.next_queued() {
+                Some((_, model)) if !self.retry_waits.get() => model.map(str::to_string),
+                _ => session.open().model.clone(),
+            }
+        };
+        asked.or_else(|| self.auto_here())
+    }
+
+    /// What Auto is while only this PC may answer: a model it holds whole, or else the one
+    /// it was lent to last, which it takes again. The network's, of which it may hold a
+    /// part, would answer nothing.
+    fn auto_here(&self) -> Option<String> {
+        if self.level.borrow().shown() != Some(Level::ThisPc) {
+            return None;
         }
+        let duty = self.duty.borrow();
+        let held = duty.allowed.as_ref()?;
+        let last = last_lent(&self.identity());
+        if held.is_empty() {
+            return last.filter(|id| {
+                view::library_model(self.library.borrow().as_ref(), id)
+                    .is_some_and(|m| matches!(m.status.as_str(), "listo" | "en disco"))
+            });
+        }
+        (last.filter(|id| held.contains(id))).or_else(|| held.first().cloned())
+    }
+
+    /// A question about to be sent in Auto names the model it waited for.
+    fn note_auto_here(&self) {
+        let here = self.auto_here();
+        self.session.borrow_mut().set_auto_here(here);
     }
 
     /// As [`Self::question_model`], looking only at the questions of the open chat.
@@ -908,6 +1036,10 @@ impl State {
     fn chat_waits(&self) -> Option<String> {
         let model = self.question_model();
         let library = self.library.borrow();
+        // Held whole by PCs it may reach, it is asked at once.
+        if self.answerable_now() {
+            return None;
+        }
         match model.as_deref() {
             Some(id) => (!view::chat_model_ready(library.as_ref(), &self.duty.borrow(), id))
                 .then(|| id.to_string()),
@@ -981,6 +1113,7 @@ impl State {
             return None;
         }
         self.session.borrow().next_queued()?;
+        self.note_auto_here();
         match self.chat_waits() {
             Some(id) => {
                 // Its orders, if nobody gave them yet (the chat came from disk).
@@ -1025,6 +1158,8 @@ impl State {
         // Set before looking: what is waited for is the model of the retried question,
         // not that of a queued one.
         self.retry_waits.set(true);
+        self.session.borrow_mut().note_retry();
+        self.note_auto_here();
         match self.chat_waits() {
             Some(id) => {
                 self.prepare_chat_model(&id);
@@ -1056,11 +1191,13 @@ impl State {
             if let Some(asking) = self.asking.borrow_mut().as_mut() {
                 asking.1 = Some(previous);
             }
-        } else if previous.is_some()
+        } else if self.level.borrow().shown() != Some(Level::ThisPc)
+            && previous.is_some()
             && previous == self.duty.borrow().loan.as_ref().map(|(id, _)| id.clone())
         {
             // The chat of the lent model goes back to Auto: the loan is over, once the
             // node finishes what it is answering. Another chat's choice leaves it alone.
+            // With this PC alone to answer, Auto goes on with it (see `auto_here`).
             self.expire_loan();
         }
     }
@@ -1117,7 +1254,16 @@ impl State {
         let in_use = loan
             .as_ref()
             .is_some_and(|(id, _)| self.session.borrow().writing_model() == Some(id.as_str()));
+        let allowed = {
+            let level = self.level.borrow().shown();
+            let status = self.status.borrow();
+            let own = status.as_ref().and_then(|status| status.own_scope.as_ref());
+            own.zip(level)
+                .filter(|(_, level)| scope::closed(Some(*level)))
+                .map(|(own, level)| own.coverage(level).held().cloned().collect())
+        };
         let duty = view::Duty {
+            allowed,
             in_use,
             down: (!self.api_up.get()).then(|| {
                 if governance == Governance::Stopped {
@@ -1135,6 +1281,7 @@ impl State {
             loading,
             catalogue_overdue: (self.node_seen.get())
                 .is_some_and(|seen| seen.elapsed() >= CATALOGUE_WAIT),
+            just_ready: false,
         };
         // The seconds left of a loan change all the time.
         let steady = |d: &view::Duty| view::Duty {
@@ -1164,6 +1311,21 @@ impl State {
             api_up: self.api_up.get(),
         };
         let phase = self.phase();
+        // The node may say it is ready before it writes what it serves.
+        let just_ready = matches!(phase, Some(Startup::Ready))
+            && status.as_ref().is_some_and(|status| {
+                let written = status.contribution.node_status_at;
+                written.is_some_and(|at| ready_since(&self.identity(), at))
+            });
+        let settled = (status.as_ref()).filter(|_| just_ready).map(view::settled);
+        let now = view::Now {
+            status: settled.as_ref().or(status.as_ref()),
+            ..now
+        };
+        let duty = view::Duty {
+            just_ready,
+            ..duty.clone()
+        };
         window.set_this_pc_line(view::this_pc_line(now, &duty, phase.as_ref()).into());
         window.set_network_line(view::network_line(now, window.get_internet()).into());
         drop(status);
@@ -1233,11 +1395,72 @@ impl State {
         }
     }
 
+    /// Draws the bar of the load `phase` tells of: on the startup screen, and under the
+    /// chat if it waits for that model.
+    fn show_loading(&self, window: &AppWindow, models: &Models, phase: Option<&Startup>) {
+        let splash = phase.and_then(view::loading_progress);
+        let (line, fraction) = splash.unwrap_or_default();
+        window.set_startup_load(line.into());
+        window.set_startup_fraction(fraction);
+        models.show_loading(window, phase.and_then(|phase| self.chat_loading(phase)));
+    }
+
+    /// The bar of the load of the model the chat waits for; `None` if it waits for none
+    /// or `phase` is of another.
+    fn chat_loading(&self, phase: &Startup) -> Option<(String, f32)> {
+        // Another PC answering: this one's load is not what is waited for.
+        if self.answerable_now() {
+            return None;
+        }
+        let model = if self.question_waits() {
+            self.question_model()
+        } else {
+            let session = self.session.borrow();
+            // Until the first word, the node may be loading what answers.
+            if !session.busy() || session.wait().is_none() {
+                return None;
+            }
+            session.writing_model().map(str::to_string)
+        };
+        let status = self.status.borrow();
+        let library = self.library.borrow();
+        // Auto with nothing chosen yet: whatever the node loads is what it will ask.
+        let label = match view::chat_model_of(model.as_deref(), status.as_ref()) {
+            Some(id) => Some(view::library_model(library.as_ref(), id)?.label.as_str()),
+            None => None,
+        };
+        let model = match phase {
+            Startup::Loading { model, .. } | Startup::Warming { model } => model.clone(),
+            _ => return None,
+        };
+        view::loading_bar(phase, label).map(|fraction| (model, fraction))
+    }
+
+    /// Whether other PCs, or this one already, can answer what the chat asks: the load
+    /// of this PC is then not what a question waits for.
+    fn answerable_now(&self) -> bool {
+        let model = self.question_model();
+        let status = self.status.borrow();
+        view::chat_model_of(model.as_deref(), status.as_ref()).is_some_and(|id| {
+            let library = self.library.borrow();
+            view::answerable(library.as_ref(), status.as_ref(), &self.duty.borrow(), id)
+        })
+    }
+
+    /// The phase of a node that loads; a stopped one leaves its last behind.
+    fn loading_now(&self, phase: Option<Startup>) -> Option<Startup> {
+        let phase = phase?;
+        let loads = matches!(phase, Startup::Loading { .. } | Startup::Warming { .. })
+            && self.supervisor.borrow_mut().governance() != Governance::Stopped;
+        loads.then_some(phase)
+    }
+
     /// What the chat does while its model is not ready, and once it is. `true` when what
     /// it shows changed, with the question to ask now, if one was waiting.
     fn show_wait(&self, waiting: Option<&str>, now: u64) -> (bool, Option<(u64, Request)>) {
         let asked = self.question_waits();
         let another = asked && self.session.borrow().next_changes_model();
+        self.note_auto_here();
         let mut session = self.session.borrow_mut();
         match waiting {
             // Nothing is being prepared until a question is sent.
@@ -1274,7 +1497,9 @@ impl State {
                             }
                         }
                     };
-                (changed, None)
+                let loads = view::prepare_loads(library.as_ref(), &self.duty.borrow(), id);
+                let relabelled = session.set_waiting_loads(loads);
+                (changed || relabelled, None)
             }
             // The retried question goes before the queue.
             None if self.retry_waits.get() => (session.clear_waiting_notice(), None),
@@ -1312,6 +1537,7 @@ impl State {
     fn back_to_auto(&self, orders: &mpsc::Sender<Order>) -> bool {
         if self.duty.borrow().pinned.is_none() {
             self.give_question_back();
+            self.chat_to_auto();
             self.end_loan();
             return true;
         }
@@ -1322,8 +1548,10 @@ impl State {
         self.give_question_back();
         if governance != Governance::Stopped || self.api_up.get() {
             let _ = orders.send(Order::Choose("auto".into()));
+            self.chat_to_auto();
             return false;
         }
+        self.chat_to_auto();
         // Nobody to ask: the file the node will read is written here.
         let identity = self.identity();
         match write_atomic(&beside(&identity, MODEL_FILE), "") {
@@ -1335,6 +1563,13 @@ impl State {
             Err(e) => *self.duty_error.borrow_mut() = failure(&format!("{e:#}")),
         }
         true
+    }
+
+    /// The open chat asks on Auto again, as its selector says.
+    fn chat_to_auto(&self) {
+        if self.session.borrow().open().model.is_some() {
+            self.choose_chat_model(None);
+        }
     }
 
     /// The person is only asked about a download for the chat on screen. If the next
@@ -1543,6 +1778,18 @@ impl State {
             now,
             &self.duty.borrow(),
         );
+        let fixed = session.open().model.clone().or_else(|| self.auto_here());
+        models.show_level(
+            window,
+            &self.level.borrow(),
+            self.status.borrow().as_ref(),
+            library.as_ref(),
+            &self.duty.borrow(),
+            Draft {
+                fixed: fixed.as_deref(),
+                pictured: session.pictured(),
+            },
+        );
         // The question stands while its chat is open and the model still needs it.
         let question = (self.asking.borrow().as_ref())
             .filter(|(id, _)| {
@@ -1679,15 +1926,16 @@ impl State {
 
     /// Draws the startup screen while it is up, and leaves it once all is ready.
     fn show_startup(&self, window: &AppWindow) {
+        self.show_startup_of(window, self.phase());
+    }
+
+    /// As [`Self::show_startup`], with what the node says already read.
+    fn show_startup_of(&self, window: &AppWindow, phase: Option<Startup>) {
         if self.splash.borrow().is_none() {
             window.set_startup_visible(false);
             return;
         }
-        let (phase, governance) = {
-            let mut supervisor = self.supervisor.borrow_mut();
-            let phase = read_startup(supervisor.identity());
-            (phase, supervisor.governance())
-        };
+        let governance = self.supervisor.borrow_mut().governance();
         let stopped = governance == Governance::Stopped;
         // With nothing running, a phase on disk is an earlier run's.
         let phase = phase.filter(|_| !stopped);
@@ -1829,6 +2077,9 @@ impl State {
         let view = control_view(governance, self.api_up.get(), self.error.borrow().as_ref());
         window.set_running(view.running);
         window.set_can_start(view.can_start);
+        window
+            .global::<ChatModelState>()
+            .set_can_start(view.can_start);
         window.set_can_stop(view.can_stop);
         window.set_read_only(view.read_only);
         window.set_notice(view.notice.into());
@@ -1929,7 +2180,8 @@ impl State {
         match (poll, self.status.borrow().as_ref()) {
             (Some(Poll::Up), Some(status)) => {
                 models.show(window, &Fetch::Ok(Box::new(status.clone())));
-                models.show_summary(Some(status));
+                models.show_summary(window, Some(status));
+                models.show_computers(window, Some(status));
             }
             (Some(Poll::Starting), _) => models.show(window, &Fetch::Starting),
             (Some(Poll::Down), _) => models.show(window, &Fetch::Down),
@@ -2005,53 +2257,76 @@ fn run(
     let poll_downloading = downloading.clone();
     // Set by a change of language or of loan: the next poll reads the catalogue again.
     let reread_library = downloading.clone();
-    std::thread::spawn(move || {
-        let agent = client::agent();
-        let mut round = 0u32;
-        let downloading = poll_downloading;
-        loop {
+    let status_tx = polled.clone();
+    let status_agent = client::agent();
+    let agent = client::agent();
+    let mut round = 0u32;
+    let mut was_up = false;
+    client::poll(
+        POLL,
+        state.hurry.clone(),
+        move || {
             let asked = Instant::now();
-            let fetch = client::fetch(&agent, api_http);
+            let fetch = client::fetch(&status_agent, api_http, &local_token());
             let up = matches!(fetch, Fetch::Ok(_));
-            if polled.send(FromApi::Status(asked, fetch)).is_err() {
-                break;
-            }
+            status_tx
+                .send(FromApi::Status(asked, fetch))
+                .ok()
+                .map(|()| up)
+        },
+        move |up| {
             if up
                 && polled
                     .send(FromApi::Agents(read_agents(&agent, api_http)))
                     .is_err()
             {
-                break;
+                return false;
             }
             // Cheap (memory and a small file), so it is read on every round.
             let transfers = up.then(|| client::downloads(&agent, api_http)).flatten();
             let transferring = transfers.as_ref().is_some_and(|t| t.active);
             if polled.send(FromApi::Downloads(transfers)).is_err() {
-                break;
+                return false;
             }
-            if !up || downloading.load(Ordering::Acquire) || round.is_multiple_of(LIBRARY_EVERY) {
+            // Changes seldom: an order of this window and opening the page that shows
+            // it read it at once.
+            if !up || !was_up || round.is_multiple_of(LIBRARY_EVERY) {
+                let own = up
+                    .then(|| client::own_peers(&agent, api_http, &local_token()))
+                    .flatten();
+                if polled.send(FromApi::OwnPeers(own)).is_err() {
+                    return false;
+                }
+            }
+            was_up = up;
+            if !up
+                || poll_downloading.load(Ordering::Acquire)
+                || round.is_multiple_of(LIBRARY_EVERY)
+            {
                 let library = up.then(|| client::library(&agent, api_http)).flatten();
                 let running = library.as_ref().is_some_and(|l| l.download.running);
                 // The catalogue is read faster while something is being fetched, by
                 // an order of the app or by the node.
-                downloading.store(running || transferring, Ordering::Release);
+                poll_downloading.store(running || transferring, Ordering::Release);
                 if polled.send(FromApi::Library(library)).is_err() {
-                    break;
+                    return false;
                 }
             }
             round = round.wrapping_add(1);
-            std::thread::sleep(POLL);
-        }
-    });
+            true
+        },
+    );
     // The orders of the person run here, never on the interface thread: a request
     // that waits for the API would freeze the window.
     let (orders_tx, orders) = mpsc::channel::<Order>();
     let orders_feedback = from_api_tx.clone();
     std::thread::spawn(move || {
         let agent = client::agent();
-        while let Ok(order) = orders.recv() {
+        // Sends an order and reads again what it changed; `false`: the window is gone.
+        let carry = move |order: Order| {
             let done = client::send(&agent, api_http, &order, &local_token());
             let for_the_models = order.is_for_the_models();
+            let for_the_scope = order.is_for_the_scope();
             if done.is_ok()
                 && matches!(
                     order,
@@ -2064,10 +2339,19 @@ fn run(
             // Read again at once, so the list does not wait for the next poll.
             let reread = if for_the_models {
                 FromApi::Library(client::library(&agent, api_http))
+            } else if for_the_scope {
+                FromApi::OwnPeers(client::own_peers(&agent, api_http, &local_token()))
             } else {
                 FromApi::Agents(read_agents(&agent, api_http))
             };
-            if sent.is_err() || orders_feedback.send(reread).is_err() {
+            sent.is_ok() && orders_feedback.send(reread).is_ok()
+        };
+        while let Ok(order) = orders.recv() {
+            // It waits for another PC: turning a group off must not wait for it.
+            if matches!(order, Order::AddPeer { .. }) {
+                let carry = carry.clone();
+                std::thread::spawn(move || carry(order));
+            } else if !carry(order) {
                 break;
             }
         }
@@ -2126,9 +2410,22 @@ fn run(
     if let Some(page) = page.and_then(page_named) {
         window.set_page(page);
     }
+    // The calls held for the person have a thread of their own: the API denies
+    // them when nobody looks, so nothing else may hold the poll back. It ends
+    // when the prompt, which holds the sender, is dropped.
+    let (replies_tx, replies) = mpsc::channel();
+    let prompt = Prompt::new(replies_tx, Box::new(pick_agent_folder));
+    prompt.set_theme(&window.get_theme());
+    let asked = from_api_tx.clone();
+    std::thread::spawn(move || {
+        questions::link(replies, api_http, local_token, |event| {
+            asked.send(FromApi::Questions(event)).is_ok()
+        });
+    });
     let models = Rc::new(Models::attach(&window, api_http));
     state.show_chat(&window, &models);
-    models.show_summary(None);
+    models.show_summary(&window, None);
+    models.show_computers(&window, None);
     window.set_opencode_path(
         opencode_file()
             .map_or_else(String::new, |file| file.display().to_string())
@@ -2427,53 +2724,15 @@ fn run(
             }
         }
     });
-    // Picks files of one kind, or of any, and reads them on a thread of its own.
-    let pick_files = {
-        let (state, weak, models) = (state.clone(), weak.clone(), models.clone());
+    // Reads files on a thread of its own and attaches them to the open chat.
+    let read_files = {
+        let (state, models) = (state.clone(), models.clone());
         let read = chat_tx.clone();
-        let picking = chat_dialog.clone();
         let app_exe = app_exe.clone();
-        Rc::new(move |only: Option<Kind>| {
-            let elsewhere = {
-                let session = state.session.borrow();
-                session.reading_anywhere() && !session.reading()
-            };
-            if elsewhere && let Some(window) = weak.upgrade() {
-                state.session.borrow_mut().set_file_notice(&tr(
-                    "Files of another chat are still being read: wait for it to end.",
-                ));
-                state.show_chat(&window, &models);
-            }
-            if state.session.borrow().reading_anywhere() || picking.replace(true) {
-                return;
-            }
-            let dialog = rfd::FileDialog::new().set_title(tr("Attach files"));
-            let text = [&TEXT_EXTENSIONS[..], &["pdf"]].concat();
-            let images = &media::IMAGE_EXTENSIONS[..];
-            let audio = &media::AUDIO_EXTENSIONS[..];
-            let video = &media::VIDEO_EXTENSIONS[..];
-            let dialog = match only {
-                Some(Kind::Image) => dialog.add_filter(tr("Images"), images),
-                Some(Kind::Audio) => dialog.add_filter(tr("Audio"), audio),
-                Some(Kind::Video) => dialog.add_filter(tr("Video"), video),
-                _ => dialog
-                    .add_filter(
-                        tr("All files that can be attached"),
-                        &[text.as_slice(), images, audio, video].concat(),
-                    )
-                    .add_filter(tr("Text, code and PDF files"), &text)
-                    .add_filter(tr("Images"), images)
-                    .add_filter(tr("Audio"), audio)
-                    .add_filter(tr("Video"), video),
-            };
-            let picked = dialog.pick_files();
-            picking.set(false);
-            let (Some(paths), Some(window)) = (picked, weak.upgrade()) else {
-                return;
-            };
+        Rc::new(move |window: &AppWindow, paths: Vec<PathBuf>| {
             state.read_sight();
             state.session.borrow_mut().set_reading(true);
-            state.show_chat(&window, &models);
+            state.show_chat(window, &models);
             let readers = {
                 let session = state.session.borrow();
                 let sight = session.sight();
@@ -2499,6 +2758,44 @@ fn run(
             });
         })
     };
+    // Picks files of one kind, or of any.
+    let pick_files = {
+        let (state, weak, models) = (state.clone(), weak.clone(), models.clone());
+        let picking = chat_dialog.clone();
+        let read_files = read_files.clone();
+        Rc::new(move |only: Option<Kind>| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            if !may_read(&state, &window, &models) || picking.replace(true) {
+                return;
+            }
+            let dialog = rfd::FileDialog::new().set_title(tr("Attach files"));
+            let text = [&TEXT_EXTENSIONS[..], &["pdf"]].concat();
+            let images = &media::IMAGE_EXTENSIONS[..];
+            let audio = &media::AUDIO_EXTENSIONS[..];
+            let video = &media::VIDEO_EXTENSIONS[..];
+            let dialog = match only {
+                Some(Kind::Image) => dialog.add_filter(tr("Images"), images),
+                Some(Kind::Audio) => dialog.add_filter(tr("Audio"), audio),
+                Some(Kind::Video) => dialog.add_filter(tr("Video"), video),
+                _ => dialog
+                    .add_filter(
+                        tr("All files that can be attached"),
+                        &[text.as_slice(), images, audio, video].concat(),
+                    )
+                    .add_filter(tr("Text, code and PDF files"), &text)
+                    .add_filter(tr("Images"), images)
+                    .add_filter(tr("Audio"), audio)
+                    .add_filter(tr("Video"), video),
+            };
+            let picked = dialog.pick_files();
+            picking.set(false);
+            if let Some(paths) = picked {
+                read_files(&window, paths);
+            }
+        })
+    };
     window.on_chat_attach({
         let pick_files = pick_files.clone();
         move || pick_files(None)
@@ -2511,6 +2808,34 @@ fn run(
     window.global::<ChatModelState>().on_cancel_reading({
         let state = state.clone();
         move || state.cancel_reading.borrow().store(true, Ordering::Relaxed)
+    });
+    // Files dropped on the window are attached as the ones picked with the button.
+    let drops = Rc::new(RefCell::new(Drops::default()));
+    let on_drop_end = {
+        let (state, weak, models) = (state.clone(), weak.clone(), models.clone());
+        let picking = chat_dialog.clone();
+        let drops = drops.clone();
+        Rc::new(move || {
+            if let Some(window) = weak.upgrade() {
+                let picking = picking.get();
+                attach_dropped(&state, &window, &models, &drops, picking, |w, paths| {
+                    read_files(w, paths)
+                });
+            }
+        })
+    };
+    window.window().on_winit_window_event({
+        let weak = weak.clone();
+        move |_, event| {
+            if let Some(window) = weak.upgrade()
+                && on_drag(&drops, &window, event)
+            {
+                // One event per file: wait for the rest of the drop.
+                let on_drop_end = on_drop_end.clone();
+                slint::Timer::single_shot(DROP_SETTLE, move || on_drop_end());
+            }
+            EventResult::Propagate
+        }
     });
     window.on_chat_detach({
         let (state, weak, models) = (state.clone(), weak.clone(), models.clone());
@@ -2700,16 +3025,120 @@ fn run(
             let _ = orders.send(Order::DeleteAgent(id.to_string()));
         }
     });
+    window.on_agent_brake_chosen({
+        let orders = orders_tx.clone();
+        move |id, brake| {
+            let _ = orders.send(Order::SetBrake {
+                id: id.to_string(),
+                brake,
+            });
+        }
+    });
+    window.on_agent_folder_removed({
+        let orders = orders_tx.clone();
+        move |id, folder| {
+            let _ = orders.send(Order::RemoveFolder {
+                id: id.to_string(),
+                folder: folder.to_string(),
+            });
+        }
+    });
     window.on_download_resume({
         let orders = orders_tx.clone();
         move |id| {
             let _ = orders.send(Order::Resume(id.to_string()));
         }
     });
+    window.on_model_download({
+        let orders = orders_tx.clone();
+        move |id| {
+            let _ = orders.send(Order::Download(id.to_string()));
+        }
+    });
     window.on_model_delete({
         let orders = orders_tx.clone();
         move |id| {
             let _ = orders.send(Order::Delete(id.to_string()));
+        }
+    });
+    window.global::<OwnPcs>().on_level_chosen({
+        let (state, weak, models) = (state.clone(), weak.clone(), models.clone());
+        let orders = orders_tx.clone();
+        move |index| {
+            let Some(level) = scope::level_at(index) else {
+                return;
+            };
+            if !state.choose_level(level, &orders) {
+                return;
+            }
+            if let Some(window) = weak.upgrade() {
+                state.chat_changed(&window, &models);
+            }
+        }
+    });
+    window.global::<OwnPcs>().on_add({
+        let orders = orders_tx.clone();
+        let weak = window.as_weak();
+        move |group, id, name| {
+            let Ok(group) = group.parse() else {
+                return;
+            };
+            let sent = orders.send(Order::AddPeer {
+                id: id.trim().to_string(),
+                name: name.trim().to_string(),
+                group,
+            });
+            if let (Ok(()), Some(window)) = (sent, weak.upgrade()) {
+                window.global::<OwnPcs>().set_adding_now(true);
+            }
+        }
+    });
+    window.global::<OwnPcs>().on_invite({
+        let orders = orders_tx.clone();
+        move |group| {
+            if let Ok(group) = group.parse() {
+                let _ = orders.send(Order::Invite(group));
+            }
+        }
+    });
+    window.global::<OwnPcs>().on_remove({
+        let orders = orders_tx.clone();
+        move |group, id| {
+            if let Ok(group) = group.parse() {
+                let id = id.to_string();
+                let _ = orders.send(Order::RemovePeer { id, group });
+            }
+        }
+    });
+    window.global::<OwnPcs>().on_create_group({
+        let orders = orders_tx.clone();
+        move |name| {
+            let _ = orders.send(Order::CreateGroup(name.trim().to_string()));
+        }
+    });
+    window.global::<OwnPcs>().on_rename_group({
+        let orders = orders_tx.clone();
+        move |group, name| {
+            if let Ok(group) = group.parse() {
+                let name = name.trim().to_string();
+                let _ = orders.send(Order::RenameGroup { group, name });
+            }
+        }
+    });
+    window.global::<OwnPcs>().on_switch_group({
+        let orders = orders_tx.clone();
+        move |group, on| {
+            if let Ok(group) = group.parse() {
+                let _ = orders.send(Order::SwitchGroup { group, on });
+            }
+        }
+    });
+    window.global::<OwnPcs>().on_remove_group({
+        let orders = orders_tx.clone();
+        move |group| {
+            if let Ok(group) = group.parse() {
+                let _ = orders.send(Order::RemoveGroup(group));
+            }
         }
     });
     window.global::<ChatModelState>().on_answer({
@@ -2950,7 +3379,7 @@ fn run(
             }
             window.set_web_search(on);
             state.search.set(on);
-            state.session.borrow_mut().set_search(on);
+            state.apply_level();
             state.update_system();
             window.set_settings_notice("".into());
         }
@@ -2985,9 +3414,11 @@ fn run(
     window.on_theme_chosen({
         let weak = weak.clone();
         let identity = identity.to_path_buf();
+        let prompt = prompt.clone();
         move |theme| {
             let Some(window) = weak.upgrade() else { return };
             window.set_theme(theme.clone());
+            prompt.set_theme(&theme);
             let file = beside(&identity, THEME_FILE);
             if let Err(e) = write_theme(&file, &theme) {
                 window.set_settings_notice(failure(&format!("could not write: {e:#}")).into());
@@ -3171,6 +3602,8 @@ fn run(
         let (state, weak, chat_tx) = (state.clone(), weak.clone(), chat_tx.clone());
         let (identity, log, update_tx) = (identity.to_path_buf(), log.clone(), from_api_tx.clone());
         let told = beside(&identity, ATTACH_TOLD_FILE);
+        let prompt = prompt.clone();
+        let mut shown_page = window.get_page();
         move || {
             let Some(window) = weak.upgrade() else { return };
             while let Ok(command) = commands.try_recv() {
@@ -3182,6 +3615,7 @@ fn run(
             }
             let mut changed = false;
             let mut chat_changed = false;
+            prompt.tick(Instant::now());
             // Only an answer in flight asks: at rest no file is read for it.
             if state.session.borrow().in_flight() {
                 let warming = state.warming();
@@ -3198,8 +3632,13 @@ fn run(
                             });
                             models.show(&window, &fetch);
                             if let Fetch::Ok(status) = fetch {
-                                models.show_summary(Some(&status));
+                                let own = status.own_scope.as_ref();
+                                let level = own.and_then(OwnScope::level);
+                                state.level.borrow_mut().read(level, asked);
+                                models.show_summary(&window, Some(&status));
+                                models.show_computers(&window, Some(&status));
                                 *state.status.borrow_mut() = Some(*status);
+                                state.apply_level();
                                 state.read_sight();
                                 state.update_system();
                                 // The model selector depends on what the network serves.
@@ -3207,6 +3646,18 @@ fn run(
                             }
                             changed = true;
                         }
+                    }
+                    FromApi::Questions(event) => prompt.on_event(event, Instant::now()),
+                    FromApi::OwnPeers(listed) => {
+                        if let Some(listed) = &listed {
+                            let names = (listed.computers().iter())
+                                .map(|pc| (pc.id.clone(), pc.shown()))
+                                .collect();
+                            state.session.borrow_mut().set_own_names(names);
+                            // Also when another PC joined it with an invitation.
+                            state.on_groups(listed.none_on(), &orders_tx);
+                        }
+                        models.show_own_pcs(&window, listed.as_ref());
                     }
                     FromApi::Agents(agents) => {
                         state.on_agents(agents, &window, &models);
@@ -3280,6 +3731,56 @@ fn run(
                                     Err(why) => failure(&why),
                                 };
                                 window.set_settings_notice(notice.into());
+                            }
+                            Order::SetLevel(level, number) => {
+                                let now = Instant::now();
+                                state.level.borrow_mut().done(number, level, taken, now);
+                                state.level_changed();
+                            }
+                            Order::AddPeer { id, .. } => {
+                                let pcs = window.global::<OwnPcs>();
+                                pcs.set_adding_now(false);
+                                // Another may be being typed since.
+                                if done.is_ok() && pcs.get_new_code().trim() == id {
+                                    pcs.set_new_code("".into());
+                                    pcs.set_new_name("".into());
+                                    pcs.set_adding(false);
+                                }
+                                pcs.set_notice(done.err().unwrap_or_default().into());
+                            }
+                            Order::Invite(group) => {
+                                let pcs = window.global::<OwnPcs>();
+                                match done {
+                                    Ok(invited) => {
+                                        pcs.set_notice("".into());
+                                        pcs.set_invited_group(group.to_string().into());
+                                        pcs.set_invited(invited.id.into());
+                                    }
+                                    Err(why) => pcs.set_notice(why.into()),
+                                }
+                            }
+                            Order::CreateGroup(_) => {
+                                let pcs = window.global::<OwnPcs>();
+                                if let Ok(made) = &done {
+                                    pcs.set_new_group("".into());
+                                    pcs.set_creating(false);
+                                    pcs.set_adding(false);
+                                    pcs.set_open(made.id.as_str().into());
+                                }
+                                pcs.set_notice(done.err().unwrap_or_default().into());
+                            }
+                            Order::RenameGroup { .. } => {
+                                let pcs = window.global::<OwnPcs>();
+                                if done.is_ok() {
+                                    pcs.set_editing("".into());
+                                }
+                                pcs.set_notice(done.err().unwrap_or_default().into());
+                            }
+                            Order::RemovePeer { .. }
+                            | Order::SwitchGroup { .. }
+                            | Order::RemoveGroup(_) => {
+                                let why = done.err().unwrap_or_default();
+                                window.global::<OwnPcs>().set_notice(why.into());
                             }
                             other_order => {
                                 window.set_agents_notice(
@@ -3401,6 +3902,18 @@ fn run(
                     let _ = tx.send(FromApi::Searched(generation, found));
                 });
             }
+            // Settings and Network show the person's PCs: read as they open, off this thread.
+            let page = window.get_page();
+            if std::mem::replace(&mut shown_page, page) != page
+                && matches!(page, Page::Settings | Page::Network)
+                && state.api_up.get()
+            {
+                let tx = chat_tx.clone();
+                std::thread::spawn(move || {
+                    let own = client::own_peers(&client::agent(), api_http, &local_token());
+                    let _ = tx.send(FromApi::OwnPeers(own));
+                });
+            }
             let on_screen = window.get_page() == Page::Home;
             // The field of an edited question goes with the chat panel.
             if !on_screen || !window.get_selected_agent().is_empty() {
@@ -3414,8 +3927,24 @@ fn run(
             if chat_changed {
                 state.show_chat(&window, &models);
             }
-            state.show_startup(&window);
-            if changed || last_refresh.elapsed() >= Duration::from_secs(1) {
+            let refresh = changed || last_refresh.elapsed() >= Duration::from_secs(1);
+            // What the node says is in a file: read once a turn while starting up or a
+            // question waits, which shows its load, and once a second otherwise.
+            if refresh
+                || state.splash.borrow().is_some()
+                || state.question_waits()
+                || state.session.borrow().in_flight()
+            {
+                let phase = state.phase();
+                state.show_startup_of(&window, phase.clone());
+                let loading = state.loading_now(phase);
+                state.show_loading(&window, &models, loading.as_ref());
+                let waited = loading.is_some()
+                    || state.question_waits()
+                    || state.session.borrow().wait().is_some();
+                state.hurry.store(waited, Ordering::Release);
+            }
+            if refresh {
                 state.refresh(&window);
                 // An answer lost with the connection says so on its question.
                 let offline = !window.get_offline_notice().is_empty();
@@ -3490,7 +4019,6 @@ fn show_languages(window: &AppWindow, saved: &str) {
     window.set_language_codes(ModelRc::new(VecModel::from(codes)));
     window.set_language_names(ModelRc::new(VecModel::from(names)));
     window.set_language_index(index as i32);
-    window.set_language_current(crate::i18n::current().into());
 }
 
 /// Shows the tray icon and stores it in `state.tray`. Returns true if successful.
@@ -3524,6 +4052,59 @@ fn tray(state: &Rc<State>, window: &slint::Weak<AppWindow>) -> anyhow::Result<Tr
     });
     tray.show()?;
     Ok(tray)
+}
+
+/// Whether files can be read now: only one reading runs at a time. Says so when the one
+/// in progress is of another chat.
+fn may_read(state: &State, window: &AppWindow, models: &Models) -> bool {
+    let (busy, here) = {
+        let session = state.session.borrow();
+        (session.reading_anywhere(), session.reading())
+    };
+    if busy && !here {
+        state.session.borrow_mut().set_file_notice(&tr(
+            "Files of another chat are still being read: wait for it to end.",
+        ));
+        state.show_chat(window, models);
+    }
+    !busy
+}
+
+/// Feeds a window event to `drops` and shows or hides the highlight of the chat.
+/// `true` when a drop started: its files are due after `DROP_SETTLE`.
+fn on_drag(drops: &RefCell<Drops>, window: &AppWindow, event: &WindowEvent) -> bool {
+    let Some(change) = drops.borrow_mut().on_event(event) else {
+        return false;
+    };
+    let over = change == Change::Hover(true) && window.get_chat_takes_drops();
+    window.global::<ChatModelState>().set_drop_hover(over);
+    change == Change::Dropped
+}
+
+/// The files of the drop that ended; none if the chat is not what is on screen.
+fn dropped_on_chat(drops: &RefCell<Drops>, window: &AppWindow) -> Vec<PathBuf> {
+    let paths = drops.borrow_mut().take();
+    if window.get_chat_takes_drops() {
+        paths
+    } else {
+        Vec::new()
+    }
+}
+
+/// Hands the files of the drop that ended to `read`, as a click on the paperclip would:
+/// not with its dialog open (`picking`) nor while other files are read.
+fn attach_dropped(
+    state: &State,
+    window: &AppWindow,
+    models: &Models,
+    drops: &RefCell<Drops>,
+    picking: bool,
+    read: impl FnOnce(&AppWindow, Vec<PathBuf>),
+) {
+    let paths = dropped_on_chat(drops, window);
+    if !paths.is_empty() && !picking && may_read(state, window, models) {
+        read(window, paths);
+    }
 }
 
 #[cfg(test)]
@@ -3582,6 +4163,81 @@ mod tests {
         )
     }
 
+    fn drag(name: &str) -> WindowEvent {
+        WindowEvent::HoveredFile(name.into())
+    }
+
+    fn let_go(name: &str) -> WindowEvent {
+        WindowEvent::DroppedFile(name.into())
+    }
+
+    #[test]
+    fn files_over_the_chat_highlight_it_and_a_drop_gives_them_all() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        window.set_page(Page::Home);
+        let drops = RefCell::new(Drops::default());
+        let lit = || window.global::<ChatModelState>().get_drop_hover();
+        assert!(!on_drag(&drops, &window, &drag("a.txt")));
+        assert!(lit());
+        assert!(on_drag(&drops, &window, &let_go("a.txt")));
+        assert!(!on_drag(&drops, &window, &let_go("b.pdf")));
+        assert!(!lit());
+        let names: Vec<PathBuf> = ["a.txt", "b.pdf"].map(PathBuf::from).into();
+        assert_eq!(dropped_on_chat(&drops, &window), names);
+        assert!(dropped_on_chat(&drops, &window).is_empty());
+    }
+
+    #[test]
+    fn files_dropped_off_the_chat_are_not_attached() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        window.set_page(Page::Settings);
+        let drops = RefCell::new(Drops::default());
+        let lit = || window.global::<ChatModelState>().get_drop_hover();
+        on_drag(&drops, &window, &drag("a.txt"));
+        assert!(!lit());
+        assert!(on_drag(&drops, &window, &let_go("a.txt")));
+        assert!(dropped_on_chat(&drops, &window).is_empty());
+        // Nothing is kept for later: back on the chat there is no file waiting.
+        window.set_page(Page::Home);
+        assert!(dropped_on_chat(&drops, &window).is_empty());
+        // Dragged over the chat, then the page changes before letting go.
+        on_drag(&drops, &window, &drag("b.txt"));
+        assert!(lit());
+        window.set_page(Page::Network);
+        on_drag(&drops, &window, &let_go("b.txt"));
+        assert!(!lit());
+        assert!(dropped_on_chat(&drops, &window).is_empty());
+    }
+
+    #[test]
+    fn a_drop_while_files_are_read_starts_no_second_reading() {
+        spanish();
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(&dir);
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        let models = Models::attach(&window, iamule_control::API_HTTP);
+        window.set_page(Page::Home);
+        let drops = RefCell::new(Drops::default());
+        let read = Cell::new(0);
+        let let_go_now = |picking| {
+            on_drag(&drops, &window, &let_go("a.txt"));
+            attach_dropped(&state, &window, &models, &drops, picking, |_, _| {
+                read.set(read.get() + 1)
+            });
+        };
+        let_go_now(false);
+        assert_eq!(read.get(), 1);
+        // With the file dialog of the chat open.
+        let_go_now(true);
+        assert_eq!(read.get(), 1);
+        state.session.borrow_mut().set_reading(true);
+        let_go_now(false);
+        assert_eq!(read.get(), 1);
+    }
+
     #[test]
     fn a_bigger_model_is_asked_about_with_downloads_allowed_and_a_yes_is_saved() {
         spanish();
@@ -3618,7 +4274,7 @@ mod tests {
         )
         .unwrap();
         let step = state.connection_step(Governance::Running(Owner::App));
-        assert_eq!(step.text(), "Arrancando el nodo…");
+        assert_eq!(step.text(), "Arrancando…");
         assert!(state.node_seen.get().is_none());
     }
 
@@ -3694,7 +4350,7 @@ mod tests {
         state.connection_step(Governance::Running(Owner::App));
         assert!(state.node_seen.get().is_some());
         let step = state.connection_step(Governance::Stopped);
-        assert_eq!(step.text(), "Nodo parado");
+        assert_eq!(step.text(), "Parado");
         assert!(state.node_seen.get().is_none());
     }
 
@@ -3706,7 +4362,7 @@ mod tests {
         i_slint_backend_testing::init_no_event_loop();
         let window = AppWindow::new().unwrap();
         state.refresh(&window);
-        assert_eq!(window.get_connection().as_str(), "Nodo parado");
+        assert_eq!(window.get_connection().as_str(), "Parado");
         assert!(!window.get_connecting());
     }
 
@@ -3892,7 +4548,10 @@ mod tests {
     #[test]
     fn a_loan_on_its_way_is_waited_for() {
         let ready = Some(&Startup::Ready);
-        let loading = Startup::Loading { model: "x".into() };
+        let loading = Startup::Loading {
+            model: "x".into(),
+            progress: None,
+        };
         let old = Some(Duration::from_secs(60));
         let new = Some(Duration::from_secs(1));
         // Not served yet: just told, or loading.
@@ -4136,7 +4795,10 @@ mod tests {
         for phase in [
             Startup::Starting,
             Startup::Reviewing,
-            Startup::Loading { model: "x".into() },
+            Startup::Loading {
+                model: "x".into(),
+                progress: None,
+            },
             Startup::Warming { model: "x".into() },
         ] {
             assert!(settling(running, old, Some(&phase)), "{phase:?}");
@@ -4228,6 +4890,97 @@ mod tests {
     }
 
     #[test]
+    fn a_load_shows_a_bar_at_startup_and_in_the_chat_that_waits_for_it() {
+        spanish();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, id) = state_that_can_lend(&dir);
+        i_slint_backend_testing::init_no_event_loop();
+        let window = AppWindow::new().unwrap();
+        spanish();
+        let models = Models::attach(&window, iamule_control::API_HTTP);
+        let label = state.library.borrow().as_ref().unwrap().models[0]
+            .label
+            .clone();
+        let phase = |model: &str, done| Startup::Loading {
+            model: model.into(),
+            progress: Some(iamule_control::LoadProgress {
+                done,
+                total: 4,
+                eta_secs: None,
+            }),
+        };
+        let chat = window.global::<iamule_desktop::ChatModelState>();
+        // At startup, nobody asking: the splash only.
+        state.show_loading(&window, &models, Some(&phase(&label, 1)));
+        assert_eq!(window.get_startup_fraction(), 0.25);
+        assert!(window.get_startup_load().ends_with("25 %"));
+        assert_eq!(chat.get_progress(), "");
+        state.session.borrow_mut().set_model(Some(id));
+        state.session.borrow_mut().queue_send("hola", now());
+        state.show_loading(&window, &models, Some(&phase(&label, 2)));
+        assert_eq!(chat.get_fraction(), 0.5);
+        assert_eq!(chat.get_progress(), "Cargando modelo");
+        // Another model loading is not what the chat waits for.
+        state.show_loading(&window, &models, Some(&phase("other", 3)));
+        assert_eq!(chat.get_progress(), "");
+        // A load that gives no figures still shows, moving.
+        let silent = Startup::Loading {
+            model: label.clone(),
+            progress: None,
+        };
+        state.show_loading(&window, &models, Some(&silent));
+        assert!(chat.get_fraction() < 0.0);
+        assert_eq!(chat.get_progress(), "Cargando modelo");
+        // With no data there is no bar.
+        state.show_loading(&window, &models, None);
+        assert_eq!(window.get_startup_load(), "");
+        assert_eq!(chat.get_progress(), "");
+    }
+
+    #[test]
+    fn groups_with_nobody_leave_this_pc_from_the_first_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(&dir);
+        let (orders, sent) = mpsc::channel();
+        let read = |level| state.level.borrow_mut().read(Some(level), Instant::now());
+        // Nothing is lost while the level is not known.
+        state.on_groups(true, &orders);
+        read(Level::MyPcs);
+        state.on_groups(true, &orders);
+        assert_eq!(state.level.borrow().shown(), Some(Level::ThisPc));
+        state.on_groups(true, &orders);
+        assert_eq!(sent.try_iter().count(), 1);
+        // The other way it is not known who chose this PC alone.
+        state.own_empty.set(None);
+        state.on_groups(false, &orders);
+        assert_eq!(state.level.borrow().shown(), Some(Level::ThisPc));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_my_computers_follows_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(&dir);
+        let (orders, sent) = mpsc::channel();
+        let level = |state: &State| state.level.borrow().shown();
+        // With the switch off, a list that changes means nothing.
+        state
+            .level
+            .borrow_mut()
+            .read(Some(Level::Network), Instant::now());
+        state.follow_list(false, &orders);
+        state.follow_list(true, &orders);
+        assert!(sent.try_recv().is_err());
+        // On with nobody else: the computer added may answer, and with it gone, none.
+        state.choose_level(Level::ThisPc, &orders);
+        state.follow_list(false, &orders);
+        assert_eq!(level(&state), Some(Level::MyPcs));
+        state.follow_list(true, &orders);
+        assert_eq!(level(&state), Some(Level::ThisPc));
+        assert_eq!(sent.try_iter().count(), 3);
+    }
+
+    #[test]
     fn choosing_in_the_chat_never_pins_this_pc() {
         spanish();
         let dir = tempfile::tempdir().unwrap();
@@ -4315,6 +5068,7 @@ mod tests {
             assert!(read_loan(&identity, now()).is_some(), "lent");
             let (orders, _sent) = mpsc::channel();
             assert!(state.back_to_auto(&orders));
+            assert_eq!(state.session.borrow().open().model, None, "the selector");
             // The node runs: it could be lent again.
             *state.duty.borrow_mut() = view::Duty {
                 can_lend: true,
@@ -4387,6 +5141,55 @@ mod tests {
                 "nothing is being prepared"
             );
         }
+    }
+
+    #[test]
+    fn auto_with_this_pc_alone_goes_on_with_the_model_lent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, id) = state_that_can_lend(&dir);
+        let identity = dir.path().join("identity.key");
+        let level = |level| state.level.borrow_mut().read(Some(level), Instant::now());
+        level(Level::ThisPc);
+        iamule_control::lend(&identity, &id, now()).unwrap();
+        state.read_duty();
+        state.session.borrow_mut().set_model(Some(id.clone()));
+        state.choose_chat_model(None);
+        assert_eq!(read_loan(&identity, now()).map(|l| l.id), Some(id.clone()));
+        // Lapsed since, a question takes it again; another model it holds is as good.
+        iamule_control::expire_loan(&identity, now()).unwrap();
+        assert_eq!(read_loan(&identity, now()), None);
+        let holds = |held: &[&str]| {
+            state.duty.borrow_mut().allowed = Some(held.iter().map(|id| id.to_string()).collect());
+        };
+        holds(&[]);
+        assert_eq!(state.question_model(), Some(id.clone()));
+        holds(&["other"]);
+        assert_eq!(state.question_model().as_deref(), Some("other"));
+        // With more PCs to answer, Auto is the network's, and the loan is over with it.
+        level(Level::Network);
+        assert_eq!(state.question_model(), None);
+        iamule_control::lend(&identity, &id, now()).unwrap();
+        state.read_duty();
+        state.session.borrow_mut().set_model(Some(id));
+        state.choose_chat_model(None);
+        assert_eq!(read_loan(&identity, now()), None);
+    }
+
+    #[test]
+    fn auto_with_this_pc_alone_asks_by_name_the_model_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, id) = state_that_can_lend(&dir);
+        (state.level.borrow_mut()).read(Some(Level::ThisPc), Instant::now());
+        {
+            let mut library = state.library.borrow_mut();
+            let model = &mut library.as_mut().unwrap().models[0];
+            model.status = "listo".into();
+            model.network_covers = true;
+        }
+        state.duty.borrow_mut().allowed = Some([id.clone()].into());
+        let (_, asked) = state.send_question("hola", now()).expect("it is ready");
+        assert_eq!(asked.model, id);
+        assert_eq!(state.session.borrow().open().model, None, "still in Auto");
     }
 
     #[test]

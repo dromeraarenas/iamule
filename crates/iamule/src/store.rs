@@ -536,10 +536,15 @@ impl PieceStore {
     /// check is deleted, so it is fetched afresh next time; a backing GGUF that
     /// fails it is unlinked.
     pub fn read(&self, id: &PieceId) -> Result<Vec<u8>> {
+        self.read_telling(id, &mut |_| {})
+    }
+
+    /// [`PieceStore::read`], telling `tell` the bytes read so far.
+    pub(crate) fn read_telling(&self, id: &PieceId, tell: &mut dyn FnMut(u64)) -> Result<Vec<u8>> {
         #[cfg(test)]
         self.reads.lock().unwrap().push(*id);
         let path = self.bin(id);
-        let stored = fs::read(&path)
+        let stored = read_file(&path, tell)
             .with_context(|| format!("piece {} is not stored", id.key()))
             .and_then(|bytes| {
                 if let Err(e) = self.manifest.verify(id, &bytes) {
@@ -569,9 +574,14 @@ impl PieceStore {
         };
         // Hashed like a stored piece: the piece is read whole anyway.
         let mut bytes = vec![0; entry.bytes() as usize];
-        reader
-            .read_at(&mut bytes, 0)
-            .with_context(|| format!("reading piece {} from the backing GGUF", id.key()))?;
+        let mut done = 0;
+        for part in bytes.chunks_mut(READ_STEP) {
+            reader
+                .read_at(part, done)
+                .with_context(|| format!("reading piece {} from the backing GGUF", id.key()))?;
+            done += part.len() as u64;
+            tell(done);
+        }
         if let Err(e) = self.manifest.verify(id, &bytes) {
             self.unlink(&backing, entry);
             *self.local_copy() = None;
@@ -1555,6 +1565,20 @@ pub fn evict_other_models(others: &[Arc<PieceStore>], max_bytes: u64) -> Result<
     Ok(total)
 }
 
+/// How much of a piece is read between two reports of how far it is.
+const READ_STEP: usize = 8 << 20;
+
+/// The bytes of the file at `path`, telling `tell` how many are read so far.
+fn read_file(path: &Path, tell: &mut dyn FnMut(u64)) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(file.metadata()?.len() as usize);
+    while (&mut file).take(READ_STEP as u64).read_to_end(&mut bytes)? > 0 {
+        tell(bytes.len() as u64);
+    }
+    Ok(bytes)
+}
+
 /// The tensors of a model, read from the pieces of a store; every piece is verified as
 /// it is read (by its size only, for a `trusted` source). `layout` is the one
 /// `Manifest::layout` built for the store's manifest.
@@ -1563,6 +1587,8 @@ pub fn evict_other_models(others: &[Arc<PieceStore>], max_bytes: u64) -> Result<
 /// other (as `Stage::load` does), cost one read and one verification. It stays in
 /// memory until another piece is read or the source is dropped.
 pub struct StoreSource<'a> {
+    /// Told the bytes read so far of the piece being read.
+    tell: Option<&'a mut (dyn FnMut(u64) + Send)>,
     store: &'a PieceStore,
     layout: &'a Layout,
     last: Option<(PieceId, Vec<u8>)>,
@@ -1578,7 +1604,14 @@ impl<'a> StoreSource<'a> {
             layout,
             last: None,
             trusted: false,
+            tell: None,
         }
+    }
+
+    /// This, telling `tell` the bytes read so far of each piece.
+    pub(crate) fn telling(mut self, tell: &'a mut (dyn FnMut(u64) + Send)) -> Self {
+        self.tell = Some(tell);
+        self
     }
 
     /// A source that checks its pieces by their size only: a disk tramo's, which
@@ -1595,7 +1628,11 @@ impl<'a> StoreSource<'a> {
         if self.last.as_ref().is_none_or(|(last, _)| *last != id) {
             // Drop the previous piece before reading the next one.
             self.last = None;
-            self.last = Some((id, self.store.read(&id)?));
+            let bytes = match &mut self.tell {
+                Some(tell) => self.store.read_telling(&id, *tell)?,
+                None => self.store.read(&id)?,
+            };
+            self.last = Some((id, bytes));
         }
         Ok(&self.last.as_ref().expect("just read").1)
     }
@@ -3161,7 +3198,12 @@ mod tests {
             // Same size, other bytes inside the next piece: it fails midway.
             let mut changed = fx.file.clone();
             changed[fx.manifest.piece(&ids[1]).unwrap().ranges[0].offset as usize] ^= 0xFF;
-            fs::write(root.path().join("sha256-local"), changed).unwrap();
+            let copy = root.path().join("sha256-local");
+            fs::write(&copy, changed).unwrap();
+            // The clock of the files may not have moved since the copy was first written.
+            (fs::OpenOptions::new().write(true).open(&copy).unwrap())
+                .set_modified(SystemTime::now() + Duration::from_secs(5))
+                .unwrap();
             assert!(store.import_local(Some(&ids[1..2])).is_err());
             // The next call searches again, rejects it by hash and remembers that.
             assert_eq!(store.import_local(Some(&ids[1..2])).unwrap(), 0);

@@ -3,17 +3,17 @@
 
 use std::collections::BTreeSet;
 
-use iamule_control::{Idle, LOAN_SECS, Startup};
+use iamule_control::{Idle, Startup};
 
 use crate::agents::{Agent, AgentsReply, Busy, Entry};
-use crate::chats::{Message, Search, Summary, Usage};
+use crate::chats::{Message, Search, Summary};
 use crate::downloads::{self, Downloads};
 use crate::i18n::{decimal, fill, tr, tr_n};
 use crate::library::{Library, LibraryModel, Stars};
+use crate::scope::OwnPeer;
 use crate::session::{Mark, Sight};
 use crate::status::{
-    Contribution, IdlePeer, LayerStatus, Memory, NetworkModel, NetworkState, NodeShare, NodeStatus,
-    Nodes, Status,
+    IdlePeer, LayerStatus, Memory, NetworkModel, NetworkState, NodeShare, NodeStatus, Status, Tramo,
 };
 
 /// Whether Home and Downloads should nudge the person to point at an existing models folder.
@@ -26,25 +26,28 @@ pub fn needs_folder_hint(status: &Status) -> bool {
         && status.models.iter().all(|model| model.pieces.count == 0)
 }
 
-/// A row of the peers table.
+/// A PC of the Network screen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeerRow {
     pub peer: String,
-    pub short: String,
+    /// What the person calls it in their list, or the end of its code.
+    pub name: String,
     pub local: bool,
-    pub hardware: String,
+    /// It holds layers now.
+    pub working: bool,
     pub serving: String,
     pub latency: String,
-    pub link: String,
+    /// How soon it attends this PC; empty for this PC itself.
+    pub priority: String,
+    /// Above the normal one.
+    pub preferred: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NetworkView {
     pub peers: Vec<PeerRow>,
     pub summary: String,
-    pub traffic: Vec<(String, String)>,
     pub credits: String,
-    pub credits_note: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +87,9 @@ pub enum StateKind {
 pub struct ModelRow {
     pub name: String,
     pub id: String,
-    pub nodes: usize,
+    /// Which PCs hold it: "Shared among 3 PCs".
+    pub spread: String,
+    /// How much of it the network holds: `30 %`.
     pub covered: String,
     pub fraction: f32,
     pub state: String,
@@ -110,8 +115,6 @@ pub struct ModelsView {
 }
 
 const NONE: &str = "—";
-/// What a summary row says when it does not know the value.
-const UNKNOWN: &str = "—";
 
 /// The last 8 characters of a peer id, with `…` in front; a shorter id as it is.
 pub fn short_peer(peer: &str) -> String {
@@ -166,49 +169,11 @@ fn parse_range(text: &str) -> Option<(u32, u32)> {
     Some((start.trim().parse().ok()?, end.parse().ok()?))
 }
 
-fn link_text(node: &NodeStatus, local: bool) -> String {
-    if local {
-        return tr("This PC");
-    }
-    match node.link.as_deref() {
-        Some("direct") => tr("Direct"),
-        Some("hole-punched") => tr("Direct (hole-punched)"),
-        Some("relay-only") => tr("Via relay"),
-        _ => NONE.into(),
-    }
-}
-
 fn latency_text(node: &NodeStatus, local: bool) -> String {
     match node.rtt_ms {
         Some(rtt) if !local => format!("{rtt:.0} ms"),
         _ => NONE.into(),
     }
-}
-
-fn hardware_text(node: &NodeStatus, local: bool) -> String {
-    let mut parts = Vec::new();
-    if local {
-        if !node.device.is_empty() && node.device != "unknown" {
-            parts.push(node.device.clone());
-        }
-        if node.ram.total.bytes > 0 {
-            parts.push(fill(
-                &tr("RAM {} ({} free)"),
-                &[&gib(&node.ram.total), &gib_number(node.ram.free.bytes)],
-            ));
-        }
-    } else {
-        if node.ram.offered.bytes > 0 {
-            parts.push(fill(&tr("RAM offered {}"), &[&gib(&node.ram.offered)]));
-        }
-        if node.layer_micros > 0 {
-            parts.push(fill(
-                &tr("{} ms/layer"),
-                &[&decimal(f64::from(node.layer_micros) / 1000.0, 1)],
-            ));
-        }
-    }
-    join_or(parts, NONE)
 }
 
 /// The parts joined with ` · `, or `empty` when there are none.
@@ -230,18 +195,6 @@ fn count_text(count: Option<u64>) -> String {
     count.map_or_else(unmeasured, |n| decimal(n as f64, 0))
 }
 
-/// What this node did for others, as `(name, value)` rows.
-fn contribution_rows(c: &Contribution) -> Vec<(String, String)> {
-    vec![
-        (
-            tr("Turns served to others"),
-            c.turns_for_peers.map_or_else(unmeasured, |n| n.to_string()),
-        ),
-        (tr("Layers served"), c.layers.to_string()),
-        (tr("Pieces stored"), c.pieces.to_string()),
-    ]
-}
-
 fn disk_text(start: u32, end: u32) -> String {
     fill(&tr("disk {}"), &[&layers_text(start, end)])
 }
@@ -250,27 +203,23 @@ fn loading_text(start: u32, end: u32) -> String {
     fill(&tr("loading {}"), &[&layers_text(start, end)])
 }
 
-/// What a node serves, as its layers say: `Qwen3-4B-Q4_K_M 0–17 · cargando 18–35`.
+/// The models a node holds layers of, or is taking them of, by name.
 fn serving_text(node: &NodeStatus) -> String {
-    let mut parts = Vec::new();
+    let mut names = Vec::new();
     for layers in &node.layers {
-        let name = model_name(&layers.model);
-        for tramo in layers.tramos.iter().filter(|t| t.trunk) {
-            if let Some((start, end)) = parse_range(&tramo.tramo) {
-                parts.push(format!("{name} {}", layers_text(start, end)));
-            }
-        }
-        for (start, end) in layers.disk.iter().filter_map(|d| parse_range(d)) {
-            parts.push(disk_text(start, end));
-        }
-        for (start, end) in layers.taking.iter().filter_map(|t| parse_range(t)) {
-            parts.push(loading_text(start, end));
+        let empty = layers.tramos.is_empty() && layers.disk.is_empty() && layers.taking.is_empty();
+        let name = model_name(&layers.model).to_string();
+        if !empty && !names.contains(&name) {
+            names.push(name);
         }
     }
-    join_or(parts, &tr("nothing"))
+    match names.is_empty() {
+        true => tr("nothing"),
+        false => names.join(", "),
+    }
 }
 
-/// A connected node that serves no layers: what the API knows of it and "no layers".
+/// A connected node that serves no layers: what the API knows of it and "nothing".
 fn idle_row(node: &IdlePeer) -> PeerRow {
     let known = NodeStatus {
         peer: node.peer.clone(),
@@ -279,7 +228,7 @@ fn idle_row(node: &IdlePeer) -> PeerRow {
         ..NodeStatus::default()
     };
     PeerRow {
-        serving: tr("no layers"),
+        serving: tr("nothing"),
         ..peer_row(&known, false)
     }
 }
@@ -287,12 +236,13 @@ fn idle_row(node: &IdlePeer) -> PeerRow {
 fn peer_row(node: &NodeStatus, local: bool) -> PeerRow {
     PeerRow {
         peer: node.peer.clone(),
-        short: short_peer(&node.peer),
+        name: short_peer(&node.peer),
         local,
-        hardware: hardware_text(node, local),
+        working: (node.layers.iter()).any(|l| !l.tramos.is_empty() || !l.disk.is_empty()),
         serving: serving_text(node),
         latency: latency_text(node, local),
-        link: link_text(node, local),
+        priority: String::new(),
+        preferred: false,
     }
 }
 
@@ -326,12 +276,128 @@ pub fn review_text(status: &Status) -> String {
     text
 }
 
+/// The line and the bar of a load under way on this PC; `None` with nothing to draw.
+pub fn loading_progress(phase: &Startup) -> Option<(String, f32)> {
+    let Startup::Loading {
+        model,
+        progress: Some(progress),
+    } = phase
+    else {
+        return None;
+    };
+    let name = model_name(model);
+    if progress.total == 0 {
+        return None;
+    }
+    let percent = percent(progress.done, progress.total);
+    let line = match progress.eta_secs {
+        Some(secs) => {
+            let left = iamule_control::human_age(std::time::Duration::from_secs(secs));
+            fill(
+                &tr("Loading {} — {}% · about {} left"),
+                &[&name, &percent, &left],
+            )
+        }
+        None => fill(&tr("Loading {} — {}%"), &[&name, &percent]),
+    };
+    Some((line, fraction_of(progress.done, progress.total)))
+}
+
+/// The bar of a load the chat waits for: its fraction, `UNKNOWN_FRACTION` for a load
+/// that says no figures and `FULL` for one done that is not ready. `None` for no load,
+/// or the load of a model other than `only`.
+pub fn loading_bar(phase: &Startup, only: Option<&str>) -> Option<f32> {
+    let (model, fraction) = match phase {
+        Startup::Loading { model, .. } => (
+            model,
+            loading_progress(phase).map_or(UNKNOWN_FRACTION, |(_, fraction)| fraction),
+        ),
+        Startup::Warming { model } => (model, FULL),
+        _ => return None,
+    };
+    if only.is_some_and(|only| model_name(only) != model_name(model)) {
+        return None;
+    }
+    Some(fraction)
+}
+
+/// A bar with no figures: it moves.
+pub const UNKNOWN_FRACTION: f32 = -1.0;
+/// A bar that is full without a percentage to say: any above 1.
+pub const FULL: f32 = 2.0;
+
+/// Whether the PCs a question may reach serve the model `id` whole: it is asked at
+/// once, whatever the node of this PC is doing.
+pub fn answerable(
+    library: Option<&Library>,
+    status: Option<&Status>,
+    duty: &Duty,
+    id: &str,
+) -> bool {
+    let listed = library_model(library, id).is_some_and(|m| m.network_covers);
+    let announced = status.is_some_and(|status| {
+        (status.network.iter()).any(|m| {
+            m.id.as_deref() == Some(id) && m.layers.is_some_and(|all| all > 0 && m.covered >= all)
+        })
+    });
+    // Asking the network loads and downloads nothing here (`iamule`'s `asker`): a file
+    // this PC lacks does not hold the question.
+    duty.down.is_none()
+        && (listed || announced)
+        && (duty.allowed.as_ref()).is_none_or(|allowed| allowed.contains(id))
+}
+
+/// `status` as it is once the node of this PC said it is ready after writing it:
+/// what it was taking it holds.
+pub fn settled(status: &Status) -> Status {
+    let mut status = status.clone();
+    for layers in &mut status.nodes.local.layers {
+        for taken in std::mem::take(&mut layers.taking) {
+            if let Some((start, end)) = parse_range(&taken) {
+                layers.tramos.push(Tramo {
+                    tramo: format!("{start}..{end}"),
+                    trunk: true,
+                });
+            }
+        }
+    }
+    for model in &mut status.network {
+        let mut mine = false;
+        for node in model.nodes.iter_mut().filter(|node| node.local) {
+            mine |= !node.loading.is_empty();
+            node.serving.append(&mut node.loading);
+        }
+        if mine && model.state == NetworkState::Loading {
+            model.state = NetworkState::Ready;
+        }
+    }
+    status
+}
+
 /// The Network screen: the local node first, then the peers that serve layers and, below
 /// them, the connected ones that serve none (the count of the foot and the node button).
-pub fn network_view(status: &Status) -> NetworkView {
+/// `own` gives the names the person put.
+pub fn network_view(status: &Status, own: &[OwnPeer]) -> NetworkView {
+    let named = |mut row: PeerRow| {
+        if row.local {
+            row.name = tr("This PC");
+            return row;
+        }
+        if let Some(mine) = own.iter().find(|mine| mine.id == row.peer) {
+            row.name = mine.shown();
+        }
+        // A PC with no account has no history: it attends this one as anyone.
+        let weight = (status.credits.peers.iter())
+            .find(|account| account.peer == row.peer)
+            .map_or(1, |account| account.priority_there);
+        row.priority = priority_text(weight);
+        row.preferred = weight > 1;
+        row
+    };
     let peers: Vec<PeerRow> = std::iter::once(peer_row(&status.nodes.local, true))
         .chain(status.nodes.peers.iter().map(|node| peer_row(node, false)))
         .chain(status.nodes.idle.iter().map(idle_row))
+        .map(named)
         .collect();
     let model = status
         .model
@@ -345,26 +411,20 @@ pub fn network_view(status: &Status) -> NetworkView {
             &[&status.nodes.connected_count(), &status.nodes.peers.len()],
         ),
     );
-    let c = &status.contribution;
-    let traffic = vec![
-        (tr("Requests to this API"), c.requests_local.to_string()),
-        (
-            tr("Turns served to others"),
-            c.turns_for_peers.map_or_else(unmeasured, |n| n.to_string()),
-        ),
-        (
-            tr("Bytes shared"),
-            c.bytes_shared.as_ref().map_or_else(unmeasured, gib),
-        ),
-        (tr("Layers served"), c.layers.to_string()),
-        (tr("Pieces stored"), c.pieces.to_string()),
-    ];
     NetworkView {
         peers,
         summary,
-        traffic,
         credits: credits_text(status),
-        credits_note: tr("given to others"),
+    }
+}
+
+/// The weight a PC gives this one (1 to 4), as a label.
+fn priority_text(weight: u32) -> String {
+    match weight {
+        0 | 1 => tr("Normal"),
+        2 => tr("High"),
+        3 => tr("Very high"),
+        _ => tr("Highest"),
     }
 }
 
@@ -401,6 +461,27 @@ fn share_text(share: &NodeShare) -> String {
     join_or(parts, &tr("nothing"))
 }
 
+/// Who holds a model of `total` layers: one PC, several with the whole of it, or
+/// several with a part each.
+fn spread_text(model: &NetworkModel, total: u32) -> String {
+    let whole = |share: &NodeShare| {
+        let mut ranges = [&share.serving[..], &share.disk[..]].concat();
+        ranges.sort_unstable();
+        let reached = (ranges.iter()).fold(0, |to, &(start, end)| match start <= to {
+            true => end.max(to),
+            false => to,
+        });
+        total > 0 && reached >= total
+    };
+    match &model.nodes[..] {
+        [] => String::new(),
+        [one] if one.local => tr("On this PC"),
+        [_] => tr("On 1 PC"),
+        nodes if nodes.iter().any(whole) => fill(&tr("On {} PCs"), &[&nodes.len()]),
+        nodes => fill(&tr("Shared among {} PCs"), &[&nodes.len()]),
+    }
+}
+
 fn model_row(model: &NetworkModel, chosen: Option<&str>) -> ModelRow {
     let total = model.layers.unwrap_or_else(|| {
         model
@@ -414,16 +495,18 @@ fn model_row(model: &NetworkModel, chosen: Option<&str>) -> ModelRow {
     let (state, state_kind) = match model.state {
         NetworkState::Ready => (tr("Ready"), StateKind::Ready),
         NetworkState::Loading => (tr("Loading"), StateKind::Loading),
-        NetworkState::Missing => (tr("Missing layers"), StateKind::Missing),
+        NetworkState::Missing => (tr("Incomplete"), StateKind::Missing),
         NetworkState::Unknown => (tr("Unknown"), StateKind::Unknown),
     };
     ModelRow {
         name: model_name(&model.name).to_string(),
         id: model.id.clone().unwrap_or_default(),
-        nodes: model.nodes.len(),
+        spread: spread_text(model, total),
         covered: match model.layers {
-            Some(layers) => fill(&tr("{}/{} layers"), &[&model.covered, &layers]),
-            None => fill(&tr("{} layers"), &[&model.covered]),
+            Some(layers) if layers > 0 => {
+                format!("{} %", percent(model.covered.into(), layers.into()))
+            }
+            _ => String::new(),
         },
         fraction: match model.layers {
             Some(layers) if layers > 0 => (model.covered as f32 / layers as f32).min(1.0),
@@ -431,7 +514,7 @@ fn model_row(model: &NetworkModel, chosen: Option<&str>) -> ModelRow {
         },
         state,
         state_kind,
-        speed: model.tokens_per_second.map_or(NONE.into(), |tps| {
+        speed: model.tokens_per_second.map_or_else(String::new, |tps| {
             // A slow but measured speed must not read as zero.
             let digits = if tps < 1.0 { 3 } else { 1 };
             fill(&tr("≈ {} tok/s"), &[&decimal(tps, digits)])
@@ -576,12 +659,23 @@ pub struct Duty {
     pub download: bool,
     /// The catalogue has had long enough to come: a question does not wait for it any more.
     pub catalogue_overdue: bool,
+    /// The models held whole by the PCs a question may reach, when it may not
+    /// reach the whole network.
+    pub allowed: Option<BTreeSet<String>>,
+    /// The node said it is ready after the status in hand was written.
+    pub just_ready: bool,
 }
 
 impl Duty {
     /// Whether this PC serves `id` because the person wants it to.
     pub fn serves(&self, id: &str) -> bool {
         self.pinned.as_deref() == Some(id) || self.loan.as_ref().is_some_and(|(lent, _)| lent == id)
+    }
+
+    /// Whether the PCs a question may reach serve `model` whole.
+    fn covered(&self, model: &LibraryModel) -> bool {
+        model.network_covers
+            && (self.allowed.as_ref()).is_none_or(|allowed| allowed.contains(&model.id))
     }
 
     /// Whether this PC may already be getting `id` to serve it: too soon to say nobody does.
@@ -642,6 +736,97 @@ pub fn disk_view(library: &Library, duty: &Duty) -> DiskView {
     }
 }
 
+/// Where a model of the list stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineState {
+    /// Whole on this PC.
+    Here,
+    Downloading,
+    Missing,
+}
+
+/// A model of the Downloads screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelLine {
+    pub id: String,
+    pub name: String,
+    pub size: String,
+    pub note: String,
+    pub state: LineState,
+    /// 0 to 1, while it downloads.
+    pub fraction: f32,
+    pub can_delete: bool,
+    pub can_pin: bool,
+    pub can_get: bool,
+    /// Why its download stopped, how to go on and the id to order again.
+    pub reason: String,
+    pub hint: String,
+    pub resume: String,
+}
+
+/// One row per model, whatever the files it takes; and the stops that are no row's.
+pub fn model_list(
+    library: &Library,
+    transfers: &TransfersView,
+    duty: &Duty,
+) -> (Vec<ModelLine>, Vec<TransferRow>) {
+    let disk = disk_view(library, duty);
+    let mut lines = Vec::new();
+    for model in &library.models {
+        let here = disk.rows.iter().find(|row| row.id == model.id);
+        let mine = || transfers.rows.iter().filter(|t| t.model == model.id);
+        let running =
+            mine().find(|t| matches!(t.kind, TransferKind::Active | TransferKind::Queued));
+        // Newest first: a stop that something finished after is an old story.
+        let stopped = mine()
+            .find(|t| matches!(t.kind, TransferKind::Stopped | TransferKind::Done))
+            .filter(|t| t.kind == TransferKind::Stopped);
+        if model.role == "draft" && here.is_none() && running.is_none() && stopped.is_none() {
+            continue;
+        }
+        // With the node down the catalogue is old: what it says is coming, is not.
+        let coming = model.downloading && duty.down.is_none();
+        let state = if coming || running.is_some() {
+            LineState::Downloading
+        } else if matches!(model.status.as_str(), "listo" | "en disco") {
+            LineState::Here
+        } else {
+            LineState::Missing
+        };
+        let stopped = stopped.filter(|_| state != LineState::Downloading);
+        let text =
+            |of: fn(&TransferRow) -> &String| stopped.map_or_else(String::new, |t| of(t).clone());
+        let resume = text(|t| &t.resume);
+        lines.push(ModelLine {
+            id: model.id.clone(),
+            name: model_name(&model.label).to_string(),
+            size: here.map_or_else(|| size(&model.total), |row| row.size.clone()),
+            note: here.map_or_else(String::new, |row| row.note.clone()),
+            fraction: running.map_or((model.percent / 100.0) as f32, |t| t.fraction),
+            can_delete: here.is_some_and(|row| row.can_delete),
+            can_pin: here.is_some_and(|row| row.can_pin),
+            // On the disk, it may still lack a small file that goes with it.
+            can_get: (state == LineState::Missing
+                || (model.status == "en disco"
+                    && state == LineState::Here
+                    && model.to_download.bytes > 0))
+                && resume.is_empty()
+                && !model.needs_network
+                && !library.download.running,
+            reason: text(|t| &t.reason),
+            hint: text(|t| &t.hint),
+            resume,
+            state,
+        });
+    }
+    let errors = (transfers.rows.iter())
+        .filter(|t| t.kind == TransferKind::Stopped)
+        .filter(|t| !lines.iter().any(|line| line.id == t.model))
+        .cloned()
+        .collect();
+    (lines, errors)
+}
+
 /// How a row of the Downloads screen is drawn: moving, waiting, finished or stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferKind {
@@ -654,6 +839,8 @@ pub enum TransferKind {
 /// One transfer, in the words of the screen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransferRow {
+    /// The model it brings to this PC; empty for what is no model's.
+    pub model: String,
     /// `tokenizer.json · Qwen3 4B`.
     pub title: String,
     /// What it is for: as a client, layers this node serves, the draft, GPU libraries.
@@ -687,10 +874,6 @@ pub struct TransfersView {
     pub banner_warn: bool,
     /// Something is queued, downloading or verifying.
     pub active: bool,
-    /// What this node sent, per node: `(node, size)`.
-    pub sent: Vec<(String, String)>,
-    /// `Sent to other nodes since the node started: 4.0 KiB`.
-    pub sent_total: String,
 }
 
 /// `312 MiB`, `1.4 GiB`: a size for a person.
@@ -892,6 +1075,10 @@ fn transfer_row(row: &downloads::Row, library: Option<&Library>) -> TransferRow 
     };
     let stopped = kind == TransferKind::Stopped;
     TransferRow {
+        model: match row.purpose.as_str() {
+            "client" | "serving" => row.model.clone(),
+            _ => String::new(),
+        },
         title: transfer_title(row, library),
         purpose: purpose_text(row),
         origin: origin_text(row),
@@ -961,76 +1148,7 @@ pub fn transfers_view(downloads: &Downloads, library: Option<&Library>) -> Trans
         banner: banner_text(&downloads.last),
         banner_warn: downloads.last.state == "failed",
         active: downloads.active,
-        sent: downloads
-            .uploads
-            .peers
-            .iter()
-            .map(|peer| (node_name(&peer.peer), size_text(peer.bytes)))
-            .collect(),
-        sent_total: format!(
-            "{}: {}",
-            tr("Sent to other nodes since the node started"),
-            size_text(downloads.uploads.total)
-        ),
     }
-}
-
-/// The most peers the Credits screen lists, the busiest first (as the node sends them).
-const PEERS_SHOWN: usize = 12;
-
-/// The Credits screen, as `(name, value)`.
-pub fn credits_view(status: &Status) -> Vec<(String, String)> {
-    let credits = &status.credits;
-    let mut rows = vec![
-        (tr("Credits given"), credits_text(status)),
-        (
-            tr("Credits confirmed by receipts"),
-            count_text(credits.confirmed),
-        ),
-        (tr("Credits received"), count_text(credits.received)),
-        (tr("Formula"), credits.formula.clone()),
-        (
-            tr("Priority"),
-            tr(
-                "Who has done more work for this node goes first here: ×2 from 100,000 layer-tokens, ×3 from 1,000,000, ×4 from 10,000,000. One call in four still goes in turn, and the extra weight never takes from another PC what it holds within half of the cache memory. Credits count only at the node that signed them.",
-            ),
-        ),
-    ];
-    let pieces = credits.pieces.as_ref();
-    let size = |bytes: Option<u64>| bytes.map_or_else(unmeasured, size_text);
-    rows.extend([
-        (tr("Model pieces given"), size(pieces.map(|p| p.given))),
-        (
-            tr("Model pieces given, confirmed by receipts"),
-            size(pieces.map(|p| p.confirmed)),
-        ),
-        (
-            tr("Model pieces received"),
-            size(pieces.map(|p| p.received)),
-        ),
-        (
-            tr("Clients of this PC"),
-            tr("Credits received include what the clients on this PC asked for through this node."),
-        ),
-    ]);
-    rows.extend(contribution_rows(&status.contribution));
-    rows.extend(credits.peers.iter().take(PEERS_SHOWN).map(|p| {
-        let figures = [p.given, p.received, p.confirmed].map(|n| decimal(n as f64, 0));
-        (
-            short_peer(&p.peer),
-            fill(
-                &tr("given {} · received {} · confirmed {} · priority here ×{} · there ×{}"),
-                &[
-                    &figures[0],
-                    &figures[1],
-                    &figures[2],
-                    &p.priority_here,
-                    &p.priority_there,
-                ],
-            ),
-        )
-    }));
-    rows
 }
 
 /// What an agent is doing now.
@@ -1237,8 +1355,11 @@ pub struct ChatModelOption {
     /// Who can run it: this PC, the network.
     pub pc: bool,
     pub net: bool,
-    /// What choosing it would do, said in the open list.
+    /// What choosing it would do, or why it cannot be chosen.
     pub outcome: String,
+    /// The outcome, when the list is to show it: choosing changes something, or it
+    /// cannot be chosen.
+    pub note: String,
 }
 
 /// Whether this PC can run `model`: it fits, or it is whole on disk (disk mode).
@@ -1349,6 +1470,7 @@ fn chat_model_option(library: &Library, duty: &Duty, model: &LibraryModel) -> Ch
         pc,
         net,
         outcome: model_outcome(library, duty, model),
+        note: String::new(),
     }
 }
 
@@ -1400,6 +1522,7 @@ fn auto_option(library: Option<&Library>, status: Option<&Status>) -> ChatModelO
         pc: false,
         net: false,
         outcome: String::new(),
+        note: String::new(),
     }
 }
 
@@ -1443,6 +1566,9 @@ pub fn chat_model_options(
         && options.iter().all(|option| option.id != fixed)
     {
         options.push(plain_option(fixed));
+    }
+    for option in &mut options {
+        option.note = row_note(duty, library, &option.outcome);
     }
     options
 }
@@ -1526,7 +1652,7 @@ pub fn download_question(
         }
         _ => return None,
     }
-    let (fits, covered) = (!model.needs_network, model.network_covers);
+    let (fits, covered) = (!model.needs_network, duty.covered(model));
     let whole = missing_size(model);
     let client = size(&model.lacking_bytes);
     let text = match (fits, covered) {
@@ -1554,7 +1680,7 @@ pub fn download_question(
 }
 
 /// The name of `id` in the library, or the id itself.
-fn name_of<'a>(library: Option<&'a Library>, id: &'a str) -> &'a str {
+pub(crate) fn name_of<'a>(library: Option<&'a Library>, id: &'a str) -> &'a str {
     library_model(library, id).map_or(id, |model| model_name(&model.label))
 }
 
@@ -1585,7 +1711,7 @@ fn ask_size(model: &LibraryModel) -> String {
 }
 
 /// What is said of every model while the node does not answer.
-fn down_text(duty: &Duty) -> Option<String> {
+pub fn down_text(duty: &Duty) -> Option<String> {
     Some(match duty.down? {
         Down::Stopped => tr("Your node is stopped: start it to ask"),
         Down::Silent => tr("Your node is not answering yet: wait a moment to ask"),
@@ -1687,6 +1813,31 @@ pub fn model_outcome(library: &Library, duty: &Duty, model: &LibraryModel) -> St
     }
 }
 
+/// The line of a row of the list: nothing when choosing it changes nothing (the colour
+/// and the icons already say it is ready), nor when the node does not answer, which is
+/// said once above.
+fn row_note(duty: &Duty, library: Option<&Library>, outcome: &str) -> String {
+    let quiet = duty.down.is_some()
+        || library.is_some_and(|library| {
+            library
+                .models
+                .iter()
+                .any(|model| outcome == served_text(model))
+        })
+        || [
+            tr("Your PC already serves it"),
+            tr("Your PC is pinned to it and already serves it"),
+            tr("Your PC is pinned to it"),
+            tr("Ready: IAMule picks the model. Your PC does not change"),
+        ]
+        .iter()
+        .any(|nothing| outcome == nothing);
+    match quiet {
+        true => String::new(),
+        false => outcome.to_string(),
+    }
+}
+
 /// What choosing Auto does in a chat that has `fixed` now.
 fn auto_outcome(
     library: Option<&Library>,
@@ -1710,65 +1861,6 @@ fn auto_outcome(
     match library.zip(waited.and_then(|id| library_model(library, &id))) {
         Some((library, model)) => model_outcome(library, duty, model),
         None => tr("Ready: IAMule picks the model. Your PC does not change"),
-    }
-}
-
-/// The line beside the box to write in: what this chat talks to, and what sending does.
-/// Empty for a model that cannot be chosen, which has its own notice.
-pub fn chat_uses(
-    library: Option<&Library>,
-    duty: &Duty,
-    status: Option<&Status>,
-    fixed: Option<&str>,
-) -> String {
-    let Some(id) = fixed else {
-        let picks = chat_model_of(None, status);
-        return picks.map_or_else(
-            || tr("This chat uses Auto. Each chat keeps its own model."),
-            |id| {
-                fill(
-                    &tr("This chat uses Auto (now {}). Each chat keeps its own model."),
-                    &[&name_of(library, id)],
-                )
-            },
-        );
-    };
-    let name = name_of(library, id);
-    let uses = fill(&tr("This chat uses {}."), &[&name]);
-    let Some((library, model)) = library.zip(library_model(library, id)) else {
-        return uses;
-    };
-    if let Some(down) = down_text(duty) {
-        return down;
-    }
-    if blocked(model, duty).is_some() {
-        return String::new();
-    }
-    let free = !model.downloading && duty.pinned.as_deref() != Some(id);
-    let lent = duty.serves(id);
-    if free && lent && !duty.loading && model.serving_here {
-        return fill(
-            &tr("This chat uses {}, loaded on your PC while you use it."),
-            &[&name],
-        );
-    }
-    let loads = chat_model_step(Some(library), duty, id) == ChatModelStep::Lend
-        || (lent && duty.can_lend && !duty.loading && !model.serving_here);
-    if free && loads && !model.network_covers {
-        return fill(
-            &tr(
-                "When you send, your PC loads {}. If you do not use it for {} min, it goes back to Auto.",
-            ),
-            &[&name, &(LOAN_SECS / 60)],
-        );
-    }
-    let outcome = model_outcome(library, duty, model);
-    if outcome.is_empty() {
-        uses
-    } else if outcome.ends_with('…') {
-        format!("{uses} {outcome}")
-    } else {
-        format!("{uses} {outcome}.")
     }
 }
 
@@ -1828,12 +1920,57 @@ fn served_now<'a>(now: Now<'a>) -> Option<(&'a str, String)> {
     Some((name, fill(&said, &[&name])))
 }
 
+/// What this PC answers with while it gets the next model ready; `None` if it
+/// prepares nothing. Nothing waits for it: the chat goes on as before.
+fn preparing_state(now: Now) -> Option<String> {
+    let preparing = now.status?.preparing.as_ref()?;
+    let serving = announced_name(now, &preparing.serving);
+    let next = announced_name(now, &preparing.model);
+    Some(if preparing.ready {
+        fill(
+            &tr("answering with {} · {} ready; it will switch at a quiet moment"),
+            &[&serving, &next],
+        )
+    } else if preparing.total_bytes == 0 {
+        fill(&tr("answering with {} · preparing {}"), &[&serving, &next])
+    } else {
+        // With every byte here it is still not done until it says so.
+        let percent = percent(preparing.done_bytes, preparing.total_bytes).min(99);
+        fill(
+            &tr("answering with {} · preparing {}, {} %"),
+            &[&serving, &next, &percent],
+        )
+    })
+}
+
+/// The library id of the model being prepared.
+pub fn preparing_id<'a>(
+    library: Option<&'a Library>,
+    status: Option<&'a Status>,
+) -> Option<&'a str> {
+    let status = status?;
+    let preparing = status.preparing.as_ref()?;
+    let announced = &preparing.model;
+    // By name only if the node does not say which of the catalogue it is.
+    (preparing.id.as_deref())
+        .or_else(|| {
+            (status.network.iter())
+                .find(|m| &m.name == announced)
+                .and_then(|m| m.id.as_deref())
+        })
+        .or_else(|| {
+            let found =
+                (library?.models.iter()).find(|m| model_name(&m.label) == model_name(announced))?;
+            Some(found.id.as_str())
+        })
+}
+
 /// What this PC is doing now.
 fn pc_state(now: Now, duty: &Duty, phase: Option<&Startup>) -> String {
     let loading = |name: &str| fill(&tr("loading {}…"), &[&name]);
     match phase {
         Some(Startup::Switching) => return tr("changing models…"),
-        Some(Startup::Loading { model } | Startup::Warming { model }) => {
+        Some(Startup::Loading { model, .. } | Startup::Warming { model }) => {
             let name = announced_name(now, model);
             // It already serves that one: the phase is behind.
             return match served_now(now) {
@@ -1849,10 +1986,15 @@ fn pc_state(now: Now, duty: &Duty, phase: Option<&Startup>) -> String {
     if !now.api_up {
         return tr("starting…");
     }
+    if let Some(preparing) = preparing_state(now) {
+        return preparing;
+    }
     if let Some((_, serving)) = served_now(now) {
         return serving;
     }
     match phase {
+        // The status is older than the node: what it serves is not said yet.
+        Some(Startup::Ready) if duty.just_ready => tr("ready"),
         Some(Startup::Starting) => tr("starting…"),
         Some(Startup::Reviewing) => tr("reviewing your models…"),
         Some(Startup::Downloading) => tr("downloading a model…"),
@@ -2016,6 +2158,13 @@ fn node_take(
     Some((model.pieces_bytes.bytes.min(total), total, layers))
 }
 
+/// `done` of `total`, in whole percent; 0 of nothing.
+fn percent(done: u64, total: u64) -> u64 {
+    // Rounded down, so it is not 100 before all is done.
+    let parts = u128::from(done.min(total)) * 100;
+    parts.checked_div(u128::from(total)).unwrap_or(0) as u64
+}
+
 fn fraction_of(done: u64, total: u64) -> f32 {
     if total == 0 {
         0.0
@@ -2154,13 +2303,16 @@ pub fn anything_downloading(
 }
 
 /// The model whose download the chat speaks of: its own, or for an Auto chat whose
-/// pick is not downloading, the one that is.
+/// pick is not downloading, the one that is. Never, in Auto, the one being
+/// `preparing`: another answers meanwhile.
 pub fn downloading_id(
     library: Option<&Library>,
     downloads: Option<&downloads::Downloads>,
     picked: Option<&str>,
     auto: bool,
+    preparing: Option<&str>,
 ) -> Option<String> {
+    let picked = picked.filter(|id| !auto || preparing != Some(*id));
     let busy = |id: &str| chat_progress(library, downloads, id).is_some();
     if !auto || picked.is_some_and(busy) {
         return picked.map(str::to_string);
@@ -2168,10 +2320,12 @@ pub fn downloading_id(
     let moving = (downloads.into_iter().flat_map(|d| &d.rows))
         .filter(|row| matches!(row.purpose.as_str(), "client" | "serving"))
         .filter(|row| !matches!(row.state.as_str(), "done" | "stopped"))
+        .filter(|row| preparing != Some(row.model.as_str()))
         .find(|row| library_model(library, &row.model).is_some())
         .map(|row| row.model.as_str());
     let ordered = || {
-        let found = library?.models.iter().find(|m| m.downloading)?;
+        let found =
+            (library?.models.iter()).find(|m| m.downloading && preparing != Some(m.id.as_str()))?;
         Some(found.id.as_str())
     };
     moving.or_else(ordered).or(picked).map(str::to_string)
@@ -2209,7 +2363,7 @@ pub fn chat_model_ready(library: Option<&Library>, duty: &Duty, id: &str) -> boo
             !model.downloading
                 && match model.status.as_str() {
                     "listo" | "en disco" => {
-                        model.network_covers || !(duty.loading && duty.serves(id))
+                        duty.covered(model) || !(duty.loading && duty.serves(id))
                     }
                     "cliente" => model.nodes > 0 || duty.serves(id),
                     _ => false,
@@ -2260,9 +2414,17 @@ fn step_by_state(model: &LibraryModel, duty: &Duty, id: &str) -> ChatModelStep {
         "parcial" | "no disponible" if fits || model.network_covers => ChatModelStep::Ask,
         // With the client part and the layers out there, it is asked as it is: the node
         // of this PC is not told to take any.
-        "cliente" if !model.network_covers && fits => ChatModelStep::Ask,
+        "cliente" if !duty.covered(model) && fits => ChatModelStep::Ask,
         "en disco" if model.to_download.bytes > 0 => ChatModelStep::File,
-        "listo" | "en disco" if !model.network_covers && !duty.serves(id) => ChatModelStep::Lend,
+        // Covered by the network but not by the PCs allowed: this PC takes it too, if
+        // it can without undoing what the person wished.
+        "listo" | "en disco"
+            if !duty.covered(model)
+                && !duty.serves(id)
+                && (!model.network_covers || (fits && duty.can_lend && duty.pinned.is_none())) =>
+        {
+            ChatModelStep::Lend
+        }
         _ => ChatModelStep::Nothing,
     }
 }
@@ -2318,7 +2480,6 @@ pub fn auto_wait(
     let id = chat_model_of(None, status)?;
     let model = library_model(library, id)?;
     let step = chat_model_step(library, duty, id);
-    // Whoever answers it, this PC needs the file.
     if step == ChatModelStep::File {
         return Some(id.to_string());
     }
@@ -2340,7 +2501,7 @@ pub fn waiting_text(
     asked: bool,
 ) -> Option<String> {
     let model = library_model(library, id)?;
-    let here = model.downloading || (duty.serves(id) && !model.network_covers);
+    let here = model.downloading || (duty.serves(id) && !duty.covered(model));
     // Downloading what takes asking it over the network: this PC is not to serve it.
     let asks =
         model.downloading && !duty.serves(id) && (model.network_covers || model.needs_network);
@@ -2367,6 +2528,61 @@ pub fn mark_text(mark: Option<Mark>) -> String {
         Some(Mark::Waiting) => tr("waiting"),
         None => String::new(),
     }
+}
+
+/// [`mark_text`] as the chats list draws it.
+pub fn mark_state(mark: Option<Mark>) -> i32 {
+    match mark {
+        None => 0,
+        Some(Mark::Writing) => 1,
+        Some(Mark::Waiting) => 2,
+        Some(Mark::NewAnswer) => 3,
+    }
+}
+
+/// The computers drawn over the chat, and how many this one sees, itself included:
+/// whether each of a few, those at work first, holds layers of `model`. With no model
+/// to look for, or one nobody announces, of any.
+pub fn computers(status: Option<&Status>, model: Option<&str>) -> (Vec<bool>, usize) {
+    const SHOWN: usize = 3;
+    let Some(status) = status else {
+        return (Vec::new(), 0);
+    };
+    let announced = status
+        .network
+        .iter()
+        .find(|m| model.is_some() && m.id.as_deref() == model);
+    let works = |node: &NodeStatus| match announced {
+        Some(model) => {
+            (model.nodes.iter()).any(|share| share.peer == node.peer && !share.serving.is_empty())
+        }
+        None => node.layers.iter().any(|layers| !layers.tramos.is_empty()),
+    };
+    let total = 1 + status.nodes.connected_count();
+    let mut at_work: Vec<bool> = std::iter::once(&status.nodes.local)
+        .chain(&status.nodes.peers)
+        .map(works)
+        .collect();
+    at_work.resize(total, false);
+    if total > SHOWN {
+        at_work.sort_by_key(|working| !working);
+        at_work.truncate(SHOWN);
+    }
+    (at_work, total)
+}
+
+/// Whether what the wait for `id` says is a load or a download on this PC, and not the
+/// network spreading layers or a question that waits for the person.
+pub fn prepare_loads(library: Option<&Library>, duty: &Duty, id: &str) -> bool {
+    let Some(model) = library_model(library, id) else {
+        return false;
+    };
+    let asking = matches!(
+        chat_model_step(library, duty, id),
+        ChatModelStep::Ask | ChatModelStep::File
+    );
+    model.downloading
+        || (!asking && (model.status == "en disco" || (duty.serves(id) && !duty.covered(model))))
 }
 
 /// What is happening to a model the chat waits for, from the real state.
@@ -2402,42 +2618,24 @@ pub fn chats_view(chats: &[Summary], now: u64) -> Vec<ChatRowView> {
         .collect()
 }
 
-/// The "Peers" figure: the nodes connected, and how many of them serve layers when
-/// not all do.
-fn peers_summary(nodes: &Nodes) -> String {
-    let (connected, serving) = (nodes.connected_count(), nodes.peers.len());
-    if connected > serving {
-        fill(&tr("{} ({} serving layers)"), &[&connected, &serving])
-    } else {
-        connected.to_string()
-    }
+/// The graphics card of this PC as the node names it; empty while unknown.
+pub fn gpu_text(status: Option<&Status>) -> String {
+    status
+        .map(|s| s.nodes.local.device.as_str())
+        .filter(|device| *device != "unknown")
+        .unwrap_or_default()
+        .to_string()
 }
 
-/// "Peers", "Credits", "GPU" and "Network" (its version, and a newer one seen
-/// about) of the node, as `(name, value)`; "—" for what is not known.
-pub fn node_summary(status: Option<&Status>) -> Vec<(String, String)> {
-    let unknown = || UNKNOWN.to_string();
-    let peers = status.map_or_else(unknown, |s| peers_summary(&s.nodes));
-    let credits = status
-        .and_then(|s| s.credits.value)
-        .map_or_else(unknown, |v| decimal(v as f64, 0));
-    let gpu = status
-        .map(|s| s.nodes.local.device.as_str())
-        .filter(|device| !device.is_empty() && *device != "unknown")
-        .map_or_else(unknown, str::to_string);
-    let network = status
-        .map(|s| &s.versions)
+/// The network version the node speaks, and a newer one seen; empty while unknown.
+pub fn network_version(status: Option<&Status>) -> String {
+    let versions = status.map(|s| &s.versions);
+    versions
         .filter(|v| !v.network.is_empty())
-        .map_or_else(unknown, |v| match &v.newer_network {
+        .map_or_else(String::new, |v| match &v.newer_network {
             Some(newer) => fill(&tr("{} (update: {})"), &[&v.network, newer]),
             None => v.network.clone(),
-        });
-    vec![
-        (tr("Peers"), peers),
-        (tr("Credits"), credits),
-        ("GPU".into(), gpu),
-        (tr("Network"), network),
-    ]
+        })
 }
 
 /// Characters from which an answer without code is worth keeping in a file.
@@ -2450,18 +2648,6 @@ pub fn saveable(message: &Message) -> bool {
         && !message.looped
         && !message.interrupted
         && (message.content.contains("```") || message.content.chars().count() >= SAVEABLE_CHARS)
-}
-
-/// The line under the selector: only when it adds something, another model answering
-/// than the one it names (`picked` is the one Auto picks now).
-pub fn model_label(fixed: Option<&str>, picked: Option<&str>, answering: &str) -> String {
-    if answering.is_empty() || fixed.or(picked) == Some(answering) {
-        return String::new();
-    }
-    match fixed {
-        None => fill(&tr("Model: Auto · last answer: {}"), &[&answering]),
-        Some(fixed) => fill(&tr("Model: {} · last answer: {}"), &[&fixed, &answering]),
-    }
 }
 
 /// The sources of a web search as a Markdown list of links, for the foldable row of the
@@ -2503,22 +2689,12 @@ pub fn transcript(messages: &[Message]) -> String {
     turns.join("\n\n")
 }
 
-/// "Contexto: 1234 tokens (800 ya en los nodos)"; empty before the first answer.
-pub fn context_text(usage: Option<&Usage>) -> String {
-    usage.map_or_else(String::new, |u| {
-        fill(
-            &tr("Context: {} tokens ({} already on the nodes)"),
-            &[&(u.prompt_tokens + u.completion_tokens), &u.cached_tokens],
-        )
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agents::Route;
     use crate::i18n::{decimal_in, tr_in};
-    use crate::status::{ModelPieces, NodeShare, Progress, Reviewing, Vote};
+    use crate::status::{ModelPieces, NodeShare, Progress, Reviewing};
 
     const FIXTURE: &str = include_str!("../tests/fixtures/status.json");
 
@@ -2545,28 +2721,6 @@ mod tests {
         assert!(!sight(Some(&library), Some(&status)).auto);
         status.model.chosen_images = Some(library.models[1].id.clone());
         assert!(sight(Some(&library), Some(&status)).auto);
-    }
-
-    #[test]
-    fn the_credits_screen_shows_piece_receipts() {
-        let mut status = fixture();
-        status.credits.pieces = Some(crate::status::PieceCredits {
-            given: 2048,
-            confirmed: 1024,
-            received: 512,
-        });
-        let rows = credits_view(&status);
-        let value = |name: &str| {
-            let row = rows.iter().find(|(n, _)| *n == tr(name));
-            row.unwrap_or_else(|| panic!("no row {name}")).1.clone()
-        };
-        assert_eq!(value("Model pieces given"), "2 KiB");
-        assert_eq!(value("Model pieces given, confirmed by receipts"), "1 KiB");
-        assert_eq!(value("Model pieces received"), "512 B");
-        assert_eq!(
-            value("Clients of this PC"),
-            tr("Credits received include what the clients on this PC asked for through this node.")
-        );
     }
 
     #[test]
@@ -2612,30 +2766,6 @@ mod tests {
             review_text(&status),
             tr("Reviewing the models you already have…")
         );
-    }
-
-    #[test]
-    fn the_credits_screen_explains_the_priority() {
-        let mut status = fixture();
-        status.credits.peers = vec![crate::status::CreditPeer {
-            peer: "12D3KooWa".into(),
-            given: 1,
-            confirmed: 0,
-            received: 2,
-            priority_here: 3,
-            priority_there: 1,
-        }];
-        let rows = credits_view(&status);
-        let rule = &rows.iter().find(|(name, _)| *name == tr("Priority"));
-        let rule = &rule.expect("a row explains the priority").1;
-        // The whole rule, which ends saying where the credits count.
-        let text = tr(
-            "Who has done more work for this node goes first here: ×2 from 100,000 layer-tokens, ×3 from 1,000,000, ×4 from 10,000,000. One call in four still goes in turn, and the extra weight never takes from another PC what it holds within half of the cache memory. Credits count only at the node that signed them.",
-        );
-        assert_eq!(*rule, text);
-        let peer = &rows.last().unwrap().1;
-        let line = tr("given {} · received {} · confirmed {} · priority here ×{} · there ×{}");
-        assert_eq!(*peer, fill(&line, &[&"1", &"2", &"0", &3, &1]));
     }
 
     #[test]
@@ -2837,23 +2967,77 @@ mod tests {
     }
 
     #[test]
-    fn what_was_sent_lists_each_peer_and_the_total() {
-        let view = transfers_view(&downloads_fixture(), None);
-        assert_eq!(view.sent, [("…abcd1234".to_string(), "4 KiB".to_string())]);
-        assert_eq!(
-            view.sent_total,
-            format!(
-                "{}: 4 KiB",
-                tr("Sent to other nodes since the node started")
-            )
+    fn each_model_is_one_row_and_the_stops_of_no_model_are_still_said() {
+        let library = library_fixture();
+        let mut downloads = downloads_fixture();
+        let stopped = downloads.rows.iter().position(|r| r.state == "stopped");
+        let mut libraries = downloads.rows[stopped.unwrap()].clone();
+        libraries.purpose = "libraries".into();
+        libraries.model = String::new();
+        downloads.rows.push(libraries);
+        let view = transfers_view(&downloads, Some(&library));
+        let (lines, errors) = model_list(&library, &view, &Duty::default());
+        let mut ids: Vec<&str> = lines.iter().map(|line| line.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), lines.len(), "one row per model");
+        assert!(
+            errors
+                .iter()
+                .any(|row| !row.reason.is_empty() && row.model.is_empty())
         );
+    }
+
+    #[test]
+    fn a_model_on_the_disk_still_says_why_the_rest_of_it_stopped() {
+        let mut library = library_fixture();
+        library.download.running = false;
+        library.models.truncate(1);
+        let model = &mut library.models[0];
+        (model.role, model.status) = ("ladder".into(), "en disco".into());
+        (model.downloading, model.needs_network) = (false, false);
+        model.to_download = Memory { bytes: 9 };
+        let mut row = transfer_row(&downloads_fixture().rows[0], None);
+        row.model = model.id.clone();
+        (row.kind, row.reason) = (TransferKind::Stopped, "no space".into());
+        row.resume = String::new();
+        let mut view = TransfersView {
+            rows: vec![row.clone()],
+            ..TransfersView::default()
+        };
+        let line = |view: &TransfersView| model_list(&library, view, &Duty::default()).0.remove(0);
+        let stopped = line(&view);
+        assert_eq!(stopped.state, LineState::Here);
+        assert_eq!(stopped.reason, "no space");
+        assert!(stopped.can_get, "what is missing can be ordered");
+        // Something of it finished later (the newest goes first): the stop is old.
+        row.kind = TransferKind::Done;
+        view.rows.insert(0, row);
+        assert_eq!(line(&view).reason, "");
+    }
+
+    #[test]
+    fn with_the_node_down_no_download_of_the_catalogue_is_drawn_as_moving() {
+        let mut library = library_fixture();
+        library.models.truncate(1);
+        library.models[0].role = "ladder".into();
+        library.models[0].downloading = true;
+        let state = |duty: &Duty| {
+            let (lines, _) = model_list(&library, &TransfersView::default(), duty);
+            lines[0].state
+        };
+        assert_eq!(state(&Duty::default()), LineState::Downloading);
+        let down = Duty {
+            down: Some(Down::Stopped),
+            ..Duty::default()
+        };
+        assert_ne!(state(&down), LineState::Downloading);
     }
 
     #[test]
     fn nothing_to_show_is_an_empty_view() {
         let view = transfers_view(&Downloads::default(), None);
         assert!(view.rows.is_empty() && view.banner.is_empty() && !view.active);
-        assert!(view.sent.is_empty());
     }
 
     #[test]
@@ -2937,18 +3121,18 @@ mod tests {
     #[test]
     fn the_contract_fixture_parses_and_fills_both_screens() {
         let status = fixture();
-        let network = network_view(&status);
+        let network = network_view(&status, &[]);
         assert_eq!(network.peers.len(), 3);
         assert!(network.peers[0].local);
-        assert_eq!(network.peers[0].link, "Este PC");
+        assert_eq!(network.peers[0].name, "Este PC");
+        assert_eq!(network.peers[0].priority, "");
         assert_eq!(network.peers[0].latency, "—");
         assert_eq!(network.peers[1].latency, "12 ms");
-        assert_eq!(network.peers[1].link, "Por relé");
 
         let models = models_view(&status);
         let row = &models.models[0];
         assert_eq!(row.name, "Qwen3-4B-Q4_K_M");
-        assert_eq!(row.covered, "36/36 capas");
+        assert_eq!(row.covered, "100 %");
         assert_eq!(row.fraction, 1.0);
         assert_eq!(row.state, "Listo");
         assert_eq!(row.speed, "≈ 13,9 tok/s");
@@ -3026,14 +3210,15 @@ mod tests {
     #[test]
     fn an_empty_status_shows_no_rows_and_does_not_panic() {
         let status = Status::default();
-        let network = network_view(&status);
-        assert_eq!(network.summary, "0 conectados, 0 sirven capas · sin modelo");
+        let network = network_view(&status, &[]);
+        assert_eq!(
+            network.summary,
+            "0 conectados, 0 con un modelo · sin modelo"
+        );
         assert_eq!(network.peers.len(), 1, "only this PC");
         let models = models_view(&status);
         assert!(models.models.is_empty() && models.votes.is_empty());
         assert_eq!(network.peers[0].serving, "nada");
-        assert_eq!(network.peers[0].hardware, "—");
-        let _ = credits_view(&status);
     }
 
     #[test]
@@ -3045,14 +3230,68 @@ mod tests {
     }
 
     #[test]
-    fn unknown_state_and_link_values_are_shown_as_unknown() {
-        let status: Status = serde_json::from_str(
-            r#"{"network":[{"name":"X","state":"weird","covered":2}],
-                "nodes":{"peers":[{"peer":"p","link":"weird"}]}}"#,
+    fn a_model_says_whether_the_pcs_hold_it_whole_or_a_part_each() {
+        let spread = |nodes: &str| {
+            let json = format!(
+                r#"{{"network":[{{"name":"X","state":"ready","covered":4,"layers":4,"nodes":{nodes}}}]}}"#
+            );
+            let status: Status = serde_json::from_str(&json).unwrap();
+            models_view(&status).models[0].spread.clone()
+        };
+        let (first, last) = (
+            r#"{"peer":"a","serving":[[0,2]]}"#,
+            r#"{"peer":"b","serving":[[2,4]]}"#,
+        );
+        assert_eq!(spread(&format!("[{first},{last}]")), "Repartido entre 2 PC");
+        let whole = r#"{"peer":"c","serving":[[2,4],[0,2]]}"#;
+        assert_eq!(spread(&format!("[{first},{whole}]")), "En 2 PC");
+        assert_eq!(spread(&format!("[{first}]")), "En 1 PC");
+        let here = r#"[{"peer":"a","local":true,"serving":[[0,4]]}]"#;
+        assert_eq!(spread(here), "En este PC");
+        assert_eq!(spread("[]"), "");
+    }
+
+    #[test]
+    fn unknown_state_values_are_shown_as_unknown() {
+        let status: Status =
+            serde_json::from_str(r#"{"network":[{"name":"X","state":"weird","covered":2}]}"#)
+                .unwrap();
+        assert_eq!(models_view(&status).models[0].state, "Desconocido");
+    }
+
+    #[test]
+    fn each_priority_has_its_name_and_a_pc_without_history_is_normal() {
+        let mut status: Status = serde_json::from_str(
+            r#"{"nodes":{"peers":[{"peer":"a"},{"peer":"b"},{"peer":"c"},{"peer":"d"},{"peer":"e"}]}}"#,
         )
         .unwrap();
-        assert_eq!(models_view(&status).models[0].state, "Desconocido");
-        assert_eq!(network_view(&status).peers[1].link, "—");
+        status.credits.peers = [("a", 1), ("b", 2), ("c", 3), ("d", 4)]
+            .map(|(peer, weight)| crate::status::CreditPeer {
+                peer: peer.into(),
+                priority_there: weight,
+                ..Default::default()
+            })
+            .to_vec();
+        let own = [OwnPeer {
+            id: "b".into(),
+            name: "Salón".into(),
+            connected: true,
+            unlisted: false,
+        }];
+        let view = network_view(&status, &own);
+        let shown: Vec<_> = (view.peers.iter().skip(1))
+            .map(|p| (p.name.as_str(), p.priority.as_str(), p.preferred))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("a", "Normal", false),
+                ("Salón", "Alta", true),
+                ("c", "Muy alta", true),
+                ("d", "Máxima", true),
+                ("e", "Normal", false),
+            ]
+        );
     }
 
     fn share(serving: &[(u32, u32)], loading: &[(u32, u32)]) -> NodeShare {
@@ -3095,7 +3334,7 @@ mod tests {
             tokens_per_second: None,
             ..NetworkModel::default()
         };
-        assert_eq!(model_row(&model, None).speed, NONE);
+        assert_eq!(model_row(&model, None).speed, "");
     }
 
     #[test]
@@ -3108,7 +3347,7 @@ mod tests {
         };
         let row = model_row(&model, None);
         assert_eq!(row.fraction, 0.0);
-        assert_eq!(row.covered, "0/0 capas");
+        assert_eq!(row.covered, "");
         // With no known total, the bar uses the farthest layer seen.
         let unknown = NetworkModel {
             name: "Y".into(),
@@ -3129,43 +3368,16 @@ mod tests {
     }
 
     #[test]
-    fn unmeasured_traffic_says_so() {
-        let network = network_view(&Status::default());
-        let value = |name: &str| {
-            network
-                .traffic
-                .iter()
-                .find(|(n, _)| n == name)
-                .unwrap()
-                .1
-                .clone()
-        };
-        assert_eq!(value("Turnos atendidos a otros"), "sin medir");
-        assert_eq!(value("Bytes compartidos"), "sin medir");
-        assert_eq!(network.credits, "sin medir");
-    }
-
-    #[test]
-    fn hardware_and_layers_read_as_the_design_says() {
+    fn a_pc_is_said_to_serve_models_by_name() {
         let status: Status = serde_json::from_str(
-            r#"{"nodes":{"local":{"peer":"me","device":"vulkan: RTX 3060 Ti",
-                "ram":{"total":{"bytes":17072668262},"free":{"bytes":8589934592}},
+            r#"{"nodes":{"local":{"peer":"me",
                 "layers":[{"model":"M.gguf","tramos":[{"tramo":"0..18","trunk":true}],
-                           "disk":["35..36"],"taking":["18..35 (trunk)"]}]},
-                "peers":[{"peer":"x","ram":{"offered":{"bytes":3968000000}},"layer_micros":3000}]}}"#,
+                           "disk":["35..36"],"taking":["18..35 (trunk)"]}]}}}"#,
         )
         .unwrap();
-        let view = network_view(&status);
-        assert_eq!(
-            view.peers[0].hardware,
-            "vulkan: RTX 3060 Ti · RAM 15,9 GiB (libre 8,0)"
-        );
-        assert_eq!(
-            view.peers[0].serving,
-            "M 0–17 · disco 35–35 · cargando 18–34"
-        );
-        assert_eq!(view.peers[1].hardware, "RAM ofrecida 3,7 GiB · 3,0 ms/capa");
-        let _: Vote = Vote::default();
+        let view = network_view(&status, &[]);
+        assert_eq!(view.peers[0].serving, "M");
+        assert!(view.peers[0].working);
     }
 
     const AGENTS: &str = include_str!("../tests/fixtures/agents.json");
@@ -3341,50 +3553,9 @@ mod tests {
     }
 
     #[test]
-    fn the_node_summary_counts_peers_credits_and_device() {
-        let mut status = fixture();
-        status.credits.value = Some(1234);
-        let rows = node_summary(Some(&status));
-        let names: Vec<_> = rows.iter().map(|r| r.0.as_str()).collect();
-        assert_eq!(names, ["Nodos", "Créditos", "GPU", "Red"]);
-        let newer = &rows[3].1;
-        assert!(
-            newer.starts_with("0.11.0") && newer.contains("0.13.0"),
-            "{newer}"
-        );
-        status.versions.newer_network = None;
-        assert_eq!(node_summary(Some(&status))[3].1, "0.11.0");
-        status.versions = Default::default();
-        assert_eq!(node_summary(Some(&status))[3].1, UNKNOWN, "an older API");
-        let peer_count = status.nodes.peers.len();
-        // The fixture: one node serving layers and one more connected.
-        assert_eq!(status.nodes.connected, 2);
-        assert_eq!(rows[0].1, "2 (1 sirven capas)");
-        status.nodes.connected = peer_count as u32;
-        assert_eq!(node_summary(Some(&status))[0].1, peer_count.to_string());
-        status.nodes.connected = 0;
-        assert_eq!(
-            node_summary(Some(&status))[0].1,
-            peer_count.to_string(),
-            "a node of an earlier version does not say"
-        );
-        assert_eq!(rows[1].1, "1234");
-        assert_eq!(rows[2].1, status.nodes.local.device);
-        let summary = network_view(&status).summary;
-        assert!(
-            summary.starts_with(&format!(
-                "{peer_count} conectados, {peer_count} sirven capas"
-            )),
-            "{summary}"
-        );
-        let none: Vec<_> = node_summary(None).into_iter().map(|r| r.1).collect();
-        assert_eq!(none, ["—", "—", "—", "—"]);
-    }
-
-    #[test]
     fn the_network_lists_the_connected_nodes_that_serve_no_layers() {
         let status = fixture();
-        let view = network_view(&status);
+        let view = network_view(&status, &[]);
         // This PC, the node with layers, and the connected one without.
         assert_eq!(
             view.peers.len(),
@@ -3392,18 +3563,17 @@ mod tests {
         );
         let idle = view.peers.last().unwrap();
         assert_eq!(idle.peer, "12D3KooWIdlePeerWithoutLayers");
-        assert_eq!(idle.short, short_peer(&idle.peer));
+        assert_eq!(idle.name, short_peer(&idle.peer));
         assert_eq!(
             (idle.serving.as_str(), idle.latency.as_str()),
-            ("sin capas", "41 ms")
+            ("nada", "41 ms")
         );
         // The summary counts the same as the foot: both from `connected`.
         assert!(
-            view.summary.starts_with("2 conectados, 1 sirven capas"),
+            view.summary.starts_with("2 conectados, 1 con un modelo"),
             "{}",
             view.summary
         );
-        assert_eq!(node_summary(Some(&status))[0].1, "2 (1 sirven capas)");
     }
 
     #[test]
@@ -3424,21 +3594,97 @@ mod tests {
     }
 
     #[test]
-    fn the_model_label_says_who_really_answers() {
-        // Nothing to add to the selector: nothing is said.
-        assert_eq!(model_label(None, Some("qwen3-4b"), ""), "");
-        assert_eq!(model_label(None, Some("qwen3-4b"), "qwen3-4b"), "");
-        assert_eq!(model_label(Some("qwen3-4b"), None, ""), "");
-        assert_eq!(model_label(Some("qwen3-4b"), None, "qwen3-4b"), "");
-        // Another model answers.
-        assert_eq!(
-            model_label(None, Some("qwen3-14b"), "qwen3-4b"),
-            "Modelo: Auto · última respuesta: qwen3-4b"
-        );
-        assert_eq!(
-            model_label(Some("qwen3-14b"), None, "qwen3-4b"),
-            "Modelo: qwen3-14b · última respuesta: qwen3-4b"
-        );
+    fn a_model_held_whole_within_reach_is_asked_at_once() {
+        let (mut library, id) = with_state("en disco", false, 0);
+        library.models[0].network_covers = false;
+        let status = |covered| Status {
+            network: vec![NetworkModel {
+                id: Some(id.clone()),
+                layers: Some(36),
+                covered,
+                ..NetworkModel::default()
+            }],
+            ..Status::default()
+        };
+        // The node of this PC is starting: what it announces of the others is enough.
+        let asks = |library: &Library, status: &Status, duty: &Duty| {
+            answerable(Some(library), Some(status), duty, &id)
+        };
+        assert!(asks(&library, &status(36), &lending()));
+        assert!(!asks(&library, &status(12), &lending()));
+        library.models[0].network_covers = true;
+        assert!(asks(&library, &status(0), &lending()));
+        // Not by PCs the question may not reach.
+        let closed = Duty {
+            allowed: Some(BTreeSet::new()),
+            ..lending()
+        };
+        assert!(!asks(&library, &status(36), &closed));
+        let held = Duty {
+            allowed: Some([id.clone()].into()),
+            ..lending()
+        };
+        assert!(asks(&library, &status(36), &held));
+        // Nor does a file missing here hold a question the network answers.
+        library.models[0].status = "en disco".into();
+        library.models[0].to_download = Memory { bytes: 1 };
+        assert!(asks(&library, &status(36), &lending()));
+    }
+
+    #[test]
+    fn auto_asks_at_once_what_another_pc_holds_whole() {
+        // Nothing of it here, which is what made an Auto chat wait.
+        let (mut library, id) = with_state("no disponible", false, 0);
+        library.models[0].network_covers = false;
+        let mut status = Status {
+            network: vec![NetworkModel {
+                id: Some(id.clone()),
+                layers: Some(36),
+                covered: 36,
+                ..NetworkModel::default()
+            }],
+            ..Status::default()
+        };
+        status.model.chosen = Some(id.clone());
+        let picked = chat_model_of(None, Some(&status)).unwrap();
+        let loading = Duty {
+            loading: true,
+            ..lending()
+        };
+        assert!(answerable(Some(&library), Some(&status), &loading, picked));
+        // With “Only this PC” nobody else counts: it waits.
+        let this_pc = Duty {
+            allowed: Some(BTreeSet::new()),
+            ..loading
+        };
+        assert!(!answerable(Some(&library), Some(&status), &this_pc, picked));
+        let waits = auto_wait(Some(&library), &this_pc, Some(&status), || true);
+        assert_eq!(waits, Some(id));
+    }
+
+    #[test]
+    fn a_load_without_figures_still_has_a_bar() {
+        let loading = Startup::Loading {
+            model: "Qwen3-4B".into(),
+            progress: None,
+        };
+        assert_eq!(loading_bar(&loading, None), Some(UNKNOWN_FRACTION));
+        assert_eq!(loading_bar(&loading, Some("Qwen3.5-9B")), None);
+        assert_eq!(loading_bar(&Startup::Ready, None), None);
+        let warming = Startup::Warming {
+            model: "Qwen3-4B".into(),
+        };
+        assert_eq!(loading_bar(&warming, None), Some(FULL));
+    }
+
+    #[test]
+    fn a_few_computers_are_drawn_and_all_are_counted() {
+        assert_eq!(computers(None, None), (Vec::new(), 0));
+        let mut status = Status::default();
+        assert_eq!(computers(Some(&status), None), (vec![false], 1));
+        status.nodes.connected = 7;
+        let (drawn, total) = computers(Some(&status), None);
+        assert_eq!((drawn.len(), total), (3, 8));
     }
 
     #[test]
@@ -3458,20 +3704,6 @@ mod tests {
             transcript(&messages),
             "Tú:\nhola\n\nqwen3-4b:\n**Hola**\n\nIAMule:\nx"
         );
-    }
-
-    #[test]
-    fn the_context_text_counts_prompt_and_answer() {
-        let usage = Usage {
-            prompt_tokens: 1200,
-            completion_tokens: 34,
-            cached_tokens: 800,
-        };
-        assert_eq!(
-            context_text(Some(&usage)),
-            "Contexto: 1234 tokens (800 ya en los nodos)"
-        );
-        assert_eq!(context_text(None), "");
     }
 
     #[test]
@@ -3636,7 +3868,7 @@ mod tests {
         ]}))
         .unwrap();
         let shown = |downloads, picked, auto| {
-            downloading_id(Some(&library), Some(downloads), Some(picked), auto)
+            downloading_id(Some(&library), Some(downloads), Some(picked), auto, None)
         };
         assert_eq!(
             shown(&downloads, "qwen3-4b", true).as_deref(),
@@ -3647,6 +3879,12 @@ mod tests {
             shown(&downloads, "qwen3-4b", false).as_deref(),
             Some("qwen3-4b")
         );
+        // The one prepared while another answers is not the chat's to speak of.
+        let next = Some("qwen3.5-0.8b");
+        for picked in ["qwen3-4b", "qwen3.5-0.8b"] {
+            let shown = downloading_id(Some(&library), Some(&downloads), Some(picked), true, next);
+            assert_ne!(shown.as_deref(), next, "{picked}");
+        }
         // The model Auto picks goes first when it is the one downloading.
         assert_eq!(
             shown(&downloads, "qwen3.5-0.8b", true).as_deref(),
@@ -4305,36 +4543,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_closed_level_takes_a_model_the_network_covers_but_its_pcs_do_not() {
+        let mut library = served_library(|m| {
+            m.status = "listo".into();
+            m.needs_network = false;
+        });
+        library.models[0].network_covers = true;
+        let id = library.models[0].id.clone();
+        let step = |duty: &Duty| chat_model_step(Some(&library), duty, &id);
+        assert_eq!(step(&lending()), ChatModelStep::Nothing);
+        let closed = Duty {
+            allowed: Some(BTreeSet::new()),
+            ..lending()
+        };
+        assert_eq!(step(&closed), ChatModelStep::Lend);
+        // A pinned PC is not taken from its model.
+        let pinned = Duty {
+            pinned: Some("other".into()),
+            ..closed.clone()
+        };
+        assert_eq!(step(&pinned), ChatModelStep::Nothing);
+        // Nor when the PCs allowed hold it already.
+        let held = Duty {
+            allowed: Some([id.clone()].into()),
+            ..lending()
+        };
+        assert_eq!(step(&held), ChatModelStep::Nothing);
+    }
+
     fn outcome(library: &Library, duty: &Duty) -> String {
         model_outcome(library, duty, &library.models[0])
     }
 
-    fn uses(library: &Library, duty: &Duty) -> String {
-        chat_uses(Some(library), duty, None, Some("qwen3-4b"))
-    }
-
     #[test]
     fn a_covered_model_says_who_serves_it() {
-        for (change, list, line) in [
-            (
-                whole_here as fn(&mut LibraryModel),
-                "Tu PC ya lo sirve",
-                "Este chat usa Qwen3-4B. Tu PC ya lo sirve.",
-            ),
-            (
-                split,
-                "Listo: lo sirven entre tu PC y la red",
-                "Este chat usa Qwen3-4B. Listo: lo sirven entre tu PC y la red.",
-            ),
-            (
-                only_network,
-                "Listo: lo sirve la red. Tu PC no cambia",
-                "Este chat usa Qwen3-4B. Listo: lo sirve la red. Tu PC no cambia.",
-            ),
+        for (change, list) in [
+            (whole_here as fn(&mut LibraryModel), "Tu PC ya lo sirve"),
+            (split, "Listo: lo sirven entre tu PC y la red"),
+            (only_network, "Listo: lo sirve la red. Tu PC no cambia"),
         ] {
             let library = served_library(change);
             assert_eq!(outcome(&library, &lending()), list);
-            assert_eq!(uses(&library, &lending()), line);
         }
         let asked = served_library(|m| {
             only_network(m);
@@ -4354,19 +4604,11 @@ mod tests {
             outcome(&library, &lending()),
             "Lo cargará tu PC y dejará de servir Qwen3.5-0.8B mientras lo uses"
         );
-        assert_eq!(
-            uses(&library, &lending()),
-            "Al enviar, tu PC cargará Qwen3-4B. Si no lo usas en 15 min, vuelve a Auto."
-        );
         // Only a part here: it loads the rest.
         let part = served_library(|m| m.serving_here = true);
         assert_eq!(
             outcome(&part, &lending()),
             "Lo cargará tu PC y dejará de servir Qwen3.5-0.8B mientras lo uses"
-        );
-        assert_eq!(
-            uses(&part, &lending()),
-            "Al enviar, tu PC cargará Qwen3-4B. Si no lo usas en 15 min, vuelve a Auto."
         );
         let settling = Duty {
             settling: true,
@@ -4395,24 +4637,12 @@ mod tests {
         let lent = lent_to("qwen3-4b");
         let loaded = served_library(whole_here);
         assert_eq!(outcome(&loaded, &lent), "Tu PC ya lo sirve");
-        assert_eq!(
-            uses(&loaded, &lent),
-            "Este chat usa Qwen3-4B, cargado en tu PC mientras lo uses."
-        );
         let not_yet = served_library(|_| {});
         let loading = Duty {
             loading: true,
             ..lent.clone()
         };
         assert_eq!(outcome(&not_yet, &loading), "Tu PC lo está cargando");
-        assert_eq!(
-            uses(&not_yet, &loading),
-            "Este chat usa Qwen3-4B. Tu PC lo está cargando."
-        );
-        assert_eq!(
-            uses(&not_yet, &lent),
-            "Al enviar, tu PC cargará Qwen3-4B. Si no lo usas en 15 min, vuelve a Auto."
-        );
     }
 
     #[test]
@@ -4431,8 +4661,6 @@ mod tests {
             outcome(&big, &lending()),
             "No disponible: no cabe en tu PC y nadie lo sirve"
         );
-        // The box has its own notice.
-        assert_eq!(uses(&library, &Duty::default()), "");
     }
 
     #[test]
@@ -4441,10 +4669,6 @@ mod tests {
         assert_eq!(
             outcome(&served_library(|_| {}), &pinned),
             "Tu PC está fijado a él"
-        );
-        assert_eq!(
-            uses(&served_library(whole_here), &pinned),
-            "Este chat usa Qwen3-4B. Tu PC está fijado a él y ya lo sirve."
         );
     }
 
@@ -4470,7 +4694,6 @@ mod tests {
                 // Neither green nor red: nobody can tell.
                 assert!(row.usable.is_none(), "{}", row.id);
             }
-            assert_eq!(uses(&library, &duty), said);
             assert_eq!(why_not(Some(&library), &duty, "hy3"), "");
             let closed = chat_model_current(Some(&library), None, Some("qwen3-4b"), &duty);
             assert_eq!((closed.help.as_str(), closed.pc), (said, false));
@@ -4489,10 +4712,6 @@ mod tests {
         assert_eq!(
             said(&pinned_to("hy3"), None),
             "Auto usa hy3 mientras tu PC esté fijado a él"
-        );
-        assert_eq!(
-            chat_uses(None, &lending(), None, None),
-            "Este chat usa Auto. Cada chat guarda su modelo."
         );
         // What Auto picks has to be downloaded, unless the node does it by itself.
         let status = holding((0, 36), &[]);
@@ -4588,6 +4807,7 @@ mod tests {
         // It serves what the phase still says it is loading.
         let behind = Startup::Loading {
             model: "Qwen3-4B.gguf".into(),
+            progress: None,
         };
         assert_eq!(
             line(&lending(), Some(&behind)),
@@ -4626,6 +4846,87 @@ mod tests {
             this_pc_line(node_now(&library, &part), &lending(), None),
             "Tu PC: Auto · sirviendo parte de Qwen3-4B"
         );
+    }
+
+    #[test]
+    fn the_line_of_this_pc_says_what_answers_while_another_is_prepared() {
+        let library = library_fixture();
+        let mut status = holding((0, 36), &[]);
+        let line = |status: &Status| this_pc_line(node_now(&library, status), &lending(), None);
+        // An API from before says nothing of it, and one that prepares nothing, null.
+        for json in ["{}", r#"{"preparing":null}"#] {
+            let read: Status = serde_json::from_str(json).unwrap();
+            assert!(read.preparing.is_none(), "{json}");
+        }
+        assert_eq!(line(&status), "Tu PC: Auto · sirviendo Qwen3-4B");
+        let read: Status = serde_json::from_str(
+            r#"{"preparing":{"serving":"Qwen3-4B.gguf","model":"Next-9B.gguf",
+                "done_bytes":0,"total_bytes":0,"ready":false}}"#,
+        )
+        .unwrap();
+        status.preparing = read.preparing;
+        // Without the id it is looked for by name; with it, the id is taken.
+        assert_eq!(preparing_id(Some(&library), Some(&status)), None);
+        let json = r#"{"preparing":{"model":"Next-9B.gguf","id":"next-9b"}}"#;
+        let said: Status = serde_json::from_str(json).unwrap();
+        assert_eq!(preparing_id(Some(&library), Some(&said)), Some("next-9b"));
+        assert_eq!(
+            line(&status),
+            "Tu PC: Auto · contesta con Qwen3-4B · preparando Next-9B"
+        );
+        let next = status.preparing.as_mut().unwrap();
+        (next.done_bytes, next.total_bytes) = (439, 1000);
+        assert_eq!(
+            line(&status),
+            "Tu PC: Auto · contesta con Qwen3-4B · preparando Next-9B, 43 %"
+        );
+        status.preparing.as_mut().unwrap().done_bytes = 1000;
+        assert!(line(&status).ends_with("preparando Next-9B, 99 %"));
+        status.preparing.as_mut().unwrap().ready = true;
+        assert_eq!(
+            line(&status),
+            "Tu PC: Auto · contesta con Qwen3-4B · Next-9B listo; cambiará en un momento tranquilo"
+        );
+        // At the handover the load is said, as always.
+        let switching = this_pc_line(
+            node_now(&library, &status),
+            &lending(),
+            Some(&Startup::Switching),
+        );
+        assert_eq!(switching, "Tu PC: Auto · cambiando de modelo…");
+    }
+
+    #[test]
+    fn a_load_draws_a_bar_of_what_it_has_read() {
+        crate::i18n::select("es");
+        let phase = |done, eta_secs| Startup::Loading {
+            model: "Qwen3.5-9B".into(),
+            progress: Some(iamule_control::LoadProgress {
+                done,
+                total: 1000,
+                eta_secs,
+            }),
+        };
+        assert_eq!(
+            loading_progress(&phase(439, Some(12))),
+            Some((
+                "Cargando Qwen3.5-9B — 43 % · Quedan unos 12 s".into(),
+                0.439
+            ))
+        );
+        assert_eq!(
+            loading_progress(&phase(999, None)).unwrap().0,
+            "Cargando Qwen3.5-9B — 99 %"
+        );
+        assert_eq!(loading_progress(&phase(1500, None)).unwrap().1, 1.0);
+        let long = loading_progress(&phase(1, Some(900))).unwrap().0;
+        assert_eq!(long, "Cargando Qwen3.5-9B — 0 % · Quedan unos 15 min");
+        // A load that says no bytes: nothing to draw.
+        let unknown = Startup::Loading {
+            model: "Qwen3.5-9B".into(),
+            progress: None,
+        };
+        assert_eq!(loading_progress(&unknown), None);
     }
 
     #[test]

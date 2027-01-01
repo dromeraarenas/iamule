@@ -485,21 +485,18 @@ mod tests {
     #[test]
     fn every_step_has_its_text() {
         let texts = [
-            (Connection::Stopped, "Nodo parado"),
-            (Connection::Starting, "Arrancando el nodo…"),
-            (Connection::SearchingLan, "Buscando nodos en la red local…"),
+            (Connection::Stopped, "Parado"),
+            (Connection::Starting, "Arrancando…"),
+            (
+                Connection::SearchingLan,
+                "Buscando otros PC en la red local…",
+            ),
             (Connection::SearchingDht, "Buscando en internet (DHT)…"),
-            (Connection::Alone, "Ningún nodo conectado"),
-            (Connection::Connected(1), "1 nodo conectado"),
-            (Connection::Connected(4), "4 nodos conectados"),
-            (
-                Connection::ConnectedIdle(1),
-                "Conectado a 1 nodo (ninguno sirve capas)",
-            ),
-            (
-                Connection::ConnectedIdle(3),
-                "Conectado a 3 nodos (ninguno sirve capas)",
-            ),
+            (Connection::Alone, "Ningún PC conectado"),
+            (Connection::Connected(1), "1 PC conectado"),
+            (Connection::Connected(4), "4 PC conectados"),
+            (Connection::ConnectedIdle(1), "1 PC conectado, sin modelos"),
+            (Connection::ConnectedIdle(3), "3 PC conectados, sin modelos"),
         ];
         for (step, text) in texts {
             assert_eq!(step.text(), text);

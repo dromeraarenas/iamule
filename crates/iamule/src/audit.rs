@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, bail};
-use iamule_net::{Activations, Ledger, PeerId, StageFailed, StageRequest};
+use iamule_net::{Activations, Ledger, PeerId, Scope, StageFailed, StageRequest};
 use tracing::warn;
 
 use crate::chain::{Cooling, LeftOut, UNKNOWN_RTT};
@@ -44,16 +44,18 @@ pub struct Audit {
 impl Audit {
     /// Picks at random a hop of `chain` and a verifier for it: a connected
     /// node, not cooling, that serves the same layers of `model` as trunk and
-    /// is not much farther than the hop. `None` if no hop has one.
+    /// is not much farther than the hop, among those `scope` allows. `None` if
+    /// no hop has one.
     pub fn maybe_new(
         chain: &[Hop],
         model: &str,
         peers: &Arc<Mutex<PeerTable>>,
+        scope: &Scope,
         cooling: Cooling,
         session: u64,
         ledger: Ledger,
     ) -> Option<Self> {
-        let candidates = auditable_hops(chain, model, peers, &cooling);
+        let candidates = auditable_hops(chain, model, peers, scope, &cooling);
         let (index, verifiers) = &candidates[random_index(candidates.len())?];
         let verifier = verifiers[random_index(verifiers.len())?];
         Some(Self {
@@ -218,6 +220,7 @@ fn auditable_hops(
     chain: &[Hop],
     model: &str,
     peers: &Arc<Mutex<PeerTable>>,
+    scope: &Scope,
     cooling: &Cooling,
 ) -> Vec<(usize, Vec<PeerId>)> {
     let cold = cooling.without();
@@ -237,6 +240,7 @@ fn auditable_hops(
         let verifiers: Vec<PeerId> = (table.peers())
             .filter(|(peer, entry)| {
                 **peer != hop.peer
+                    && scope.allows(peer)
                     && !cold.contains(&LeftOut::Node(**peer))
                     && entry.rtt.is_some_and(|rtt| rtt <= limit)
                     && serves(entry)
@@ -298,6 +302,7 @@ mod tests {
             until: 8,
             hidden: act(&[1.0, 2.0, 3.0, 4.0]),
             positions: StagePositions::Run(0),
+            scope: Scope::Everyone,
         }
     }
 
@@ -385,7 +390,16 @@ mod tests {
         let cooling = Cooling::default();
         cooling.cool(cold);
 
-        let audit = Audit::maybe_new(&chain, "m", &table, cooling, 7, Ledger::default()).unwrap();
+        let audit = Audit::maybe_new(
+            &chain,
+            "m",
+            &table,
+            &Scope::Everyone,
+            cooling,
+            7,
+            Ledger::default(),
+        )
+        .unwrap();
         assert_eq!(audit.index(), 0);
         assert_eq!(audit.hop, hop_id);
         assert_eq!(audit.verifier, eligible);
@@ -397,7 +411,17 @@ mod tests {
         let chain = [hop(hop_id, 0..4, false)];
         let table = Arc::new(Mutex::new(PeerTable::new()));
         connect(&table, hop_id, MS(20), served("m", 0..4, true));
-        let audit = |cooling| Audit::maybe_new(&chain, "m", &table, cooling, 7, Ledger::default());
+        let audit = |cooling| {
+            Audit::maybe_new(
+                &chain,
+                "m",
+                &table,
+                &Scope::Everyone,
+                cooling,
+                7,
+                Ledger::default(),
+            )
+        };
         assert!(audit(Cooling::default()).is_none());
 
         connect(&table, verifier, MS(20), served("m", 0..4, true));
@@ -417,6 +441,7 @@ mod tests {
             &chain,
             "m",
             &table,
+            &Scope::Everyone,
             Cooling::default(),
             7,
             Ledger::default(),
@@ -437,6 +462,7 @@ mod tests {
             &chain,
             "m",
             &table,
+            &Scope::Everyone,
             Cooling::default(),
             7,
             Ledger::default(),
@@ -734,5 +760,30 @@ mod tests {
             })
             .await;
         assert!(failed.is_err());
+    }
+
+    #[test]
+    fn the_verifier_is_one_of_the_list() {
+        let [hop_id, listed, outsider] = [(); 3].map(|_| PeerId::random());
+        let chain = [hop(hop_id, 0..4, false)];
+        let table = Arc::new(Mutex::new(PeerTable::new()));
+        for peer in [hop_id, listed, outsider] {
+            connect(&table, peer, MS(20), served("m", 0..4, true));
+        }
+        let audit = |scope: Scope| {
+            let cooling = Cooling::default();
+            Audit::maybe_new(&chain, "m", &table, &scope, cooling, 7, Ledger::default())
+        };
+        // The verifier is drawn at random.
+        for _ in 0..32 {
+            let closed = Scope::only([hop_id, listed]);
+            assert_eq!(audit(closed).unwrap().verifier, listed);
+        }
+        assert!(audit(Scope::only([hop_id])).is_none());
+        // A PC left out does not verify.
+        for _ in 0..32 {
+            let drawn = audit(Scope::except([listed]));
+            assert!(drawn.is_none_or(|audit| audit.verifier != listed));
+        }
     }
 }

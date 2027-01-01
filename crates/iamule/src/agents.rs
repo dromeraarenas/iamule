@@ -43,6 +43,16 @@ pub struct Agent {
     pub created: u64,
     #[serde(default)]
     pub revoked: bool,
+    /// Whether its dangerous tool calls are held for the person ([`crate::brake`]).
+    #[serde(default = "on")]
+    pub brake: bool,
+    /// Folders it may create, change and delete files in without being asked.
+    #[serde(default)]
+    pub folders: Vec<String>,
+}
+
+fn on() -> bool {
+    true
 }
 
 /// Who a request is from.
@@ -282,6 +292,8 @@ impl Agents {
             model: None,
             created: crate::unix_now(),
             revoked: false,
+            brake: true,
+            folders: Vec::new(),
         };
         book.agents.push(agent.clone());
         if let Err(e) = self.save(&mut open) {
@@ -291,9 +303,42 @@ impl Agents {
         Ok(agent)
     }
 
-    /// Takes the access away. `false`: there is no such agent.
+    /// Takes the access away, and the folders with it. `false`: there is no such agent.
     pub fn revoke(&self, id: &str) -> Result<bool> {
-        self.change(id, |agent| agent.revoked = true)
+        self.change(id, |agent| {
+            agent.revoked = true;
+            agent.folders.clear();
+        })
+    }
+
+    pub fn get(&self, id: &str) -> Option<Agent> {
+        (self.open().book.agents.iter())
+            .find(|agent| agent.id == id)
+            .cloned()
+    }
+
+    /// Turns the brake of an agent on or off. `false`: there is no such agent.
+    pub fn set_brake(&self, id: &str, on: bool) -> Result<bool> {
+        self.change(id, |agent| agent.brake = on)
+    }
+
+    /// Lets an agent with access change files in `folder`, a resolved path.
+    /// `false`: there is no such agent.
+    pub fn add_folder(&self, id: &str, folder: &str) -> Result<bool> {
+        let mut open = self.open();
+        if !(open.book.agents.iter()).any(|agent| agent.id == id && !agent.revoked) {
+            return Ok(false);
+        }
+        self.change_in(&mut open, id, |agent| {
+            if !agent.folders.iter().any(|kept| kept == folder) {
+                agent.folders.push(folder.to_string());
+            }
+        })
+    }
+
+    /// Takes a folder back. `false`: there is no such agent.
+    pub fn remove_folder(&self, id: &str, folder: &str) -> Result<bool> {
+        self.change(id, |agent| agent.folders.retain(|kept| kept != folder))
     }
 
     /// Removes the agent and its key from the book, so its name can be used again
@@ -440,6 +485,27 @@ mod tests {
         assert_eq!(slug("🚀"), None);
         assert_eq!(slug(&"a".repeat(200)).unwrap().len(), 24);
         assert_eq!(slug(&format!("{}-b", "a".repeat(23))), Some("a".repeat(23)));
+    }
+
+    #[test]
+    fn an_old_agents_file_keeps_the_brake_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("identity.agents");
+        std::fs::write(
+            &file,
+            r#"{"agents":[{"id":"a","name":"A","key":"iam-a-00"}]}"#,
+        )
+        .unwrap();
+        let book = Agents::load(file);
+        let agent = book.get("a").unwrap();
+        assert!(agent.brake && agent.folders.is_empty());
+        assert!(book.add_folder("a", "/p").unwrap());
+        assert!(book.add_folder("a", "/p").unwrap());
+        assert_eq!(book.get("a").unwrap().folders, ["/p"]);
+        assert!(book.remove_folder("a", "/p").unwrap());
+        assert!(book.get("a").unwrap().folders.is_empty());
+        assert!(book.revoke("a").unwrap());
+        assert!(!book.add_folder("a", "/p").unwrap(), "without access");
     }
 
     #[test]

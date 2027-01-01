@@ -4,6 +4,8 @@
 
 use serde::Deserialize;
 
+use crate::scope::OwnScope;
+
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(default)]
 pub struct Memory {
@@ -31,6 +33,26 @@ pub struct Status {
     pub versions: Versions,
     /// The review of the models already on this PC, while there is one.
     pub reviewing: Option<Reviewing>,
+    /// Who may receive a question; absent in an earlier API.
+    pub own_scope: Option<OwnScope>,
+    /// The model this PC gets ready while it goes on answering with another; absent in
+    /// an earlier API.
+    pub preparing: Option<Preparing>,
+}
+
+/// How far the next model is. Both sizes are 0 until its pieces are chosen.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Preparing {
+    pub serving: String,
+    pub model: String,
+    /// The catalogue id of the one it gets ready; absent if it is not of the
+    /// catalogue, or in an earlier API.
+    pub id: Option<String>,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    /// It has everything and waits for its turn to change.
+    pub ready: bool,
 }
 
 /// How far the review is, in bytes.
@@ -177,6 +199,8 @@ pub struct Contribution {
     pub bytes_shared: Option<Memory>,
     pub layers: usize,
     pub pieces: usize,
+    /// When the node file the status comes from was written, in Unix seconds.
+    pub node_status_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

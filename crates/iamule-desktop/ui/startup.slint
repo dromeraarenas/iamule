@@ -1,6 +1,7 @@
 // The startup screen: what the node is loading, until everything is ready.
 import { Button, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { Bar } from "models.slint";
 
 // How one step of the list stands.
 export enum StartupMark { pending, running, done, skipped }
@@ -14,6 +15,9 @@ export struct StartupRow {
 export component StartupPage inherits Rectangle {
     in property <[StartupRow]> rows;
     in property <string> problem;
+    // The load under way: its line, empty for none, and how much of it is done.
+    in property <string> load;
+    in property <float> fraction;
     callback skip();
 
     background: Theme.background;
@@ -96,6 +100,21 @@ export component StartupPage inherits Rectangle {
                 font-size: Theme.font-small;
                 horizontal-alignment: center;
                 wrap: word-wrap;
+            }
+        }
+        if root.load != "": VerticalLayout {
+            spacing: Theme.space-xs;
+            Text {
+                text: root.load;
+                color: Theme.muted;
+                font-size: Theme.font-small;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+            Bar {
+                height: 6px;
+                fraction: root.fraction;
+                fill: Theme.accent;
             }
         }
         if root.problem != "": VerticalLayout {

@@ -11,6 +11,7 @@ pub mod mode;
 pub mod registry;
 pub mod startup;
 pub mod supervisor;
+pub mod visible;
 
 pub use files::*;
 pub use local_token::{LOCAL_TOKEN_FILE, LOCAL_TOKEN_HEADER, local_token, local_token_in};
@@ -19,8 +20,9 @@ pub use memory_share::{
 };
 pub use mode::*;
 pub use registry::{CHILDREN_FILE, Owner, Pair, ProcRef, Registry};
-pub use startup::{Idle, Startup, read_startup, startup_file, write_startup};
+pub use startup::{Idle, LoadProgress, Startup, read_startup, startup_file, write_startup};
 pub use supervisor::{ControlError, Governance, NOT_FOUND, Spec, Supervisor, child_args};
+pub use visible::visible;
 
 /// Ends an answer stopped because the model was repeating itself. It travels as
 /// part of the text, so any node and client carry it; the app recognises it.
@@ -38,14 +40,46 @@ pub const NOT_DOWNLOADED_CODE: &str = "model_not_downloaded";
 /// Codes of the API's errors for refusals the app waits out or explains.
 pub const IMAGES_PREPARING_CODE: &str = "images_preparing";
 pub const NOBODY_SEES_CODE: &str = "nobody_sees";
+/// Codes of the refusals of an answer to a held tool call.
+pub const FOLDER_REFUSED_CODE: &str = "folder_refused";
+pub const FOLDER_NOT_COVERING_CODE: &str = "folder_not_covering";
+pub const CALLS_NOT_SHOWN_CODE: &str = "calls_not_shown";
+/// The `code` of a question no PC of its closed level can answer.
+pub const NO_ALLOWED_PCS_CODE: &str = "no_allowed_pcs";
+/// Why none can: the `cause` of that error, and of a level in `/api/status`.
+pub const LOCAL_API_CAUSE: &str = "local_api";
+pub const NO_NODE_CAUSE: &str = "no_node";
+pub const EMPTY_LIST_CAUSE: &str = "empty_list";
+pub const NOT_LISTED_CAUSE: &str = "not_listed";
+pub const NOT_COVERED_CAUSE: &str = "not_covered";
+pub const UNREACHABLE_CAUSE: &str = "unreachable";
+/// Codes of the refusals to save the level or change the list of own PCs.
+pub const UNKNOWN_SCOPE_CODE: &str = "unknown_scope";
+pub const NO_NODE_CODE: &str = "no_node";
+pub const BAD_ID_CODE: &str = "bad_id";
+pub const OWN_ID_CODE: &str = "own_id";
+pub const DUPLICATE_CODE: &str = "duplicate";
+pub const FULL_CODE: &str = "full";
+pub const BAD_NAME_CODE: &str = "bad_name";
+pub const NO_GROUP_CODE: &str = "no_group";
+pub const MANY_GROUPS_CODE: &str = "many_groups";
+pub const LIST_FILE_CODE: &str = "file";
+pub const INVITE_OVER_CODE: &str = "invite_over";
+pub const PC_UNREACHABLE_CODE: &str = "pc_unreachable";
 pub const MODEL_LOADING_CODE: &str = "model_loading";
 pub const MODEL_CANNOT_SEE_CODE: &str = "model_cannot_see";
 /// Starts of texts of a node or the API that the app recognises: all it has from a node
 /// of an earlier version, which gives no code.
+pub const NO_LONGER_ALLOWED: &str = "a PC it could reach is no longer allowed";
 pub const PREPARING_IMAGES: &str = "still preparing to read images";
 pub const NOBODY_SEES: &str = "no connected node can read images";
 pub const STILL_LOADING: &str = "the model is still loading";
 pub const READING_IMAGES: &str = "reading the images";
+/// This machine writes the answer itself, with the nodes it has.
+pub const WRITING_HERE: &str = "writing on this machine";
+/// How the note begins that says how much of a long conversation has been read
+/// before the answer starts: `reading the conversation (45%)`.
+pub const READING_CONVERSATION: &str = "reading the conversation";
 /// The extensions of the media files that are read, in lower case.
 pub const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 pub const AUDIO_EXTENSIONS: [&str; 6] = ["wav", "mp3", "m4a", "ogg", "oga", "opus"];

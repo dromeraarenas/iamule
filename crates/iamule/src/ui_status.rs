@@ -27,7 +27,7 @@ use crate::memory;
 use crate::models::{self, ModelId, Stars};
 use crate::models_dir::{self, ModelsDir};
 use crate::node::{self, CacheStatus};
-use crate::peers::{PeerTable, read_status_json, status_json_file};
+use crate::peers::{PeerTable, Preparing, read_status_json, status_json_file};
 use crate::review::Reviewing;
 use crate::store::{self, PieceStore};
 use crate::ui_network::{self, Holder, NetworkModel, Vote};
@@ -132,6 +132,10 @@ pub struct Status {
     /// The node's review of the models already on this PC: nothing without one.
     #[serde(default)]
     pub reviewing: Option<Reviewing>,
+    /// The model this PC's node gets ready while it goes on serving another:
+    /// nothing when none is.
+    #[serde(default)]
+    pub preparing: Option<Preparing>,
 }
 
 /// The progress of importing a local GGUF (`verifying` it, then `importing` its pieces).
@@ -235,8 +239,9 @@ pub(crate) fn network_fit(table: &PeerTable, model: ModelId) -> NetworkFit {
 /// most capable above its own that the network could serve, if every node that asks
 /// said yes, or that most nodes in Auto serve; or else the one most of them serve,
 /// whatever its size. Pinned nodes offer nothing and have no say, as in the node's
-/// own choice. A node that states no rungs is never asked.
-fn upgrade_of(table: &PeerTable, ladder: &Ladder, node: &Holdings) -> Option<ModelId> {
+/// own choice. A node that states no rungs is never asked, nor one about a rung of
+/// `no_room`, which it has no disk for: a yes would change nothing.
+fn upgrade_of(table: &PeerTable, ladder: &Ladder, node: &Holdings, no_room: u8) -> Option<ModelId> {
     let served = ladder.rung_of(&node.model)?;
     if node.accepts == 0 {
         return None;
@@ -247,7 +252,7 @@ fn upgrade_of(table: &PeerTable, ladder: &Ladder, node: &Holdings) -> Option<Mod
     (bigger.filter(|&rung| rung < served))
         .into_iter()
         .chain(used.filter(|&rung| rung != served))
-        .find(|&rung| !in_mask(node.accepts, rung))
+        .find(|&rung| !in_mask(node.accepts | no_room, rung))
         .map(|rung| ladder.rungs[rung].id)
 }
 
@@ -975,8 +980,11 @@ pub(crate) fn snapshot(
     let own = (holders.iter())
         .find(|h| h.local && h.holdings.accepts != 0)
         .map(|h| h.holdings);
+    let no_room = (node_json.as_ref())
+        .and_then(|json| json.get("no_room")?.as_u64())
+        .map_or(0, |mask| mask as u8);
     let upgrade = own
-        .and_then(|node| upgrade_of(&table, ladder, node))
+        .and_then(|node| upgrade_of(&table, ladder, node, no_room))
         .map(|model| model.to_string());
     let fits = (catalogue::entries().iter())
         .filter_map(|entry| entry.model)
@@ -1037,6 +1045,8 @@ pub(crate) fn snapshot(
         votes,
         importing: Importing::of(ladder.ids()),
         reviewing: crate::review::reviewing(status_file),
+        preparing: (node_json.as_ref())
+            .and_then(|json| serde_json::from_value(json.get("preparing")?.clone()).ok()),
     }
 }
 
@@ -1692,6 +1702,7 @@ pub fn offline_status() -> Status {
         votes: Vec::new(),
         importing: None,
         reviewing: None,
+        preparing: None,
     }
 }
 
@@ -2318,9 +2329,11 @@ mod tests {
             crate::node::tests::hear(&mut table, peer, Some(node.clone()));
             table
         };
-        let upgrade = |node: Holdings| upgrade_of(&table_of(&node), ladder, &node);
+        let upgrade = |node: Holdings| upgrade_of(&table_of(&node), ladder, &node, 0);
         let held_back = node(1 << bottom, u8::MAX, 100);
         assert_eq!(upgrade(held_back.clone()), Some(ladder.rungs[0].id));
+        let no_disk = upgrade_of(&table_of(&held_back), ladder, &held_back, 1);
+        assert_eq!(no_disk, None, "no room on disk for it");
         assert_eq!(upgrade(node(u8::MAX, 0, 100)), None, "accepted already");
         assert_eq!(
             upgrade(node(0, 0, 100)),
@@ -2351,7 +2364,7 @@ mod tests {
                 let peer = iamule_net::PeerId::random();
                 crate::node::tests::hear(&mut table, peer, Some(other.clone()));
             }
-            upgrade_of(&table, ladder, mine)
+            upgrade_of(&table, ladder, mine, 0)
         };
         // The node's own memory is too little for anything bigger than it serves.
         let mine = node(1 << bottom, u8::MAX, 4);
@@ -2518,6 +2531,7 @@ mod tests {
             votes: Vec::new(),
             importing: None,
             reviewing: None,
+            preparing: None,
         }
     }
 

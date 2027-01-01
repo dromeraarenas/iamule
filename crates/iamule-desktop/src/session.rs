@@ -16,7 +16,9 @@ use crate::chats::{
 };
 use crate::i18n::{fill, tr};
 use crate::media::{self, Kind};
+use crate::scope;
 use crate::search;
+use iamule_control::Level;
 
 /// What the person sees while the node loads the model and the question is asked again.
 pub fn loading() -> String {
@@ -137,10 +139,7 @@ fn say(text: &str, code: Option<&str>) -> String {
     {
         return tr("The network does not have all the layers of the model right now");
     }
-    if let Some(model) = text
-        .strip_prefix("loading what coordinating ")
-        .and_then(|rest| rest.strip_suffix(" takes"))
-    {
+    if let Some((model, _)) = coordinating_load(text) {
         return fill(&tr("Getting {} ready to answer you…"), &[&readable(model)]);
     }
     if text.starts_with("waiting for nodes to cover the model") {
@@ -174,6 +173,9 @@ fn say(text: &str, code: Option<&str>) -> String {
     if text.starts_with("no node could coordinate ") {
         return tr("No computer could answer. Try again in a while.");
     }
+    if text.contains(iamule_control::NO_LONGER_ALLOWED) {
+        return tr("You changed who can answer you.");
+    }
     if text.contains(", which was writing the answer, stopped: ") {
         return tr("The computer that was writing the answer stopped.");
     }
@@ -206,6 +208,16 @@ fn say(text: &str, code: Option<&str>) -> String {
             &[&number],
         );
     }
+    // Only the percent is shown, as with the numbers of the notes above.
+    if let Some(percent) = text
+        .strip_prefix(iamule_control::READING_CONVERSATION)
+        .and_then(percent_read)
+    {
+        return fill(
+            &tr("Reading the conversation: {} %"),
+            &[&percent.to_string()],
+        );
+    }
     // One picture alone, or an earlier version's note, has no numbers: matched below.
     if let Some((at, of)) = (text.strip_prefix(iamule_control::READING_IMAGES)).and_then(attempts) {
         return fill(
@@ -217,18 +229,18 @@ fn say(text: &str, code: Option<&str>) -> String {
         return tr("The conversation is too long for this model.");
     }
     if text.starts_with("the answer stopped: ") {
-        return tr("The answer was cut off");
+        return tr("It stopped before it was finished.");
     }
     match text {
         "waiting for a turn" => tr("Waiting for a turn…"),
         iamule_control::READING_IMAGES => tr("Reading the images…"),
-        "the nodes are working on it" => tr("The nodes are working on it…"),
+        "the nodes are working on it" => tr("Thinking…"),
         "writing the answer" => tr("A computer is writing the answer…"),
         "writing on this machine" => tr("Writing on this machine…"),
         "this machine answers itself" => tr("No other computer could take this on: this one does…"),
         "the nodes are serving the layers" => tr("The nodes are serving the layers…"),
         chat::NO_ANSWER => tr("The IAMule API did not answer"),
-        chat::CUT_OFF => tr("The answer was cut off"),
+        chat::CUT_OFF => tr("It stopped before it was finished."),
         other => other.to_string(),
     }
 }
@@ -253,7 +265,8 @@ fn cut_off(why: &str) -> bool {
     why == chat::CUT_OFF
         || why == chat::NO_ANSWER
         || (why.contains(", which was writing the answer, stopped: ")
-            && !why.contains("internal error "))
+            && !why.contains("internal error ")
+            && !why.contains(iamule_control::NO_LONGER_ALLOWED))
 }
 
 /// The two numbers of ` (1 of 3)`, what follows [`iamule_control::STARTING_OVER`] or
@@ -261,6 +274,12 @@ fn cut_off(why: &str) -> bool {
 fn attempts(rest: &str) -> Option<(u8, u8)> {
     let (attempt, of) = (rest.trim().strip_prefix('(')?.strip_suffix(')')?).split_once(" of ")?;
     Some((attempt.parse().ok()?, of.parse().ok()?))
+}
+
+/// The number of ` (45%)`, what follows [`iamule_control::READING_CONVERSATION`].
+fn percent_read(rest: &str) -> Option<u8> {
+    let percent = rest.trim().strip_prefix('(')?.strip_suffix("%)")?;
+    percent.parse().ok()
 }
 
 /// A model file's name as a person reads it: without `.gguf` and its quantization.
@@ -407,6 +426,7 @@ fn recover(store: &ChatStore, waiting: &mut Vec<Waiting>, id: u64) -> Result<(),
                 model: asking.model,
                 system: asking.system,
                 attachments: question.attachments,
+                level: asking.level,
             },
         });
     } else {
@@ -419,6 +439,39 @@ fn recover(store: &ChatStore, waiting: &mut Vec<Waiting>, id: u64) -> Result<(),
     queue.sort_by_key(|q| q.asked);
     chat.queue = queue;
     store.save(&chat)
+}
+
+/// The narrower of two levels; one not known yet does not limit.
+fn narrower(one: Option<Level>, other: Option<Level>) -> Option<Level> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(one.min(other)),
+        _ => one.or(other),
+    }
+}
+
+/// The model whose load `note` tells of, on the PC that will answer, and how far it is of
+/// a hundred if it says so. `None` for any other note.
+fn coordinating_load(note: &str) -> Option<(&str, Option<u8>)> {
+    let model = note
+        .strip_prefix("loading what coordinating ")?
+        .strip_suffix(" takes")?;
+    let told = (model.strip_suffix("%)")).and_then(|model| model.rsplit_once(" ("));
+    Some(match told {
+        Some((model, percent)) => (model, percent.parse().ok()),
+        None => (model, None),
+    })
+}
+
+/// What the open chat's question waits for, to be said where its answer will go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wait {
+    pub text: String,
+    /// A model is being got ready: the bar over the box says it instead.
+    pub bar: bool,
+    /// The chat's notice says the same.
+    pub covers: bool,
+    /// Of a hundred, how far that is, if who gets it ready says so.
+    pub percent: Option<u8>,
 }
 
 pub struct ChatSession {
@@ -476,9 +529,17 @@ pub struct ChatSession {
     writer: String,
     /// The model and the system message the question being answered was asked with.
     asked_model: Option<String>,
+    /// The model Auto is while only this PC may answer, now and for the question in
+    /// flight: the API's own Auto may pick one this PC does not hold.
+    auto_here: Option<String>,
+    asked_here: Option<String>,
     asked_system: String,
     /// What the answer being written waits for or does.
     progress: String,
+    /// The `progress` that says a model is being got ready.
+    loading_note: String,
+    /// How far the load of `loading_note` is, if it says so.
+    loading_percent: Option<u8>,
     notice: String,
     /// The chat of the answer being written.
     asked_chat: u64,
@@ -499,6 +560,16 @@ pub struct ChatSession {
     changing_seen: bool,
     /// Whether the person lets the chat search the web now (the switch of Settings).
     search: bool,
+    /// What the model may be told of this PC.
+    hardware: Option<String>,
+    /// Who may receive the questions asked from now on; `None` if the API has not said.
+    level: Option<Level>,
+    /// Who could receive the question being answered when it was written.
+    asked_level: Option<Level>,
+    /// The level when a retry was asked for, in case it has to wait.
+    retry_level: Option<Level>,
+    /// The listed PCs, as code and name, to name those of a refusal.
+    own_names: Vec<(String, String)>,
     /// Searches made for the question being answered.
     searches: u32,
     /// The query the model asked for, until its search is done.
@@ -511,6 +582,8 @@ pub struct ChatSession {
     /// What the wait for the selected model is doing, `Some` while waiting (see
     /// `set_waiting_notice`). Apart from `notice`, which keeps the failures.
     preparing: Option<String>,
+    /// Whether what it says is a load or a download, which a bar shows.
+    preparing_loads: bool,
 }
 
 impl ChatSession {
@@ -559,8 +632,12 @@ impl ChatSession {
             lost_at: None,
             writer: String::new(),
             asked_model: None,
+            auto_here: None,
+            asked_here: None,
             asked_system: String::new(),
             progress: String::new(),
+            loading_note: String::new(),
+            loading_percent: None,
             notice,
             asked_chat: 0,
             unpictured: false,
@@ -572,11 +649,17 @@ impl ChatSession {
             blind_since: None,
             changing_seen: false,
             search: false,
+            hardware: None,
+            level: None,
+            asked_level: None,
+            retry_level: None,
+            own_names: Vec::new(),
             searches: 0,
             query: None,
             search_due: false,
             discarded: None,
             preparing: None,
+            preparing_loads: false,
         }
     }
 
@@ -600,7 +683,17 @@ impl ChatSession {
 
     /// The model the answer in flight was asked to; `None` with none or for Auto.
     pub fn writing_model(&self) -> Option<&str> {
-        self.asked_model.as_deref().filter(|_| self.busy)
+        self.asks().filter(|_| self.busy)
+    }
+
+    /// The model the request names; `None`: the API picks it.
+    fn asks(&self) -> Option<&str> {
+        self.asked_model.as_deref().or(self.asked_here.as_deref())
+    }
+
+    /// The model the next question in Auto names, if this PC alone may answer it.
+    pub fn set_auto_here(&mut self, model: Option<String>) {
+        self.auto_here = model;
     }
 
     /// The model that answered last in the open chat, or is answering it; empty before
@@ -611,6 +704,39 @@ impl ChatSession {
         } else {
             last_model(&self.open)
         }
+    }
+
+    /// What to say where the answer of the open chat will go; `None` when no
+    /// question of it waits for the first word.
+    pub fn wait(&self) -> Option<Wait> {
+        if self.busy() {
+            let (text, _) = visible(&self.raw);
+            if !text.is_empty() && !(self.armed() && search::hides(text)) {
+                return None;
+            }
+            let said = &self.progress;
+            return Some(Wait {
+                bar: !said.is_empty() && (*said == self.loading_note || *said == loading()),
+                covers: !said.is_empty(),
+                percent: (self.loading_percent).filter(|_| *said == self.loading_note),
+                text: match said.is_empty() {
+                    true => tr("Thinking…"),
+                    false => said.clone(),
+                },
+            });
+        }
+        // A model got ready, or queued behind the answer of another chat.
+        let action = self.action();
+        let queued = self.queued().next().is_some() && !self.paused() && self.in_flight();
+        (!action.is_empty() || queued).then(|| Wait {
+            bar: !action.is_empty() && self.preparing_loads,
+            covers: false,
+            percent: None,
+            text: match action.is_empty() {
+                true => tr("Waiting for its turn…"),
+                false => action.to_string(),
+            },
+        })
     }
 
     /// What to tell the person: "Pensando…", or the last failure. Empty for none.
@@ -704,10 +830,31 @@ impl ChatSession {
         self.system = system;
     }
 
+    /// What the model may be told of this PC now; `None` if the person does not let it.
+    pub fn set_hardware(&mut self, hardware: Option<String>) {
+        self.hardware = hardware;
+    }
+
     /// Tells whether the person lets the chat search the web now. A chat that started
-    /// without the tool in its system message never searches, whatever this says.
+    /// without the tool is offered it from its next question (see `renew_system`).
     pub fn set_search(&mut self, on: bool) {
         self.search = on;
+    }
+
+    /// Who may receive what is asked from now on, waiting questions included.
+    pub fn set_level(&mut self, level: Option<Level>) {
+        self.level = level;
+        // What was written before the API said the level was written under this one.
+        if level.is_some() {
+            for waiting in &mut self.waiting {
+                waiting.question.level = waiting.question.level.or(level);
+            }
+            self.asked_level = self.asked_level.or(level);
+        }
+    }
+
+    pub fn set_own_names(&mut self, names: Vec<(String, String)>) {
+        self.own_names = names;
     }
 
     /// Whether the question being answered was offered the search tool.
@@ -1019,6 +1166,13 @@ impl ChatSession {
         &self.pending_files
     }
 
+    /// Whether what the open chat is about to ask carries pictures.
+    pub fn pictured(&self) -> bool {
+        (self.pending_files.iter())
+            .chain(self.queued().flat_map(|q| &q.attachments))
+            .any(|file| !file.images.is_empty())
+    }
+
     /// Drops one file of the message at `message`, if it is a question that failed: the
     /// file may be why, also of a later one.
     pub fn detach_from_failed(&mut self, message: usize, index: usize) {
@@ -1064,7 +1218,7 @@ impl ChatSession {
         });
         self.open.updated = now;
         self.save();
-        Some(self.ask_open())
+        Some(self.ask_open(self.level))
     }
 
     /// Adds `text` to the queue of the open chat, with the model chosen now and the
@@ -1094,6 +1248,7 @@ impl ChatSession {
                 model: self.open.model.clone(),
                 system: self.open.system.clone(),
                 attachments: std::mem::take(&mut self.pending_files),
+                level: self.level,
             },
         });
         self.save();
@@ -1124,6 +1279,7 @@ impl ChatSession {
             (self.waiting.iter_mut()).find(|w| w.chat == self.open.id && w.question.asked == asked);
         if let Some(found) = found {
             found.question.content = text.to_string();
+            found.question.level = narrower(found.question.level, self.level);
             self.queue_changed();
         }
     }
@@ -1159,10 +1315,19 @@ impl ChatSession {
         if self.busy() {
             return false;
         }
+        // A new wait: what the last one was for says nothing of it.
+        if self.preparing.is_none() {
+            self.preparing_loads = false;
+        }
         let shown = Some(text);
         let changed = self.preparing != shown;
         self.preparing = shown;
         changed
+    }
+
+    /// Whether what the wait notice says is a load or a download. `true` when it changed.
+    pub fn set_waiting_loads(&mut self, loads: bool) -> bool {
+        std::mem::replace(&mut self.preparing_loads, loads) != loads
     }
 
     /// Drops the wait notice and keeps the queue. `true` if there was one.
@@ -1210,7 +1375,7 @@ impl ChatSession {
         });
         answered.updated = now;
         self.save_answered();
-        Some(self.start(question.model, system))
+        Some(self.start(question.model, system, question.level))
     }
 
     /// The system message `question` is asked with: the one of its chat, unless the
@@ -1358,7 +1523,15 @@ impl ChatSession {
             tail: self.open.messages.split_off(at + 1),
         });
         self.open.updated = now;
-        Some(self.ask_open())
+        // Answering again by hand is asking now: the level of now counts.
+        let written = narrower(self.retry_level.take(), self.level);
+        Some(self.ask_open(written))
+    }
+
+    /// A retry was just asked for and may have to wait for its model: it will not go
+    /// further than who may receive it now.
+    pub fn note_retry(&mut self) {
+        self.retry_level = self.level;
     }
 
     /// The request to send again, once, when the wait for the model to load says so.
@@ -1369,20 +1542,47 @@ impl ChatSession {
         self.retry_at = None;
         self.cut = false;
         self.generation += 1;
+        self.renew_asked();
         Some((self.generation, self.request()))
     }
 
     /// Starts an answer to the open chat as it is, with the model chosen in it.
-    fn ask_open(&mut self) -> (u64, Request) {
-        self.start(self.open.model.clone(), self.open.system.clone())
+    fn ask_open(&mut self, written: Option<Level>) -> (u64, Request) {
+        let (model, system) = (self.open.model.clone(), self.open.system.clone());
+        self.start(model, system, written)
+    }
+
+    /// `system` with what the person has allowed or forbidden since the chat started (see
+    /// [`chat::renewed`]). The chat keeps it, so the nodes read it all again only once.
+    fn renew_system(&mut self, system: String) -> String {
+        let searches = self.search && !scope::closed(narrower(self.asked_level, self.level));
+        let renewed = chat::renewed(&system, self.hardware.as_deref(), searches);
+        let chat = self.answered_mut();
+        if chat.system == system {
+            chat.system = renewed.clone();
+        }
+        renewed
+    }
+
+    /// The question in flight goes out again: with what is allowed now.
+    fn renew_asked(&mut self) {
+        let system = std::mem::take(&mut self.asked_system);
+        self.asked_system = self.renew_system(system);
     }
 
     /// Starts an answer to the answered chat as it is.
-    fn start(&mut self, model: Option<String>, system: String) -> (u64, Request) {
+    fn start(
+        &mut self,
+        model: Option<String>,
+        system: String,
+        written: Option<Level>,
+    ) -> (u64, Request) {
+        self.asked_level = written;
         self.generation += 1;
         self.busy = true;
+        self.asked_here = self.auto_here.clone().filter(|_| model.is_none());
         self.asked_model = model;
-        self.asked_system = system;
+        self.asked_system = self.renew_system(system);
         self.writer = last_model(self.answered()).to_string();
         self.progress.clear();
         self.searches = 0;
@@ -1407,7 +1607,7 @@ impl ChatSession {
     fn request(&self) -> Request {
         let chat = self.answered();
         Request {
-            model: self.asked_model.clone().unwrap_or_else(|| "auto".into()),
+            model: self.asks().unwrap_or("auto").to_string(),
             messages: chat.messages.clone(),
             conversation: chat.id,
             system: self.asked_system.clone(),
@@ -1416,7 +1616,8 @@ impl ChatSession {
             } else {
                 chat::MAX_TOKENS
             },
-            sees: !self.unpictured && self.sight.sees(self.asked_model.as_deref()),
+            sees: !self.unpictured && self.sight.sees(self.asks()),
+            level: narrower(self.asked_level, self.level),
         }
     }
 
@@ -1428,6 +1629,13 @@ impl ChatSession {
         match event {
             Event::Model(model) => self.writer = model,
             Event::Text(text) => {
+                // Said beside the answer, not over the wait for it.
+                if self.unpictured && self.raw.is_empty() {
+                    self.warn(
+                        self.asked_chat,
+                        tr("Answered without the photos of earlier messages."),
+                    );
+                }
                 self.raw.push_str(&text);
                 self.preparing_since = None;
                 let (shown, thinking) = visible(&self.raw);
@@ -1453,10 +1661,16 @@ impl ChatSession {
             Event::Notice(text)
                 if self.raw.is_empty() || text.starts_with(iamule_control::STARTING_OVER) =>
             {
+                let load = coordinating_load(&text);
+                let loads = chat::changing(&text) || load.is_some();
+                self.loading_percent = load.and_then(|(_, percent)| percent);
                 self.progress = match chat::changing(&text) {
                     true => tr("Preparing the model…"),
                     false => (watching(&text).filter(|_| self.only_videos()))
                         .unwrap_or_else(|| say(&text, None)),
+                };
+                if loads {
+                    self.loading_note = self.progress.clone();
                 }
             }
             Event::Notice(_) => {}
@@ -1487,15 +1701,17 @@ impl ChatSession {
         if self.armed() {
             let (text, _) = visible(&self.raw);
             if let Some(query) = search::parse_call(text) {
-                if self.search && self.searches < MAX_SEARCHES {
-                    self.progress = format!("Buscando en internet: {query}…");
+                // The question may be more limited than what is chosen now.
+                let search = self.search && !scope::closed(narrower(self.asked_level, self.level));
+                if search && self.searches < MAX_SEARCHES {
+                    self.progress = fill(&tr("Searching the internet: {}…"), &[&query]);
                     self.query = Some(query);
                     self.search_due = true;
                     self.raw.clear();
                     return;
                 }
                 let said = search::without_call(text).trim();
-                self.raw = match (said.is_empty(), self.search) {
+                self.raw = match (said.is_empty(), search) {
                     (false, _) => said.to_string(),
                     (true, true) => no_answer_after_search(),
                     (true, false) => search_off(),
@@ -1542,6 +1758,7 @@ impl ChatSession {
         if self.busy() {
             self.notice.clear();
         }
+        self.renew_asked();
         // After the notice is cleared: a failed save puts its reason there.
         self.save_answered();
         Some((self.generation, self.request()))
@@ -1601,10 +1818,6 @@ impl ChatSession {
         if blind && !self.unpictured && self.only_earlier_pictures() {
             self.unpictured = true;
             self.retry_at = Some(now);
-            self.warn(
-                self.asked_chat,
-                tr("No computer can read images now: the photos of earlier messages were not sent."),
-            );
             return;
         }
         // The first pictures make the node that answers download what reads them.
@@ -1622,6 +1835,9 @@ impl ChatSession {
         // The node of the model just chosen is starting: waited for as any load.
         let not_yet = is(iamule_control::MODEL_LOADING_CODE, chat::STILL_LOADING);
         let waits = self.warming || changing || not_yet;
+        // The PCs allowed may not be up yet while IAMule starts or loads a model.
+        let not_up =
+            self.warming && (why.closed.as_ref()).is_some_and(|c| scope::may_pass(&c.cause));
         // A node that just started is not yet known to read images, but not for long.
         if blind && waits {
             let since = *self.blind_since.get_or_insert(now);
@@ -1631,7 +1847,11 @@ impl ChatSession {
                 return;
             }
         }
-        if !blind && waits && self.raw.is_empty() && (not_yet || chat::loading(&why.message)) {
+        if !blind
+            && waits
+            && self.raw.is_empty()
+            && (not_yet || not_up || chat::loading(&why.message))
+        {
             let since = *self.waiting_since.get_or_insert(now);
             let changing = if self.changing_seen {
                 CHANGING_PATIENCE
@@ -1647,6 +1867,10 @@ impl ChatSession {
         let lost = !self.raw.is_empty() && cut_off(&why.message);
         let here = self.away.is_none();
         let offline = self.offline;
+        let said = match &why.closed {
+            Some(closed) => scope::refused(closed, &self.own_names),
+            None => say(&why.message, why.code.as_deref()),
+        };
         let chat = self.answered_mut();
         let id = chat.id;
         // The files of earlier questions travel with this one too.
@@ -1655,7 +1879,7 @@ impl ChatSession {
             if lost && offline {
                 question.failed = connection_lost();
             } else {
-                question.failed = say(&why.message, why.code.as_deref());
+                question.failed = said;
                 let [_, no_room, _, _] = chat::STARTING;
                 let too_long = why.code.as_deref() == Some("context_length_exceeded")
                     || why.message.starts_with(no_room);
@@ -1840,6 +2064,7 @@ impl ChatSession {
                     question.asking = Some(Asking {
                         model: self.asked_model.clone(),
                         system: self.asked_system.clone(),
+                        level: self.asked_level,
                         answer: if call {
                             String::new()
                         } else {
@@ -1944,6 +2169,86 @@ mod tests {
         assert_eq!(watching("writing the answer"), None);
     }
 
+    fn closed_failure(cause: &str, peers: &[&str]) -> chat::Failure {
+        chat::Failure {
+            message: "no PC can answer with my PCs only: english".into(),
+            code: Some("no_allowed_pcs".into()),
+            closed: Some(chat::Closed {
+                cause: cause.into(),
+                peers: peers.iter().map(|p| p.to_string()).collect(),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_closed_refusal_names_the_listed_pc_and_never_shows_the_api_text() {
+        let (_dir, mut session) = session();
+        session.set_level(Some(Level::MyPcs));
+        session.set_own_names(vec![("12D3other".into(), "Salón".into())]);
+        let (g, request) = session.send("q", 10).unwrap();
+        assert_eq!(request.level, Some(Level::MyPcs));
+        let why = closed_failure("not_listed", &["12D3other"]);
+        session.on_event(g, Event::Failed(why), 11);
+        let failed = session.messages()[0].failed.clone();
+        assert!(failed.starts_with("Salón "), "{failed}");
+        assert!(!failed.contains("english"), "{failed}");
+    }
+
+    #[test]
+    fn a_closed_question_waits_while_iamule_starts() {
+        let (_dir, mut session) = session();
+        session.set_warming(true);
+        let (g, _) = session.send("q", 10).unwrap();
+        session.on_event(g, Event::Failed(closed_failure("not_covered", &[])), 11);
+        assert!(session.busy());
+        assert!(session.messages()[0].failed.is_empty());
+        // An empty list does not fill by itself.
+        session.on_event(g, Event::Failed(closed_failure("empty_list", &[])), 12);
+        assert!(!session.busy());
+        assert!(!session.messages()[0].failed.is_empty());
+    }
+
+    #[test]
+    fn a_queued_question_never_goes_further_than_when_it_was_written() {
+        let (_dir, mut session) = session();
+        session.set_level(Some(Level::MyPcs));
+        let (first, _) = session.send("first", 1).unwrap();
+        assert!(session.queue_send("second", 2));
+        session.set_level(Some(Level::Network));
+        assert!(session.queue_send("third", 3));
+        session.on_event(first, Event::Text("yes".into()), 4);
+        session.on_event(first, Event::Done, 4);
+        let (second, request) = session.finish_waiting(5).unwrap();
+        assert_eq!(request.level, Some(Level::MyPcs));
+        session.on_event(second, Event::Text("yes".into()), 6);
+        session.on_event(second, Event::Done, 6);
+        // Narrowed after it was written: the level of now counts.
+        session.set_level(Some(Level::ThisPc));
+        let (third, request) = session.finish_waiting(7).unwrap();
+        assert_eq!(request.level, Some(Level::ThisPc));
+        // Answering again by hand is asking now.
+        session.on_event(third, Event::Failed("boom".to_string().into()), 8);
+        session.set_level(Some(Level::Network));
+        let (_, request) = session.retry(9).unwrap();
+        assert_eq!(request.level, Some(Level::Network));
+    }
+
+    #[test]
+    fn a_question_written_as_limited_searches_nothing_after_the_level_widens() {
+        let (_dir, mut session) = armed();
+        session.set_level(Some(Level::Network));
+        let (first, _) = session.send("first", 1).unwrap();
+        session.set_level(Some(Level::MyPcs));
+        assert!(session.queue_send("second", 2));
+        session.set_level(Some(Level::Network));
+        session.on_event(first, Event::Text("yes".into()), 3);
+        session.on_event(first, Event::Done, 3);
+        let (second, _) = session.finish_waiting(4).unwrap();
+        session.on_event(second, Event::Text(CALL.into()), 5);
+        session.on_event(second, Event::Done, 5);
+        assert_eq!(session.due_search(), None);
+    }
+
     const CALL: &str = "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"news today\"}}\n</tool_call>";
 
     fn armed() -> (tempfile::TempDir, ChatSession) {
@@ -1980,6 +2285,7 @@ mod tests {
             "waiting for a turn",
             "the nodes are working on it",
             "loading what coordinating Qwen3.5-9B-Q4_K_M.gguf takes",
+            "loading what coordinating Qwen3.5-9B-Q4_K_M.gguf (43%) takes",
             "reading the images",
             "waiting for nodes to cover the model: layers 1, 2 (nodes are taking them)",
             "every coordinator is busy: asking again in 4 s",
@@ -1997,6 +2303,8 @@ mod tests {
             }
         }
         assert_eq!(say("reading the images", None), "Leyendo las imágenes…");
+        let read = format!("{} (45%)", iamule_control::READING_CONVERSATION);
+        assert_eq!(say(&read, None), "Leyendo la conversación: 45 %");
         assert_eq!(
             say("reading the images (3 of 8)", None),
             "Leyendo las imágenes: 3 de 8"
@@ -2039,7 +2347,7 @@ mod tests {
             ),
             ("writing the answer", "writing the answer"),
             ("failed: {why}", "failed: connection closed"),
-            ("writing on this machine", "writing on this machine"),
+            ("WRITING_HERE", iamule_control::WRITING_HERE),
             ("this machine answers itself", "this machine answers itself"),
             (
                 "the nodes are serving the layers",
@@ -2096,10 +2404,26 @@ mod tests {
             ),
             "Preparando Qwen3.5-9B para contestarte…"
         );
-        assert_eq!(
-            say("the nodes are working on it", None),
-            "Los nodos están trabajando en ello…"
-        );
+        assert_eq!(say("the nodes are working on it", None), "Pensando…");
+        // Shown after "The answer was cut off: ", which they must not repeat.
+        for reason in [iamule_control::NO_LONGER_ALLOWED, chat::CUT_OFF] {
+            let said = say(reason, None);
+            assert!(!said.contains("La respuesta se"), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_load_of_the_pc_that_answers_gives_its_percentage() {
+        let (_dir, mut session) = armed();
+        let (g, _) = session.send("hello", 10).unwrap();
+        let note = "loading what coordinating Qwen3.5-9B-Q4_K_M.gguf takes";
+        let percent = |s: &ChatSession| s.wait().map(|wait| (wait.bar, wait.percent));
+        session.on_event(g, Event::Notice(note.into()), 11);
+        assert_eq!(percent(&session), Some((true, None)));
+        session.on_event(g, Event::Notice(note.replace(" takes", " (43%) takes")), 11);
+        assert_eq!(percent(&session), Some((true, Some(43))));
+        session.on_event(g, Event::Notice("the nodes are working on it".into()), 12);
+        assert_eq!(percent(&session), Some((false, None)));
     }
 
     #[test]
@@ -2420,9 +2744,9 @@ mod tests {
         let (dir, mut session) = session();
         let (g, _) = session.send("q", 10).unwrap();
         session.on_event(g, Event::Failed("the answer was cut off".into()), 11);
-        assert_eq!(session.messages()[0].failed, "La respuesta se cortó");
+        assert_eq!(session.messages()[0].failed, "Se paró antes de terminar.");
         let saved = store(&dir).load(session.open().id).unwrap();
-        assert_eq!(saved.messages[0].failed, "La respuesta se cortó");
+        assert_eq!(saved.messages[0].failed, "Se paró antes de terminar.");
     }
 
     #[test]
@@ -2489,7 +2813,7 @@ mod tests {
         session.on_event(g, Event::Failed("the answer was cut off".into()), 11);
         let (_, next) = session.send("again", 12).unwrap();
         assert_eq!(
-            next.messages[0].failed, "La respuesta se cortó",
+            next.messages[0].failed, "Se paró antes de terminar.",
             "history keeps it"
         );
         assert!(!crate::chat::body(&next).contains("failed"));
@@ -2509,6 +2833,82 @@ mod tests {
             "changing it mid-chat would throw the cache away"
         );
         assert_eq!(store(&dir).load(session.open().id).unwrap().system, "A");
+    }
+
+    #[test]
+    fn a_chat_under_way_follows_the_switches_changed_since() {
+        let (dir, mut session) = session();
+        session.set_system("A".into());
+        let (g, first) = session.send("hi", 10).unwrap();
+        assert_eq!(first.system, "A");
+        answer(&mut session, g, "hello");
+        session.set_search(true);
+        let (g, second) = session.send("search it", 12).unwrap();
+        assert!(second.system.starts_with('A'), "{}", second.system);
+        assert_eq!(second.system.matches(search::TOOL_MARK).count(), 1);
+        answer(&mut session, g, "done");
+        let saved = store(&dir).load(session.open().id).unwrap();
+        assert_eq!(saved.system, second.system);
+        // Off again, it stays as it is: no search is made, and nothing is read again.
+        session.set_search(false);
+        let (g, third) = session.send("more", 14).unwrap();
+        assert_eq!(third.system, second.system);
+        answer(&mut session, g, "ok");
+        // This PC is told of while the person lets it, and no longer.
+        session.set_hardware(Some("PC X".into()));
+        let (g, told) = session.send("my pc?", 16).unwrap();
+        assert!(told.system.contains("This PC: PC X."), "{}", told.system);
+        answer(&mut session, g, "X");
+        session.set_hardware(None);
+        let (g, untold) = session.send("and now?", 18).unwrap();
+        assert_eq!(untold.system, second.system);
+        answer(&mut session, g, "no");
+        // A question limited to some PCs is not offered the search.
+        session.new_chat(2_000_000);
+        session.set_search(true);
+        session.set_level(Some(Level::MyPcs));
+        let (_, limited) = session.send("hi", 20).unwrap();
+        assert_eq!(limited.system, "A");
+    }
+
+    #[test]
+    fn a_question_sent_again_by_itself_follows_the_switches_too() {
+        let (_dir, mut session) = armed();
+        session.set_hardware(Some("PC X".into()));
+        let (g, first) = session.send("hi", 10).unwrap();
+        assert!(first.system.contains("This PC: PC X."), "{}", first.system);
+        let loading = Event::Failed("the model is still loading".into());
+        assert!(session.on_event(g, loading, 11));
+        session.set_hardware(None);
+        let (g, again) = session.due_retry(20).expect("it is asked again");
+        assert!(!again.system.contains("This PC:"), "{}", again.system);
+        assert_eq!(again.system.matches(search::TOOL_MARK).count(), 1);
+        // Nor does it go with what a search found.
+        session.set_hardware(Some("PC X".into()));
+        let failed = Event::Failed("the model is still loading".into());
+        assert!(session.on_event(g, failed, 21));
+        let (g, told) = session.due_retry(30).expect("and again");
+        assert!(told.system.contains("This PC: PC X."), "{}", told.system);
+        session.on_event(g, Event::Text(CALL.into()), 31);
+        session.on_event(g, Event::Done, 31);
+        session.set_hardware(None);
+        let (_, found) = session.on_search(g, Ok(sources()), 32).unwrap();
+        assert!(!found.system.contains("This PC:"), "{}", found.system);
+    }
+
+    #[test]
+    fn auto_with_this_pc_alone_names_its_model() {
+        let (_dir, mut session) = session();
+        session.set_auto_here(Some("m".into()));
+        let (g, first) = session.send("hi", 10).unwrap();
+        assert_eq!(first.model, "m");
+        assert_eq!(session.writing_model(), Some("m"));
+        assert_eq!(session.open().model, None, "the chat stays in Auto");
+        answer(&mut session, g, "hello");
+        session.set_auto_here(None);
+        let (_, second) = session.send("more", 12).unwrap();
+        assert_eq!(second.model, "auto");
+        assert_eq!(session.writing_model(), None);
     }
 
     #[test]
@@ -2875,8 +3275,10 @@ mod tests {
         assert!(request.sees);
         let why = "no connected node can read images for qwen3.5-0.8b right now";
         session.on_event(g, Event::Failed(why.into()), 3);
-        let (_, request) = session.due_retry(3).unwrap();
+        let (g, request) = session.due_retry(3).unwrap();
         assert!(!request.sees);
+        assert!(session.file_notice().is_empty(), "not over the wait");
+        answer(&mut session, g, "lakes");
         assert!(!session.file_notice().is_empty());
         let saved = store(&dir).load(session.open().id).unwrap();
         assert_eq!(saved.messages[0].attachments, [picture("cat.png", 1)]);
@@ -3211,6 +3613,11 @@ mod tests {
     fn the_wait_notice_reports_whether_its_text_changed() {
         let (_dir, mut session) = session();
         assert!(session.set_waiting_notice("40 %"));
+        // Only what is said to be a load or a download gets the bar.
+        assert!(session.wait().is_some_and(|wait| !wait.bar));
+        assert!(session.set_waiting_loads(true));
+        assert!(!session.set_waiting_loads(true));
+        assert!(session.wait().is_some_and(|wait| wait.bar));
         assert!(!session.set_waiting_notice("40 %"));
         assert!(session.set_waiting_notice("41 %"));
     }
@@ -3434,6 +3841,7 @@ mod tests {
             let failure = chat::Failure {
                 message: why.into(),
                 code: code.map(str::to_string),
+                closed: None,
             };
             session.on_event(g, Event::Failed(failure), 100);
             assert!(session.due_retry(109).is_none());
@@ -3508,6 +3916,7 @@ mod tests {
             let failure = chat::Failure {
                 message: why.into(),
                 code: code.map(str::to_string),
+                closed: None,
             };
             while session.busy() {
                 session.on_event(g, Event::Failed(failure.clone()), 11);
@@ -3527,6 +3936,7 @@ mod tests {
         let failure = chat::Failure {
             message: why.into(),
             code: code.map(str::to_string),
+            closed: None,
         };
         while session.busy() {
             session.on_event(g, Event::Failed(failure.clone()), 11);

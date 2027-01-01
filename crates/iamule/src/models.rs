@@ -1892,6 +1892,15 @@ pub fn ensure_for(
         .collect::<Vec<_>>()
         .into_iter();
     for (f, transfer) in todo.iter().zip(queued.by_ref()) {
+        // One download of a file at a time: two would write the same `.part`.
+        let lock = file_lock(f.name);
+        let _one = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if exact_in(crate::models_dir::folders(), f) {
+            transfer.done();
+            continue;
+        }
         if let Err(e) = download_tracked(f, dir, transfer) {
             // The files behind it did not even start: they stop for the same reason.
             let (reason, status) = StopReason::of(&e, false);
@@ -1906,6 +1915,15 @@ pub fn ensure_for(
 }
 
 /// Whether any of `folders` holds an exact copy of `file` (size and SHA-256).
+/// The lock of the download of the file `name`, in this process.
+fn file_lock(name: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    type Locks = std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>;
+    static LOCKS: OnceLock<std::sync::Mutex<Locks>> = OnceLock::new();
+    let mut locks = (LOCKS.get_or_init(Default::default).lock())
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    locks.entry(name.to_string()).or_default().clone()
+}
+
 fn exact_in(folders: &[PathBuf], file: &ModelFile) -> bool {
     (folders.iter()).any(|dir| crate::local_gguf::is_exact(&dir.join(file.name), file))
 }

@@ -22,10 +22,15 @@
 //!   node behind a NAT that only the node on this PC reached) cannot be asked:
 //!   it fails, is left out for a while ([`Cooling`]), and the next is asked,
 //!   down to the node on this PC itself, whose chain reaches the others.
+//! - **Which PCs it may reach** ([`Level`], saved beside the node's status and
+//!   read at every question): at a closed one only the listed PCs that
+//!   qualify are asked, through the node on this PC, which carries the question
+//!   as itself; with none the question fails ([`NoAllowedPcs`]) and this
+//!   machine never answers it with the network instead.
 //! - **Its share**: [`MAX_PARALLEL`] questions asked at once, the share of one
 //!   PC on a coordinator; the others wait their turn here.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -34,11 +39,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
-use iamule_control::CHANGING_MODELS;
+use iamule_control::{CHANGING_MODELS, Level, NO_LONGER_ALLOWED, read_level};
 use iamule_model::GenStats;
 use iamule_net::{
     ChatChunk, ChatErrorKind, ChatMessage, ChatRequest, FinishReason, NodeConfig, NodeHandle,
-    NotSent, PeerId,
+    NotSent, PeerId, Scope,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -53,14 +58,15 @@ use crate::follow::NetworkModel;
 use crate::ladder::Ladder;
 use crate::models::ModelId;
 use crate::node::lock;
-use crate::peers::{PeerTable, own_gpu_node};
+use crate::peers::{PeerTable, own_gpu_node, own_node};
 use crate::preference::{Arrival, Draw, Preference, Speed, Tier};
 use crate::remote::NoRoom;
 
 /// Makes of a conversation's id another for each peer that hears it, so that
 /// two of them cannot tell they serve one chat, nor when it was started (the
 /// app's ids are times). The same peer hears the same id on every turn, for as
-/// long as this lives.
+/// long as this lives. A conversation asked with another scope is another to
+/// them: what ends the old one leaves the new one's caches alone.
 pub(crate) struct Aliases([u8; 32]);
 
 impl Aliases {
@@ -70,13 +76,23 @@ impl Aliases {
         Self(secret)
     }
 
-    /// The id `peer` knows conversation `id` by.
-    pub(crate) fn of(&self, peer: &PeerId, id: u64) -> u64 {
-        let digest = Sha256::new()
+    /// The id `peer` knows conversation `id` of `scope` by.
+    pub(crate) fn of(&self, peer: &PeerId, id: u64, scope: &Scope) -> u64 {
+        let mut digest = Sha256::new()
             .chain_update(self.0)
             .chain_update(peer.to_bytes())
-            .chain_update(id.to_le_bytes())
-            .finalize();
+            .chain_update(id.to_le_bytes());
+        if let Scope::Only(peers) | Scope::Except(peers) = scope {
+            digest.update(if scope.is_closed() {
+                &b"only"[..]
+            } else {
+                &b"except"[..]
+            });
+            for listed in peers.iter() {
+                digest.update(listed.to_bytes());
+            }
+        }
+        let digest = digest.finalize();
         u64::from_le_bytes(digest[..8].try_into().expect("8 of 32 bytes"))
     }
 }
@@ -202,6 +218,156 @@ impl std::fmt::Display for NobodySees {
 
 impl std::error::Error for NobodySees {}
 
+/// A question of a closed level that no PC it may reach could answer. Never
+/// left to this machine, which would reach past the level to do it.
+#[derive(Debug)]
+pub struct NoAllowedPcs {
+    pub level: Level,
+    pub why: WhyNot,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WhyNot {
+    /// The node on this PC, which carries closed questions, is not running.
+    NoNode,
+    /// The level is this PC's owner's PCs and none is listed.
+    EmptyList,
+    /// These do not list this PC as one of theirs.
+    NotListed(Vec<PeerId>),
+    /// The PCs allowed do not hold the whole model between them.
+    NotCovered(String),
+    /// None could be reached or answered: off, not updated, or unable; what
+    /// each one tried said.
+    Unreachable(Vec<String>),
+}
+
+impl std::fmt::Display for NoAllowedPcs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let level = match self.level {
+            Level::ThisPc => "this PC only",
+            Level::MyPcs => "my PCs only",
+            Level::Network => "the whole network",
+        };
+        write!(f, "no PC can answer with {level}: ")?;
+        match &self.why {
+            WhyNot::NoNode => f.write_str("start IAMule on this PC"),
+            WhyNot::EmptyList => f.write_str("no other PC is listed as yours"),
+            // Said so to who is not told the codes.
+            WhyNot::NotListed(peers) if peers.is_empty() => {
+                f.write_str("add this PC to their list too")
+            }
+            WhyNot::NotListed(peers) => {
+                let peers: Vec<String> = peers.iter().map(PeerId::to_string).collect();
+                let peers = peers.join(", ");
+                write!(f, "add this PC to the list of {peers} too")
+            }
+            WhyNot::NotCovered(missing) => {
+                write!(f, "they do not serve the whole model: {missing}")
+            }
+            WhyNot::Unreachable(failures) if failures.is_empty() => {
+                f.write_str("none of them is connected")
+            }
+            WhyNot::Unreachable(failures) => f.write_str(&failures.join("; ")),
+        }
+    }
+}
+
+impl std::error::Error for NoAllowedPcs {}
+
+/// Leave to reach the whole network: what generates on this machine, sharing the
+/// layers with any node, asks for it, and only [`Level::Network`] gives it.
+#[derive(Debug, Clone, Copy)]
+pub struct WholeNetwork(());
+
+impl WholeNetwork {
+    pub fn of(level: Level) -> Option<Self> {
+        (level == Level::Network).then_some(Self(()))
+    }
+}
+
+impl WhyNot {
+    /// The word the app tells this cause by.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NoNode => iamule_control::NO_NODE_CAUSE,
+            Self::EmptyList => iamule_control::EMPTY_LIST_CAUSE,
+            Self::NotListed(_) => iamule_control::NOT_LISTED_CAUSE,
+            Self::NotCovered(_) => iamule_control::NOT_COVERED_CAUSE,
+            Self::Unreachable(_) => iamule_control::UNREACHABLE_CAUSE,
+        }
+    }
+}
+
+/// What a level lets a question reach. Read as the question starts
+/// ([`Asker::reach`]) and again at each step that chooses whom to ask
+/// ([`Asker::again`]), which can only narrow it.
+#[derive(Debug, Clone)]
+pub struct Reach {
+    level: Level,
+    /// The level saved in the app when it was read.
+    saved: Level,
+    /// The listed PCs it takes; `None` for the whole network.
+    listed: Option<BTreeSet<PeerId>>,
+    scope: Scope,
+    /// This PC's node, which carries a closed question to whoever answers it.
+    via: Option<PeerId>,
+    /// That node is needed and is not running: nothing is reached.
+    no_node: bool,
+    /// The level counts listed PCs and there is none.
+    empty_list: bool,
+}
+
+impl Reach {
+    /// The whole network's.
+    pub(crate) fn network() -> Self {
+        Self {
+            level: Level::Network,
+            saved: Level::Network,
+            listed: None,
+            scope: Scope::Everyone,
+            via: None,
+            no_node: false,
+            empty_list: false,
+        }
+    }
+
+    pub(crate) fn level(&self) -> Level {
+        self.level
+    }
+
+    /// Why no question can be asked of it, whatever the model.
+    pub(crate) fn blocked(&self) -> Option<WhyNot> {
+        if self.no_node {
+            Some(WhyNot::NoNode)
+        } else {
+            self.empty_list.then_some(WhyNot::EmptyList)
+        }
+    }
+
+    /// Fails if nothing can carry a question.
+    fn carrier(&self) -> Result<(), NoAllowedPcs> {
+        match self.no_node {
+            true => Err(NoAllowedPcs {
+                level: self.level,
+                why: WhyNot::NoNode,
+            }),
+            false => Ok(()),
+        }
+    }
+}
+
+/// The longest it takes to join the group of another PC.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Why this PC did not join the group of another.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum JoinError {
+    /// The invitation was used, took too long or is another's.
+    Over,
+    /// That PC was not reached, or does not know of invitations.
+    Unreachable,
+}
+
 /// A question no node could take as it is: past the protocol's limits.
 #[derive(Debug)]
 pub struct BadQuestion(pub String);
@@ -241,9 +407,16 @@ enum Outcome {
     /// It waited for the nodes to cover the model and gave up: another coordinator,
     /// which reaches other nodes, may still cover it.
     Uncovered(String),
+    /// It does not take closed questions from this PC.
+    NotListed(String),
     /// It refused or failed, `said` text first.
     Failed { said: bool, why: String },
+    /// Dropped: a PC it could reach is no longer allowed.
+    Cut,
 }
+
+/// How often it is seen whether the PCs a question may reach still are allowed.
+const ALLOWED_EVERY: Duration = Duration::from_millis(500);
 
 pub struct Asker {
     node: NodeHandle,
@@ -261,6 +434,8 @@ pub struct Asker {
     discovering: Instant,
     /// The nodes that failed, left out of questions and of the reserve's chains.
     unreachable: Cooling,
+    /// The PCs whose last word was that they do not list this one.
+    unlisted_by: Mutex<BTreeSet<PeerId>>,
     /// How long it waits each time every coordinator was busy.
     busy_waits: &'static [Duration],
     /// The ids coordinators know conversations by.
@@ -330,6 +505,7 @@ impl Asker {
             asking: Semaphore::new(MAX_PARALLEL),
             discovering: Instant::now() + DISCOVERY,
             unreachable: Cooling::default(),
+            unlisted_by: Mutex::default(),
             busy_waits: &BUSY_WAITS,
             aliases: Aliases::new(),
             preference: Preference::default(),
@@ -345,6 +521,157 @@ impl Asker {
         Self {
             node_status: Some(status.to_path_buf()),
             ..self
+        }
+    }
+
+    /// The level saved for the questions of this PC.
+    pub(crate) fn level(&self) -> Level {
+        let status = self.node_status.as_deref();
+        status.map_or(Level::Network, read_level)
+    }
+
+    /// What `level` lets a question reach now, by the list and this PC's node
+    /// as they are.
+    pub(crate) fn reach(&self, level: Level) -> Reach {
+        self.read_reach(level, self.level(), None)
+    }
+
+    /// `started`, read again and narrowed to what is allowed now: a PC taken off
+    /// the list or a lower level saved since then counts, one added or a higher
+    /// level does not. This PC's node is the one running now.
+    pub(crate) fn again(&self, started: &Reach) -> Reach {
+        let saved = self.level();
+        let level = match saved < started.saved {
+            true => started.level.min(saved),
+            false => started.level,
+        };
+        self.read_reach(level, started.saved, started.listed.as_ref())
+    }
+
+    /// [`Asker::reach`], taking of the listed PCs only those `kept`, if given.
+    fn read_reach(&self, level: Level, saved: Level, kept: Option<&BTreeSet<PeerId>>) -> Reach {
+        if level == Level::Network {
+            return Reach {
+                saved,
+                ..Reach::network()
+            };
+        }
+        let status = self.node_status.as_deref();
+        let node = status.and_then(own_node);
+        let mut listed = match (level, status) {
+            (Level::MyPcs, Some(status)) => {
+                crate::own_peers::ids_of_groups_on(&crate::own_peers::file(status))
+            }
+            _ => BTreeSet::new(),
+        };
+        if let Some(kept) = kept {
+            listed.retain(|peer| kept.contains(peer));
+        }
+        let scope = match node {
+            Some(node) => crate::own_peers::scope_of(level, &listed, node),
+            None => Scope::only([]),
+        };
+        Reach {
+            level,
+            saved,
+            empty_list: level == Level::MyPcs && listed.is_empty(),
+            listed: Some(listed),
+            scope,
+            via: node,
+            no_node: node.is_none(),
+        }
+    }
+
+    /// Ends once `reach` allows less than it did: the level was lowered, a group turned
+    /// off, or a PC taken off. Which PCs answer is not known here, only which may.
+    async fn no_longer_allowed(&self, reach: &Reach) {
+        let lost = || {
+            let now = self.again(reach);
+            let left = match (&reach.listed, &now.listed) {
+                (Some(listed), Some(left)) => listed.is_subset(left),
+                // The whole network lists none.
+                _ => true,
+            };
+            now.level < reach.level || !left
+        };
+        loop {
+            tokio::time::sleep(ALLOWED_EVERY).await;
+            if lost() {
+                // Seen twice: a file being replaced may fail to be read once.
+                tokio::time::sleep(ALLOWED_EVERY / 10).await;
+                if lost() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Whether PCs are listed and none of them is connected.
+    fn all_away(&self, reach: &Reach) -> bool {
+        let Scope::Only(allowed) = &reach.scope else {
+            return false;
+        };
+        let mut listed = allowed
+            .iter()
+            .filter(|peer| Some(**peer) != reach.via)
+            .peekable();
+        let table = lock(&self.peers);
+        listed.peek().is_some() && !listed.any(|peer| table.is_connected(peer))
+    }
+
+    /// The error of a question no PC of a closed `reach` answered. One with
+    /// images (`sees`), where they hold the model and none reads pictures, is
+    /// [`NobodySees`]: they are not off.
+    #[allow(clippy::too_many_arguments)]
+    fn refusal(
+        &self,
+        reach: &Reach,
+        finder: &ChainFinder,
+        model: ModelId,
+        sees: bool,
+        not_listed: Vec<PeerId>,
+        uncovered: Option<String>,
+        failures: Vec<String>,
+    ) -> anyhow::Error {
+        let carried = reach.via.is_some();
+        if sees
+            && not_listed.is_empty()
+            && finder.covered()
+            && !self.reachable(finder, false, carried).is_empty()
+            && self.reachable(finder, true, carried).is_empty()
+        {
+            return NobodySees { model, failures }.into();
+        }
+        self.nobody(reach, finder, not_listed, uncovered, failures)
+            .into()
+    }
+
+    /// Why no PC of a closed `reach` answered, `finder` seeing only those.
+    fn nobody(
+        &self,
+        reach: &Reach,
+        finder: &ChainFinder,
+        not_listed: Vec<PeerId>,
+        uncovered: Option<String>,
+        failures: Vec<String>,
+    ) -> NoAllowedPcs {
+        let why = if !not_listed.is_empty() {
+            WhyNot::NotListed(not_listed)
+        } else if reach.empty_list {
+            WhyNot::EmptyList
+        } else if self.all_away(reach) {
+            // Off, or not connected to this PC: what they hold is not known.
+            WhyNot::Unreachable(failures)
+        } else if let Some(said) = uncovered {
+            WhyNot::NotCovered(said)
+        } else if let Err(missing) = finder.find(&HashSet::new()) {
+            WhyNot::NotCovered(missing.to_string())
+        } else {
+            WhyNot::Unreachable(failures)
+        };
+        NoAllowedPcs {
+            level: reach.level,
+            why,
         }
     }
 
@@ -385,11 +712,37 @@ impl Asker {
         }
     }
 
+    /// [`Asker::model`] for a question of `reach`: at a closed one, one the PCs
+    /// it allows serve, the first of `among` (the best first) they hold whole.
+    /// With none, the network's: asking for it says why nobody answers.
+    pub async fn model_at(
+        &self,
+        reach: &Reach,
+        asked: Option<ModelId>,
+        among: &[ModelId],
+    ) -> ModelId {
+        if let Some(model) = asked.or_else(|| self.fixed()) {
+            return model;
+        }
+        if reach.level != Level::Network {
+            loop {
+                if let Some(&model) = self.ready_at(reach, among, false).first() {
+                    return model;
+                }
+                if Instant::now() >= self.discovering || reach.blocked().is_some() {
+                    break;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        }
+        self.network.wait(&self.peers).await
+    }
+
     /// The client of before on this asker's node: it generates here, loading
     /// (and downloading as the asker's downloads say) what a model needs. Made
     /// the first time, saying then if this machine's GPU stays idle (a light
     /// client prepares its CUDA libraries only with `--local`).
-    pub fn local(&self) -> Arc<ChatClient> {
+    pub fn local(&self, _: WholeNetwork) -> Arc<ChatClient> {
         let fixed = self.fixed();
         let mut local = self
             .local
@@ -419,6 +772,68 @@ impl Asker {
     /// Latency to a connected node, if measured.
     pub fn rtt(&self, peer: &PeerId) -> Option<Duration> {
         lock(&self.peers).rtt(peer)
+    }
+
+    /// Brings `secret` to `peer`, which invited this PC to its group, through `me`, this
+    /// PC's node: `peer` then lists it.
+    pub(crate) async fn join(
+        &self,
+        me: PeerId,
+        peer: PeerId,
+        secret: &str,
+    ) -> Result<(), JoinError> {
+        let request = ChatRequest {
+            model: crate::own_peers::JOIN_MODEL.into(),
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: secret.into(),
+                reasoning_content: None,
+                images: Vec::new(),
+            }],
+            max_tokens: None,
+            stop: Vec::new(),
+            conversation: None,
+            scope: Scope::only([me, peer]),
+            to: Some(peer),
+        };
+        let joining = async {
+            let sent = again_if_not_sent(RECONNECT_WAIT, || self.node.chat(me, request.clone()));
+            let mut reply = sent.await?;
+            while let Some(chunk) = reply.next().await {
+                match chunk? {
+                    ChatChunk::Done { .. } => return Ok(true),
+                    ChatChunk::Error {
+                        kind: ChatErrorKind::NotListed,
+                        ..
+                    } => return Ok(false),
+                    ChatChunk::Error { message, .. } => bail!(message),
+                    ChatChunk::Text(_) | ChatChunk::Waiting(_) => {}
+                }
+            }
+            bail!("no answer")
+        };
+        match tokio::time::timeout(JOIN_TIMEOUT, joining).await {
+            Ok(Ok(true)) => {
+                lock(&self.unlisted_by).remove(&peer);
+                Ok(())
+            }
+            Ok(Ok(false)) => Err(JoinError::Over),
+            Ok(Err(e)) => {
+                tracing::warn!(%peer, "could not join that PC's group: {e:#}");
+                Err(JoinError::Unreachable)
+            }
+            Err(_) => Err(JoinError::Unreachable),
+        }
+    }
+
+    /// Forgets what `peer` said of its list: it was taken off this PC's.
+    pub(crate) fn forget_unlisted(&self, peer: &PeerId) {
+        lock(&self.unlisted_by).remove(peer);
+    }
+
+    /// Whether `peer` last said that it does not have this PC on its list.
+    pub(crate) fn unlisted_by(&self, peer: &PeerId) -> bool {
+        lock(&self.unlisted_by).contains(peer)
     }
 
     /// The node table, to read it from the API's state; never to change it or
@@ -462,13 +877,16 @@ impl Asker {
     }
 
     /// The nodes that could coordinate with `finder` now, the best first, but
-    /// those that could not be reached lately and those known to have no direct
-    /// connection to this one (a chat needs it). With `sees`, only those that say
+    /// those that could not be reached lately and, unless this PC's node
+    /// `carried` the question, those known to have no direct connection to this
+    /// process (a chat needs it). With `sees`, only those that say
     /// they read images: a picture goes to no other node.
-    fn reachable(&self, finder: &ChainFinder, sees: bool) -> Vec<(PeerId, Tier)> {
+    fn reachable(&self, finder: &ChainFinder, sees: bool, carried: bool) -> Vec<(PeerId, Tier)> {
         let mut found = finder.coordinators_by_tier();
         let table = lock(&self.peers);
-        found.retain(|(peer, _)| !self.unreachable.contains(peer) && !table.no_direct(peer));
+        found.retain(|(peer, _)| {
+            !self.unreachable.contains(peer) && (carried || !table.no_direct(peer))
+        });
         if sees {
             let says: HashSet<PeerId> = (table.chain_peers())
                 .filter(|(_, entry)| {
@@ -484,36 +902,70 @@ impl Asker {
 
     /// The nodes that could coordinate `model` now, the best first, each with
     /// its [`Tier`]. With none, right after joining, waits for one up to
-    /// [`DISCOVERY`] since then, and a little longer for better ones.
+    /// [`DISCOVERY`] since then, and a little longer for better ones. To tell,
+    /// not to ask: with none the list is empty at every level.
     pub async fn coordinators(&self, model: ModelId) -> Result<Vec<(PeerId, Tier)>> {
-        self.coordinators_for(model, false).await
+        match self.coordinators_for(model, false).await {
+            Err(e) if e.is::<NoAllowedPcs>() => Ok(Vec::new()),
+            found => found,
+        }
     }
 
     /// [`Asker::coordinators`], only those that say they read images if `sees`.
+    /// At a closed level with none, fails with [`NoAllowedPcs`], or with
+    /// [`NobodySees`] if those allowed only cannot read the images.
     pub async fn coordinators_for(
         &self,
         model: ModelId,
         sees: bool,
     ) -> Result<Vec<(PeerId, Tier)>> {
-        let finder = self.finder(model)?;
-        let mut found = self.reachable(finder, sees);
+        let reach = self.reach(self.level());
+        self.coordinators_at(&reach, model, sees).await
+    }
+
+    /// [`Asker::coordinators_for`] among the PCs of `reach`.
+    pub async fn coordinators_at(
+        &self,
+        reach: &Reach,
+        model: ModelId,
+        sees: bool,
+    ) -> Result<Vec<(PeerId, Tier)>> {
+        reach.carrier()?;
+        let finder = self.finder(model)?.within(&reach.scope);
+        let carried = reach.via.is_some();
+        let mut found = self.reachable(&finder, sees, carried);
         let mut waited = false;
         while found.is_empty() && Instant::now() < self.discovering {
             waited = true;
             tokio::time::sleep(POLL).await;
-            found = self.reachable(finder, sees);
+            found = self.reachable(&finder, sees, carried);
         }
         if waited && !found.is_empty() {
             tokio::time::sleep(SETTLE).await;
-            found = self.reachable(finder, sees);
+            found = self.reachable(&finder, sees, carried);
+        }
+        if found.is_empty() && carried {
+            return Err(self.refusal(reach, &finder, model, sees, Vec::new(), None, Vec::new()));
         }
         Ok(found)
     }
 
-    /// Whether a node could coordinate `model` right now. Never waits.
-    pub(crate) fn serves_now(&self, model: ModelId) -> bool {
-        self.finder(model)
-            .is_ok_and(|finder| !self.reachable(finder, false).is_empty())
+    /// Whether a node of `reach` could coordinate `model` right now: a closed
+    /// one also needs its PCs to hold the whole model. Never waits.
+    pub(crate) fn serves_at(&self, reach: &Reach, model: ModelId) -> bool {
+        if reach.no_node {
+            return false;
+        }
+        let carried = reach.via.is_some();
+        self.finder(model).is_ok_and(|finder| {
+            let finder = finder.within(&reach.scope);
+            (!carried || finder.covered()) && !self.reachable(&finder, false, carried).is_empty()
+        })
+    }
+
+    /// The models it can ask for, in the ladder or not.
+    pub(crate) fn models(&self) -> impl Iterator<Item = ModelId> + '_ {
+        self.models.iter().map(|&(id, _)| id)
     }
 
     /// [`Asker::ready_for`] a question with no images.
@@ -527,13 +979,24 @@ impl Asker {
     /// be reached lately; with `sees`, only
     /// counting nodes that say they read images. Never waits.
     pub(crate) fn ready_for(&self, among: &[ModelId], sees: bool) -> Vec<ModelId> {
+        self.ready_at(&self.reach(self.level()), among, sees)
+    }
+
+    /// [`Asker::ready_for`] counting only the PCs of `reach`.
+    pub(crate) fn ready_at(&self, reach: &Reach, among: &[ModelId], sees: bool) -> Vec<ModelId> {
+        if reach.no_node {
+            return Vec::new();
+        }
+        let carried = reach.via.is_some();
+        let within = |model| self.finder(model).map(|finder| finder.within(&reach.scope));
         let served = |model: &ModelId| {
-            self.finder(*model)
-                .is_ok_and(|finder| finder.covered() && !self.reachable(finder, sees).is_empty())
+            within(*model).is_ok_and(|finder| {
+                finder.covered() && !self.reachable(&finder, sees, carried).is_empty()
+            })
         };
         let mut ready: Vec<ModelId> = among.iter().copied().filter(served).collect();
         ready.sort_by_cached_key(|model| {
-            !(self.finder(*model)).is_ok_and(ChainFinder::covered_in_memory)
+            !within(*model).is_ok_and(|finder| finder.covered_in_memory())
         });
         ready
     }
@@ -550,7 +1013,7 @@ impl Asker {
         alone()
     }
 
-    /// Asks the network `question`: [`Asker::ask_among`] the nodes that could
+    /// Asks the network `question`: [`Asker::ask_among_at`] the nodes that could
     /// coordinate it now.
     pub async fn ask(
         &self,
@@ -558,9 +1021,22 @@ impl Asker {
         restart: Restart,
         on: &mut impl FnMut(Heard<'_>),
     ) -> Result<Answered> {
+        let reach = self.reach(self.level());
+        self.ask_at(&reach, question, restart, on).await
+    }
+
+    /// [`Asker::ask`] among the PCs of `reach` rather than the saved level's.
+    pub async fn ask_at(
+        &self,
+        reach: &Reach,
+        question: Question<'_>,
+        restart: Restart,
+        on: &mut impl FnMut(Heard<'_>),
+    ) -> Result<Answered> {
         let sees = question.messages.iter().any(|m| !m.images.is_empty());
-        let candidates = self.coordinators_for(question.model, sees).await?;
-        self.ask_among(candidates, question, restart, on).await
+        let candidates = self.coordinators_at(reach, question.model, sees).await?;
+        self.ask_among_at(reach, candidates, question, restart, on)
+            .await
     }
 
     /// Asks the network `question`, trying each of `candidates` (and those that
@@ -576,19 +1052,28 @@ impl Asker {
     ///
     /// With images only nodes that say they read them are asked, and with none
     /// left the error is [`NobodySees`], with what each one tried said.
-    pub async fn ask_among(
+    ///
+    /// At a closed `reach` only the candidates it
+    /// allows are asked, through this PC's node, and what would be
+    /// [`NoCoordinator`] or [`Uncovered`] is [`NoAllowedPcs`].
+    pub async fn ask_among_at(
         &self,
+        reach: &Reach,
         mut candidates: Vec<(PeerId, Tier)>,
         question: Question<'_>,
         restart: Restart,
         on: &mut impl FnMut(Heard<'_>),
     ) -> Result<Answered> {
-        let model = question.model;
-        let finder = self.finder(model)?;
+        let (model, started) = (question.model, reach);
+        started.carrier()?;
+        let whole = self.finder(model)?;
+        let finder = &whole.within(&started.scope);
+        let carried = started.via.is_some();
+        candidates.retain(|(peer, _)| started.scope.allows(peer));
         let sees = question.messages.iter().any(|m| !m.images.is_empty());
         // Whoever chose them: a picture goes only to nodes that say they read it.
         if sees {
-            let able = self.reachable(finder, sees);
+            let able = self.reachable(finder, sees, carried);
             candidates.retain(|(peer, _)| able.iter().any(|(sees, _)| sees == peer));
         }
         let request = ChatRequest {
@@ -597,6 +1082,8 @@ impl Asker {
             max_tokens: (question.max_tokens).map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
             stop: question.stop.to_vec(),
             conversation: question.conversation,
+            scope: started.scope.clone(),
+            to: None,
         };
         // No node could take it: none is to blame for it.
         request.check().map_err(|e| BadQuestion(format!("{e:#}")))?;
@@ -617,8 +1104,24 @@ impl Asker {
         let mut no_room: Option<NoRoom> = None;
         // What the last coordinator that found the model uncovered said.
         let mut uncovered: Option<String> = None;
+        // Those that do not list this PC.
+        let mut not_listed = Vec::new();
+        // Whether to look again for who can answer.
+        let mut look = false;
         loop {
-            let next = (candidates.into_iter()).find(|p| !tried.contains(p) && !busy.contains(p));
+            // Each turn of the loop chooses whom to ask: what is allowed is read
+            // once for it.
+            let reach = self.again(started);
+            reach.carrier()?;
+            let finder = &whole.within(&reach.scope);
+            let node = self.node.within(&reach.scope);
+            let carried = reach.via.is_some();
+            if std::mem::take(&mut look) {
+                let found = self.reachable(finder, sees, carried);
+                candidates = self.ordered(model, finder, &found, draw);
+            }
+            let next = (candidates.iter().copied())
+                .find(|p| reach.scope.allows(p) && !tried.contains(p) && !busy.contains(p));
             let Some(peer) = next else {
                 let wait = match busy.is_empty() {
                     true => None,
@@ -635,6 +1138,12 @@ impl Asker {
                     }
                     // After a change of models this machine does not step in.
                     if busy.is_empty() && changing_since.is_none() {
+                        if carried {
+                            let why = self.refusal(
+                                &reach, finder, model, sees, not_listed, uncovered, failures,
+                            );
+                            return Err(why);
+                        }
                         // Every one that answered said the model is not covered.
                         if let (true, Some(why)) = (failures.is_empty(), uncovered) {
                             return Err(Uncovered(why).into());
@@ -664,15 +1173,32 @@ impl Asker {
                 turn = self.asking.acquire().await?;
                 busy.clear();
                 changing = false;
-                candidates = self.ordered(model, finder, &self.reachable(finder, sees), draw);
+                look = true;
                 continue;
             };
             on(Heard::Asking(peer));
             let mut request = request.clone();
-            request.conversation = request.conversation.map(|id| self.aliases.of(&peer, id));
-            let (said, why) = match self.ask_one(peer, model, request, on).await {
+            request.scope = reach.scope.clone();
+            request.conversation =
+                (request.conversation).map(|id| self.aliases.of(&peer, id, &reach.scope));
+            let at = reach.via.unwrap_or(peer);
+            request.to = (at != peer).then_some(peer);
+            let mut wrote = false;
+            let mut hears = |heard: Heard<'_>| {
+                wrote |= matches!(heard, Heard::Text(_));
+                on(heard);
+            };
+            // Dropping it closes its stream, and whoever answers stops.
+            let outcome = tokio::select! {
+                outcome = self.ask_one(&node, at, peer, model, request, &mut hears) => outcome,
+                () = self.no_longer_allowed(&reach) => Outcome::Cut,
+            };
+            let (said, why) = match outcome {
+                // It did not fail: it may be asked again, with those left.
+                Outcome::Cut => (wrote, NO_LONGER_ALLOWED.to_string()),
                 Outcome::Done(answered, speed) => {
                     self.preference.answered(model, draw, peer, speed);
+                    lock(&self.unlisted_by).remove(&peer);
                     return Ok(*answered);
                 }
                 Outcome::TooLong(too_long) => return Err(too_long.into()),
@@ -703,11 +1229,21 @@ impl Asker {
                     uncovered = Some(why.clone());
                     (false, why)
                 }
+                Outcome::NotListed(why) => {
+                    tried.push(peer);
+                    not_listed.push(peer);
+                    lock(&self.unlisted_by).insert(peer);
+                    (false, why)
+                }
                 Outcome::Failed { said, why } => {
                     // It may have fallen (a dropped connection comes as an
                     // error too): neither the next question nor the reserve's
                     // chain picks it for a while, unless only it can.
-                    self.unreachable.cool(peer);
+                    // Carried by this PC's node, it says nothing of whether
+                    // this process reaches it.
+                    if !carried {
+                        self.unreachable.cool(peer);
+                    }
                     tried.push(peer);
                     failures.push(format!("{peer}: {why}"));
                     (said, why)
@@ -725,13 +1261,16 @@ impl Asker {
                 ));
             }
             // What the network looks like now: who is gone, who came.
-            candidates = self.ordered(model, finder, &self.reachable(finder, sees), draw);
+            look = true;
         }
     }
 
-    /// Asks `peer` to answer `request` of `model`.
+    /// Asks `peer` to answer `request` of `model` through `node`, sending it to
+    /// `at`: itself, or the node that carries it.
     async fn ask_one(
         &self,
+        node: &NodeHandle,
+        at: PeerId,
         peer: PeerId,
         model: ModelId,
         request: ChatRequest,
@@ -744,7 +1283,7 @@ impl Asker {
         // What it has sent counted against `most`, and whether any text chunk came.
         let (mut heard, mut spoke) = (0usize, false);
         // A node that just started over leaves a dead connection behind.
-        let sent = again_if_not_sent(RECONNECT_WAIT, || self.node.chat(peer, request.clone()));
+        let sent = again_if_not_sent(RECONNECT_WAIT, || node.chat(at, request.clone()));
         let mut reply = match sent.await {
             Ok(reply) => reply,
             Err(e) => {
@@ -822,6 +1361,10 @@ impl Asker {
                     kind: ChatErrorKind::BadImage,
                     message,
                 } => return Outcome::BadImage(message),
+                ChatChunk::Error {
+                    kind: ChatErrorKind::NotListed,
+                    message,
+                } if !said => return Outcome::NotListed(message),
                 ChatChunk::Error {
                     kind: ChatErrorKind::NoRoomCoordinator | ChatErrorKind::CannotSee,
                     message,
@@ -960,7 +1503,8 @@ pub(crate) mod tests {
     use iamule_model::testing::{TINY_EXPERTS, TINY_LAYERS};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use iamule_net::{Holdings, Multiaddr, NO_ROOM_MEMORY, NetEvent};
+    use iamule_control::{status_json_file, write_level};
+    use iamule_net::{Gateway, Holdings, Multiaddr, NO_ROOM_MEMORY, NetEvent};
     use tokio::time::timeout;
 
     use super::*;
@@ -1094,7 +1638,7 @@ pub(crate) mod tests {
             link: iamule_net::Link::RelayOnly { error: None },
         });
         assert!(found(&asker).await.is_empty());
-        assert!(!asker.serves_now(MODEL));
+        assert!(!asker.serves_at(&Reach::network(), MODEL));
         assert!(asker.ready(&[MODEL]).is_empty());
         // A direct connection comes up.
         lock(&asker.peers).apply(&NetEvent::PeerConnected(node.peer));
@@ -1107,7 +1651,10 @@ pub(crate) mod tests {
         let path = tiny_file(&dir);
         let node = coordinating(&path, 0..TINY_LAYERS / 2).await;
         let asker = asker_of(&[(node.peer, node.addr.clone())], &path).await;
-        assert!(asker.serves_now(MODEL), "it holds something of it");
+        assert!(
+            asker.serves_at(&Reach::network(), MODEL),
+            "it holds something of it"
+        );
         assert!(asker.ready(&[MODEL]).is_empty());
     }
 
@@ -1166,6 +1713,9 @@ pub(crate) mod tests {
         Drops,
         /// It writes a word, then its node stops: the connection goes.
         Dies,
+        /// It writes a word and nothing else until the question is dropped, which it
+        /// counts as one more asked.
+        Stalls,
         /// It has no turn for any question.
         Busy,
         /// It is changing models for this many questions, then answers "hi".
@@ -1181,6 +1731,8 @@ pub(crate) mod tests {
         Unable,
         /// The nodes do not cover the model, it says after waiting.
         Uncovered,
+        /// It does not list who asks the first time, then answers "hi".
+        ListsLater,
         /// It says why it waits, then answers "hi".
         Notes,
         /// It writes a long text all at once.
@@ -1313,7 +1865,14 @@ pub(crate) mod tests {
                         };
                         drop(reply.send(uncovered).await);
                     }
-                    Fake::Notes => {
+                    Fake::ListsLater if before == 0 => {
+                        let unlisted = ChatChunk::Error {
+                            kind: ChatErrorKind::NotListed,
+                            message: "not one of mine".into(),
+                        };
+                        drop(reply.send(unlisted).await);
+                    }
+                    Fake::Notes | Fake::ListsLater => {
                         let done = ChatChunk::Done {
                             prompt_tokens: 1,
                             completion_tokens: 1,
@@ -1401,6 +1960,11 @@ pub(crate) mod tests {
                         };
                         drop(reply.send(refused).await);
                     }
+                    Fake::Stalls => {
+                        let _ = reply.send(ChatChunk::Text("t9 ".into())).await;
+                        reply.closed().await;
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
                     Fake::Drops => drop(reply.send(ChatChunk::Text("t9 ".into())).await),
                     Fake::Dies => {
                         let _ = reply.send(ChatChunk::Text("t9 ".into())).await;
@@ -1448,8 +2012,14 @@ pub(crate) mod tests {
         };
         for peer in [a, a, b] {
             let mut quiet = |_: Heard<'_>| {};
-            let asking =
-                asker.ask_among(vec![(peer, WHOLE)], question, Restart::Always, &mut quiet);
+            let reach = Reach::network();
+            let asking = asker.ask_among_at(
+                &reach,
+                vec![(peer, WHOLE)],
+                question,
+                Restart::Always,
+                &mut quiet,
+            );
             timeout(Duration::from_secs(60), asking)
                 .await
                 .unwrap()
@@ -1510,7 +2080,14 @@ pub(crate) mod tests {
             conversation: None,
         };
         let mut quiet = |_: Heard<'_>| {};
-        let asking = asker.ask_among(vec![(peer, WHOLE)], question, Restart::Always, &mut quiet);
+        let reach = Reach::network();
+        let asking = asker.ask_among_at(
+            &reach,
+            vec![(peer, WHOLE)],
+            question,
+            Restart::Always,
+            &mut quiet,
+        );
         timeout(Duration::from_secs(60), asking)
             .await
             .unwrap()
@@ -1565,7 +2142,7 @@ pub(crate) mod tests {
 
         // The reserve the next request takes shares that cooling: it will not
         // chain through the node that just failed either.
-        let reserve = asker.local();
+        let reserve = asker.local(WholeNetwork::of(Level::Network).unwrap());
         assert_eq!(
             reserve.cooling().without(),
             HashSet::from([crate::chain::LeftOut::Node(failed)])
@@ -1749,6 +2326,23 @@ pub(crate) mod tests {
         assert!(e.downcast_ref::<NoRoom>().is_none(), "{e}");
         assert!(crate::client::unfit(&e).is_none(), "{e}");
         assert_eq!(asked.load(Ordering::Relaxed), 1);
+    }
+
+    /// A PC that does not list this one is told apart until it answers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pc_that_does_not_list_this_one_is_known_until_it_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (pc, at, asked) = fake(Fake::ListsLater).await;
+        let asker = asker_of(&[(pc, at)], &path).await;
+        assert!(!asker.unlisted_by(&pc));
+        let (answered, _) = asks(&asker, &one(), Restart::Always).await;
+        assert!(answered.is_err());
+        assert!(asker.unlisted_by(&pc));
+        let (answered, _) = asks(&asker, &one(), Restart::Always).await;
+        assert_eq!(answered.unwrap().by, pc);
+        assert!(!asker.unlisted_by(&pc));
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
     }
 
     /// Coverage is what each coordinator reaches: one that found the model uncovered
@@ -1964,7 +2558,13 @@ pub(crate) mod tests {
             conversation: None,
         };
         let answered = asker
-            .ask_among(candidates, question, Restart::Always, &mut |_| {})
+            .ask_among_at(
+                &Reach::network(),
+                candidates,
+                question,
+                Restart::Always,
+                &mut |_| {},
+            )
             .await
             .unwrap();
         assert_eq!(answered.by, peers[1]);
@@ -1991,7 +2591,13 @@ pub(crate) mod tests {
                 conversation: None,
             };
             let e = asker
-                .ask_among(candidates, question, Restart::Always, &mut |_| {})
+                .ask_among_at(
+                    &Reach::network(),
+                    candidates,
+                    question,
+                    Restart::Always,
+                    &mut |_| {},
+                )
                 .await
                 .err()
                 .expect("nobody reads images");
@@ -1999,6 +2605,289 @@ pub(crate) mod tests {
         }
         assert_eq!(count(&asked), [0]);
         assert!(!asker.made_local());
+    }
+
+    /// `asker` at `level` with this PC's node `node`, listing `listed`.
+    pub(crate) fn at_level(
+        asker: Asker,
+        dir: &Path,
+        level: Level,
+        node: PeerId,
+        listed: &[PeerId],
+    ) -> Asker {
+        let status = dir.join("identity.status");
+        let json = serde_json::json!({ "node": node.to_string(), "updated": crate::unix_now() });
+        std::fs::write(status_json_file(&status), json.to_string()).unwrap();
+        write_level(&status, level).unwrap();
+        let list = crate::own_peers::file(&status);
+        for peer in listed {
+            crate::own_peers::add(&list, None, &peer.to_string(), "", node).unwrap();
+        }
+        asker.on_node(&status)
+    }
+
+    fn not_allowed(failed: Result<Answered>) -> WhyNot {
+        let e = failed.err().expect("no allowed PC answers");
+        assert!(!is_left_to_this_machine(&e), "{e:#}");
+        e.downcast::<NoAllowedPcs>().unwrap().why
+    }
+
+    /// The other PC of the owner is connected to this PC's node alone, as two
+    /// PCs in different homes can be: the question still gets there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_other_own_pc_is_reached_through_the_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let mut config = loopback(vec![]);
+        config.gateway = Gateway::Serve;
+        let (node, mut events) = iamule_net::spawn(config).unwrap();
+        let addr = listening_addr(&mut events).await.unwrap();
+        let me = node.peer_id();
+        tokio::spawn(async move { while events.recv().await.is_some() {} });
+
+        // It listens nowhere: only its own dial to the node reaches anyone.
+        let mut config = loopback(vec![addr.clone()]);
+        config.listen = Vec::new();
+        config.dht_server = false;
+        config.holdings = Some(Holdings {
+            model: TINY.into(),
+            tramos: vec![tramo(0..TINY_LAYERS, true, 0..TINY_EXPERTS)],
+            layer_micros: 1,
+            ..Default::default()
+        });
+        let (other, mut events) = iamule_net::spawn(config).unwrap();
+        let other_id = other.peer_id();
+        tokio::spawn(async move {
+            let _other = other;
+            while let Some(event) = events.recv().await {
+                let NetEvent::ChatRequest { reply, .. } = event else {
+                    continue;
+                };
+                let done = ChatChunk::Done {
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    cached_tokens: 0,
+                    finish: iamule_net::FinishReason::Stop,
+                };
+                let _ = reply.send(done).await;
+            }
+        });
+
+        let mut config = loopback(vec![addr.clone()]);
+        config.gateway = Gateway::Use;
+        let asker = Asker::of_tiny_model(config, MODEL, &path, TINY).unwrap();
+        let asker = hearing(asker, &[(other_id, addr)]).await;
+        timeout(Duration::from_secs(30), async {
+            while !lock(&asker.peers).no_direct(&other_id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the asker has no way of its own to it");
+        let asker = at_level(asker, dir.path(), Level::MyPcs, me, &[other_id]);
+        let (answered, _) = asks(&asker, &one(), Restart::Always).await;
+        assert_eq!(answered.unwrap().by, other_id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_question_with_nobody_fails_and_asks_no_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (_, asked, asker) = fakes(&[(Fake::Notes, false)], &path).await;
+        let asker = at_level(asker, dir.path(), Level::MyPcs, PeerId::random(), &[]);
+        let (answered, heard) = asks(&asker, &one(), Restart::Always).await;
+        assert_eq!(not_allowed(answered), WhyNot::EmptyList);
+        assert!(heard.is_empty(), "{heard:?}");
+        assert_eq!(count(&asked), [0]);
+        assert!(!asker.made_local());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn this_pc_asks_only_its_own_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (peers, asked, asker) =
+            fakes(&[(Fake::Notes, false), (Fake::Notes, false)], &path).await;
+        let asker = at_level(asker, dir.path(), Level::ThisPc, peers[1], &[]);
+        let (answered, _) = asks(&asker, &one(), Restart::Always).await;
+        assert_eq!(answered.unwrap().by, peers[1]);
+        assert_eq!(count(&asked), [0, 1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_a_pc_takes_effect_on_the_next_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (peers, asked, asker) = fakes(&[(Fake::Notes, false)], &path).await;
+        let node = PeerId::random();
+        let asker = at_level(asker, dir.path(), Level::MyPcs, node, &[peers[0]]);
+        assert_eq!(
+            peers_of(&asker.coordinators(MODEL).await.unwrap()),
+            [peers[0]]
+        );
+        let list = crate::own_peers::file(&dir.path().join("identity.status"));
+        assert!(crate::own_peers::remove(&list, None, &peers[0].to_string()).unwrap());
+        let (answered, _) = asks(&asker, &one(), Restart::Always).await;
+        assert_eq!(not_allowed(answered), WhyNot::EmptyList);
+        assert_eq!(count(&asked), [0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_turned_off_gets_no_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (peers, asked, asker) = fakes(&[(Fake::Notes, false)], &path).await;
+        let node = PeerId::random();
+        let asker = at_level(asker, dir.path(), Level::MyPcs, node, &[peers[0]]);
+        let list = crate::own_peers::file(&dir.path().join("identity.status"));
+        crate::own_peers::change_group(&list, 1, None, Some(false)).unwrap();
+        let (answered, _) = asks(&asker, &one(), Restart::Always).await;
+        assert_eq!(not_allowed(answered), WhyNot::EmptyList);
+        assert_eq!(count(&asked), [0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turning_a_group_off_cuts_the_answer_being_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        // This PC's node, which carries the question, and a PC of the group.
+        let (peers, asked, asker) = fakes(&[(Fake::Stalls, false); 2], &path).await;
+        let asker = at_level(asker, dir.path(), Level::MyPcs, peers[0], &[peers[1]]);
+        let list = crate::own_peers::file(&dir.path().join("identity.status"));
+        let messages = one();
+        let question = Question {
+            model: MODEL,
+            messages: &messages,
+            max_tokens: Some(12),
+            stop: &[],
+            conversation: None,
+        };
+        let mut on = |heard: Heard<'_>| {
+            if let Heard::Text(_) = heard {
+                crate::own_peers::change_group(&list, 1, None, Some(false)).unwrap();
+            }
+        };
+        let asking = asker.ask(question, Restart::BeforeText, &mut on);
+        let answered = timeout(Duration::from_secs(30), asking).await.expect("cut");
+        let why = format!("{:#}", answered.err().expect("it does not go on"));
+        assert!(why.contains(NO_LONGER_ALLOWED), "{why}");
+        // Whoever was writing hears it.
+        timeout(Duration::from_secs(10), async {
+            while count(&asked) != [2, 0] {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("its stream is closed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lowering_the_level_cuts_an_answer_of_the_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (_, _, asker) = fakes(&[(Fake::Stalls, false)], &path).await;
+        let asker = at_level(asker, dir.path(), Level::Network, PeerId::random(), &[]);
+        let status = dir.path().join("identity.status");
+        let messages = one();
+        let question = Question {
+            model: MODEL,
+            messages: &messages,
+            max_tokens: Some(12),
+            stop: &[],
+            conversation: None,
+        };
+        let mut on = |heard: Heard<'_>| {
+            if let Heard::Text(_) = heard {
+                write_level(&status, Level::MyPcs).unwrap();
+            }
+        };
+        let asking = asker.ask(question, Restart::BeforeText, &mut on);
+        let answered = timeout(Duration::from_secs(30), asking).await.expect("cut");
+        let why = format!("{:#}", answered.err().expect("it does not go on"));
+        assert!(why.contains(NO_LONGER_ALLOWED), "{why}");
+    }
+
+    /// Asks at "my PCs" with every coordinator unable, changing the list as the
+    /// first one is asked: who was asked, and why nobody answered.
+    async fn asked_while_the_list_changes(
+        listed: usize,
+        change: impl Fn(&Path, PeerId, &[PeerId]),
+    ) -> (PeerId, Vec<PeerId>, WhyNot) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        // This PC's node, which carries the question, two PCs and one more.
+        let (peers, _, asker) = fakes(&[(Fake::Unable, false); 4], &path).await;
+        let node = peers[0];
+        let asker = at_level(asker, dir.path(), Level::MyPcs, node, &peers[1..1 + listed]);
+        let list = crate::own_peers::file(&dir.path().join("identity.status"));
+        let messages = one();
+        let question = Question {
+            model: MODEL,
+            messages: &messages,
+            max_tokens: Some(12),
+            stop: &[],
+            conversation: None,
+        };
+        let mut asked = Vec::new();
+        let mut on = |heard: Heard<'_>| {
+            if let Heard::Asking(peer) = heard {
+                if asked.is_empty() {
+                    change(&list, node, &peers[1..]);
+                }
+                asked.push(peer);
+            }
+        };
+        let answered = asker.ask(question, Restart::Always, &mut on).await;
+        (node, asked, not_allowed(answered))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pc_removed_before_the_retry_gets_nothing() {
+        let (node, asked, why) = asked_while_the_list_changes(2, |list, _, pcs| {
+            for pc in &pcs[..2] {
+                assert!(crate::own_peers::remove(list, None, &pc.to_string()).unwrap());
+            }
+        })
+        .await;
+        assert_eq!(why, WhyNot::EmptyList);
+        // Past the first one, only this PC's node is left.
+        assert!(asked[1..].iter().all(|peer| *peer == node), "{asked:?}");
+        assert!(asked.contains(&node), "{asked:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pc_added_before_the_retry_gets_nothing() {
+        let added = Mutex::new(None);
+        let (_, asked, _) = asked_while_the_list_changes(1, |list, node, pcs| {
+            crate::own_peers::add(list, None, &pcs[1].to_string(), "", node).unwrap();
+            *lock(&added) = Some(pcs[1]);
+        })
+        .await;
+        let added = lock(&added).expect("a PC was added");
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(!asked.contains(&added), "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_reach_read_again_is_only_ever_narrower() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let [node, pc, restarted] = [(); 3].map(|_| PeerId::random());
+        let status = dir.path().join("identity.status");
+        let asker = Asker::of_tiny_model(loopback(vec![]), MODEL, &path, TINY).unwrap();
+        let asker = at_level(asker, dir.path(), Level::MyPcs, node, &[pc]);
+        let started = asker.reach(Level::MyPcs);
+        // A higher level saved changes nothing; a lower one counts.
+        write_level(&status, Level::Network).unwrap();
+        assert_eq!(asker.again(&started).scope, Scope::only([node, pc]));
+        write_level(&status, Level::ThisPc).unwrap();
+        assert_eq!(asker.again(&started).scope, Scope::only([node]));
+        // Its node, started again, is the one that counts.
+        write_level(&status, Level::MyPcs).unwrap();
+        let json =
+            serde_json::json!({ "node": restarted.to_string(), "updated": crate::unix_now() });
+        std::fs::write(status_json_file(&status), json.to_string()).unwrap();
+        assert_eq!(asker.again(&started).scope, Scope::only([restarted, pc]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2021,6 +2910,22 @@ pub(crate) mod tests {
         assert!(e.downcast_ref::<NobodySees>().is_some(), "{e:#}");
         let said = format!("({}: not this picture)", peers[0]);
         assert!(e.to_string().ends_with(&said), "{e:#}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_question_with_images_that_no_allowed_pc_reads_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (peers, asked, asker) = fakes(&[(Fake::Notes, false)], &path).await;
+        let node = PeerId::random();
+        let asker = at_level(asker, dir.path(), Level::MyPcs, node, &[peers[0]]);
+        let e = (asker.coordinators_for(MODEL, true).await).expect_err("it cannot see");
+        assert!(e.downcast_ref::<NobodySees>().is_some(), "{e:#}");
+        let (answered, _) = asks(&asker, &with_picture(), Restart::Always).await;
+        let e = answered.err().expect("it cannot see");
+        assert!(e.downcast_ref::<NobodySees>().is_some(), "{e:#}");
+        assert!(!is_left_to_this_machine(&e), "{e:#}");
+        assert_eq!(count(&asked), [0]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

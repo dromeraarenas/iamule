@@ -12,7 +12,7 @@ use iamule_model::{
     BEYOND_LAST_CALL, Continued, GenStats, GreedyLm, HiddenDraft, Pace, Reuse, align_to_media,
     continue_hidden_stream, continue_pipelined_stream, is_media,
 };
-use iamule_net::PeerId;
+use iamule_net::{PeerId, Scope};
 use tokenizers::Tokenizer;
 
 use crate::client::written_pieces;
@@ -304,6 +304,7 @@ impl<T: Rebuild, D: Draft> Conversation<T, D> {
         eos: &[u32],
         mut on_tokens: impl FnMut(&[u32]),
     ) -> Result<Turn> {
+        self.target.new_question();
         let outcome = self
             .turn_with_reuse(
                 prompt,
@@ -430,11 +431,14 @@ pub fn align(
 /// Whose question a conversation is, and the session it keeps on the nodes.
 /// A coordinator passes the asking PC and the id the client chose; a client
 /// answering here is its own asker and starts a session of its own. Its caches
-/// serve no one else.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// serve no one else, and no question of another scope: its chain was chosen
+/// within its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
     pub asker: PeerId,
     pub session: Option<u64>,
+    /// The PCs the question may reach.
+    pub scope: Scope,
 }
 
 /// What the [`Pool`] needs to know of a conversation.
@@ -964,7 +968,7 @@ mod tests {
             bytes: 0,
             asker: None,
         });
-        let aligned = align(&tokenizer, &text, &prompt, &pool.held(owner)).unwrap();
+        let aligned = align(&tokenizer, &text, &prompt, &pool.held(owner.clone())).unwrap();
         assert_eq!(aligned, [held, vec![2, 2]].concat());
         // Another text is read again.
         let other = "c".repeat(40) + "addd";
@@ -1101,6 +1105,7 @@ mod tests {
         Origin {
             asker: PeerId::from_bytes(&[0, 2, 1, 1]).unwrap(),
             session: None,
+            scope: Scope::Everyone,
         }
     }
 
@@ -1109,6 +1114,7 @@ mod tests {
             Origin {
                 asker: self.asker.unwrap_or(me().asker),
                 session: None,
+                scope: Scope::Everyone,
             }
         }
         fn tokens(&self) -> &[u32] {

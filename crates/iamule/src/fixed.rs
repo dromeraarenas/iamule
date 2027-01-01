@@ -3,6 +3,7 @@
 //! in the piece store, the way an automatic node holds them (from an exact local GGUF if
 //! there is one, else from the network or the mirrors, range by range).
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -45,6 +46,15 @@ impl Weights {
                 let ids: Vec<PieceId> = pieces_of(layout, share).into_iter().collect();
                 ensure_pieces(store, &ids, "the pieces of its layers", assume_yes)
             }
+        }
+    }
+
+    /// The pieces a node holding `share` reads, and their layout; `None` for a GGUF
+    /// file, which is not cut in pieces.
+    pub fn reading(&self, share: &Share) -> Option<(&Layout, BTreeSet<PieceId>)> {
+        match self {
+            Self::File(_) => None,
+            Self::Pieces { layout, .. } => Some((layout, pieces_of(layout, share))),
         }
     }
 

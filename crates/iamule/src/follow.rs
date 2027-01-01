@@ -169,6 +169,28 @@ mod tests {
     }
 
     #[test]
+    fn a_client_asks_for_the_model_served_while_the_next_is_got_ready() {
+        let (network, peers) = listening();
+        let name = |i: usize| network.ladder.rungs[i].name.clone();
+        // Both serve the 14B and get GLM ready: nobody serves GLM yet.
+        for _ in 0..2 {
+            let next = iamule_net::Next {
+                rung: 1,
+                ..Default::default()
+            };
+            let holdings = Holdings {
+                model: name(2),
+                offer: 2000,
+                accepts: 0b111,
+                next: Some(next),
+                ..Default::default()
+            };
+            hear(&mut lock(&peers), PeerId::random(), Some(holdings));
+        }
+        assert_eq!(network.now(&peers), Some(ModelId::Qwen3_14b));
+    }
+
+    #[test]
     fn peeking_does_not_settle_the_choice() {
         let waits = Waits {
             listen: Duration::ZERO,

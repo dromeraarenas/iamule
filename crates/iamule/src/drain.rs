@@ -35,6 +35,8 @@ pub(crate) struct Drain {
     /// client goes without saying so is over as its reserved room is ([`COMMIT_IDLE`]).
     turns: Mutex<HashMap<Key, Instant>>,
     experts: Mutex<Option<Instant>>,
+    /// When a question last came, went on or ended.
+    asked: Mutex<Option<Instant>>,
 }
 
 /// A question being coordinated: over when dropped, however it ended.
@@ -45,6 +47,7 @@ pub(crate) struct Question {
 impl Drop for Question {
     fn drop(&mut self) {
         self.drain.questions.fetch_sub(1, Ordering::SeqCst);
+        self.drain.asked_now();
     }
 }
 
@@ -112,12 +115,14 @@ impl Drain {
         }
         if announced || under_way {
             turns.insert(key, now + COMMIT_IDLE);
+            self.asked_now();
         }
         true
     }
 
     /// After a call of session `key`: whether its turn goes on.
     pub(crate) fn after(&self, key: Key, in_turn: bool) {
+        self.asked_now();
         if in_turn {
             self.turns().insert(key, Instant::now() + COMMIT_IDLE);
         } else {
@@ -132,6 +137,21 @@ impl Drain {
 
     pub(crate) fn experts_asked(&self) {
         *self.experts.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        self.asked_now();
+    }
+
+    fn asked_now(&self) {
+        *self.asked.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    /// How long no question has come through this node: none while one is under way,
+    /// [`Duration::MAX`] if none ever did.
+    pub(crate) fn quiet_for(&self) -> Duration {
+        if self.busy() {
+            return Duration::ZERO;
+        }
+        let asked = *self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        asked.map_or(Duration::MAX, |at| at.elapsed())
     }
 
     /// Whether some answer is under way through this node.
@@ -209,5 +229,25 @@ mod tests {
         assert!(drain.busy());
         tokio::time::advance(EXPERTS_IDLE).await;
         assert!(!drain.busy());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_counts_from_the_last_question() {
+        let drain = Arc::new(Drain::default());
+        let minute = Duration::from_secs(60);
+        assert_eq!(drain.quiet_for(), Duration::MAX);
+        let question = drain.question().expect("open");
+        tokio::time::advance(minute).await;
+        assert_eq!(drain.quiet_for(), Duration::ZERO, "under way");
+        drop(question);
+        tokio::time::advance(minute).await;
+        assert_eq!(drain.quiet_for(), minute, "since it ended");
+        // A turn another PC coordinates counts too.
+        let turn = (PeerId::random(), 1, 0);
+        assert!(drain.stage(turn, true));
+        assert_eq!(drain.quiet_for(), Duration::ZERO);
+        drain.after(turn, false);
+        tokio::time::advance(minute).await;
+        assert_eq!(drain.quiet_for(), minute);
     }
 }

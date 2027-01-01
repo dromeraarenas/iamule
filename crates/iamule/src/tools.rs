@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 
+use crate::brake::Cleared;
 use crate::client::Message;
 use crate::models::ModelId;
 
@@ -211,8 +212,9 @@ impl Call {
 }
 
 /// The calls of an answer as OpenAI's `tool_calls`, each with a new id.
-pub fn openai(calls: &[Call]) -> Value {
-    calls
+pub fn openai(cleared: &Cleared<'_>) -> Value {
+    cleared
+        .calls()
         .iter()
         .enumerate()
         .map(|(index, call)| {
@@ -1870,7 +1872,8 @@ mod tests {
 
     #[test]
     fn openai_calls_carry_an_index_an_id_and_the_function() {
-        let calls = openai(&[call("a", "{}"), call("b", r#"{"x":1}"#)]);
+        let written = [call("a", "{}"), call("b", r#"{"x":1}"#)];
+        let calls = openai(&Cleared::unjudged(&written));
         assert_eq!(calls[1]["index"], 1);
         assert_eq!(calls[1]["type"], "function");
         assert_eq!(calls[1]["function"]["name"], "b");

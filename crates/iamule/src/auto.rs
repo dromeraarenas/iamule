@@ -15,18 +15,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use candle_core::Device;
 use candle_core::quantized::{QTensor, gguf_file};
-use iamule_control::{Idle, Startup};
+use iamule_control::{Idle, Level, LoadProgress, Startup};
 use iamule_model::{
     CHUNK, ExpertBank, Layout, ModelConfig, PieceId, Stage, StageSpec, TensorSource,
 };
-use iamule_net::{Holdings, NetEvent, NodeHandle, PeerId, Tramo};
+use iamule_net::{Holdings, NetEvent, Next, NodeHandle, PeerId, Scope, Tramo};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 
 use crate::catalogue::display_name;
 use crate::chain::ChainFinder;
 use crate::choose::{self, Budget, Coverage};
-use crate::client::Downloads;
+use crate::client::{self, Downloads};
 use crate::coordinate::Source;
 use crate::drain::DRAIN_PATIENCE;
 use crate::engine;
@@ -36,6 +36,7 @@ use crate::ladder::{
     ALL_RUNGS, Choice, Ladder, Offer, Rung, Split, Waits, moved_by, offer_bytes, offer_moved,
     offer_units,
 };
+use crate::load_progress::Counted;
 use crate::local_gguf::{Shelf, Stopped};
 use crate::manifest::Manifest;
 use crate::memory::{self, Adjust, Footprint, Hysteresis, Meter, Unreadable};
@@ -43,14 +44,18 @@ use crate::node::{
     CacheMemory, CacheNeed, CacheStatus, DiskReads, DiskRuns, DiskTramo, GpuCacheMemory, Held,
     InjectedRtt, Job, Measure, Shared, current, lock, run_node,
 };
+use crate::own_peers::scope_of;
 use crate::peers::{
-    Network, PeerTable, describe, describe_with_gpu, peer_key, render_network, show_layers,
+    Network, PeerTable, Preparing, describe, describe_with_gpu, peer_key, render_network,
+    show_layers,
 };
 use crate::pieces::{NetPieces, PeerFailures};
 use crate::store::{self, PeerPieces, PieceStore, StoreSource};
 use crate::transfers::{self, Kind, Purpose, StopReason, Why};
 
 mod gpu;
+mod handover;
+mod prepare;
 use gpu::{Combined, GpuMemory, combine};
 pub use gpu::{GpuSide, Placement, decide_gpu_shrink};
 
@@ -682,6 +687,14 @@ pub struct Timing {
     pub ladder: Waits,
     /// How long a change of rung waits for the answers under way.
     pub drain_patience: Duration,
+    /// Before it leaves a model for one it has ready (`handover`): how long it has
+    /// said it is ready, and how long no question has come for a model that does not
+    /// run without this node.
+    pub handover_ready: Duration,
+    pub handover_quiet: Duration,
+    /// How long a model must have stopped running before the node acts on it
+    /// (`handover::BROKEN_WAIT`).
+    pub broken_wait: Duration,
     /// How long every cached conversation must have been idle before layers move to
     /// the GPU (`memory::IDLE_BEFORE_MOVE`).
     pub idle_before_move: Duration,
@@ -704,6 +717,9 @@ impl Default for Timing {
             disk_after: DISK_AFTER,
             ladder: Waits::default(),
             drain_patience: DRAIN_PATIENCE,
+            handover_ready: handover::READY_WAIT,
+            handover_quiet: handover::QUIET,
+            broken_wait: handover::BROKEN_WAIT,
             idle_before_move: memory::IDLE_BEFORE_MOVE,
             idle_before_big_move: memory::IDLE_BEFORE_BIG_MOVE,
             max_move_wait: memory::MAX_MOVE_WAIT,
@@ -882,6 +898,156 @@ fn jitter(range: &std::ops::Range<Duration>, me: PeerId) -> Duration {
     range.start + (range.end - range.start).mul_f64(share)
 }
 
+/// The least a node waits before its first choice, and how often it then looks
+/// whether the wait still protects anything.
+const QUICK_START: Duration = Duration::from_millis(250);
+const QUICK_STEP: Duration = Duration::from_millis(50);
+/// The least it listens before choosing when others serve a model whole: long enough
+/// to hear the other PCs too, one of which may serve a better one.
+const HEARD_ENOUGH: Duration = Duration::from_secs(3);
+
+/// The PCs the questions of this PC may go to, by the level saved beside this node.
+fn questions_scope(peers: &Mutex<PeerTable>, me: PeerId) -> Scope {
+    let (level_base, own_list) = {
+        let peers = lock(peers);
+        (peers.level_base(), peers.own_list())
+    };
+    // Read with the table free: the disk may be slow.
+    let level = level_base.map_or(Level::Network, |base| iamule_control::read_level(&base));
+    let listed = own_list.map_or_else(BTreeSet::new, |file| {
+        crate::own_peers::ids_of_groups_on(&file)
+    });
+    scope_of(level, &listed, me)
+}
+
+/// Waits `wait` before the first choice, so that nodes started together do not
+/// choose the same layers. Where that protects nothing it is shorter: a model given
+/// by name waits [`QUICK_START`] if no other PC may be asked, or one already serves
+/// layers of it and none is taking any, and a model of the ladder others serve whole
+/// waits [`HEARD_ENOUGH`], or the ladder's listening if shorter.
+async fn hold_back(
+    wait: Duration,
+    peers: &Mutex<PeerTable>,
+    climb: Option<&Climb>,
+    served: &Served,
+    me: PeerId,
+) {
+    let started = Instant::now();
+    let scope = questions_scope(peers, me);
+    let alone = scope == Scope::only([me]);
+    loop {
+        let now = Instant::now();
+        let length = {
+            let table = lock(peers);
+            match climb {
+                None => {
+                    let name = &served.manifest.model;
+                    let network = table.network_of(name, None, now, Duration::ZERO);
+                    // Only a PC the questions may go to counts as serving it.
+                    let others = others_of(&table, name, me, &scope);
+                    let serving = others.iter().any(|h| !h.tramos.is_empty());
+                    match alone || (serving && network.taking.is_empty()) {
+                        true => wait.min(QUICK_START),
+                        false => wait,
+                    }
+                }
+                Some(climb) => {
+                    let ladder = &climb.ladder.ladder;
+                    let accepted = climb.ladder.accepted();
+                    match best_whole(&table, ladder, accepted, me, &scope).is_some() {
+                        true => HEARD_ENOUGH.min(climb.choice.listen()),
+                        false => wait,
+                    }
+                }
+            }
+        };
+        let end = started + length;
+        if now >= end {
+            return;
+        }
+        tokio::time::sleep(QUICK_STEP.min(end - now)).await;
+    }
+}
+
+/// What the PCs of `scope` but `me` announce of `model`.
+fn others_of(table: &PeerTable, model: &str, me: PeerId, scope: &Scope) -> Vec<Holdings> {
+    (table.chain_peers())
+        .filter(|(peer, _)| **peer != me && scope.allows(peer))
+        .filter_map(|(_, entry)| match &entry.holdings {
+            Some(Some(h)) if h.model == model => Some(h.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `holdings` serve every layer of the model of `manifest` between them.
+fn covers<'a>(manifest: &Manifest, holdings: impl Iterator<Item = &'a Holdings> + Clone) -> bool {
+    let layers = (manifest.node_pieces())
+        .filter(|(piece, _)| matches!(piece, PieceId::Trunk(_)))
+        .count() as u32;
+    (0..layers).all(|layer| {
+        (holdings.clone()).any(|h| (h.tramos.iter()).any(|t| t.trunk && t.layers.contains(&layer)))
+    })
+}
+
+/// The most capable rung of `mask` the model of which other PCs of `scope` serve
+/// every layer of: with one, little is left to listen for before choosing.
+fn best_whole(
+    peers: &PeerTable,
+    ladder: &Ladder,
+    mask: u8,
+    me: PeerId,
+    scope: &Scope,
+) -> Option<usize> {
+    (ladder.rungs.iter().enumerate())
+        .filter(|&(i, _)| mask & (1 << i) != 0)
+        .find(|(_, rung)| {
+            let others = others_of(peers, &rung.name, me, scope);
+            covers(Manifest::builtin(rung.id), others.iter())
+        })
+        .map(|(i, _)| i)
+}
+
+/// Takes `best` at once if the choice was made early and it is better. The ceiling
+/// holds it only if nothing limited the first choice: else what it allows stands.
+fn take_early(
+    choice: &mut Choice,
+    ceiling: Option<&Ceiling>,
+    free: bool,
+    best: usize,
+    now: Instant,
+) {
+    if choice.upgrade_early(best, now)
+        && free
+        && let Some(ceiling) = ceiling
+    {
+        ceiling.hold(best);
+    }
+}
+
+/// Keeps the ceiling to the choice of `rung`. `free`: nothing limited how far up
+/// it might go when it was made, which stands while it is provisional: a rung chosen
+/// anew meanwhile is as free, and may be fetched. Once it is not, the ceiling holds
+/// the rung chosen.
+fn note_choice(
+    free: &mut bool,
+    provisional: bool,
+    first: bool,
+    ceiling: Option<&Ceiling>,
+    rung: usize,
+) {
+    if first && !(*free && provisional) {
+        *free = ceiling.is_none_or(|c| c.is_free());
+    }
+    if *free
+        && (first || !provisional)
+        && let Some(ceiling) = ceiling
+    {
+        ceiling.hold(rung);
+    }
+    *free &= provisional;
+}
+
 /// A source that stops at the next tensor once `cancel` is set.
 struct Cancellable<'a> {
     inner: Box<dyn TensorSource + 'a>,
@@ -924,7 +1090,7 @@ impl TensorSource for Cancellable<'_> {
 /// instead of read again (on a ggml device too, whose layers keep their buffers), so a
 /// smaller `want` reads nothing and the GPU part never needs a second copy of the layers
 /// it keeps. Not warmed up, and with no disk tramo (`with_disk`). Stops early once
-/// `cancel` is set.
+/// `cancel` is set. Tells `tell` how much of what it has to read is read.
 fn build_held(
     tensors: &dyn Tensors,
     layout: &Layout,
@@ -932,19 +1098,18 @@ fn build_held(
     gpu: Option<&Device>,
     old: &Held,
     cancel: Option<&AtomicBool>,
+    tell: &mut dyn FnMut(LoadProgress),
 ) -> Result<Held> {
     let config = ModelConfig::from_metadata(&layout.metadata)?;
-    let mut source = Cancellable {
-        inner: tensors.source(layout),
-        cancel,
-    };
     let trunks: Vec<&Tramo> = want.tramos.iter().filter(|t| t.trunk).collect();
     ensure!(
         trunks.len() <= 1,
         "more than one trunk tramo: {}",
         describe(Some(want))
     );
-    let mut trunk = Vec::new();
+    // The parts of the trunk: what each loads, where, and the old stage it shares.
+    let mut parts = Vec::new();
+    let cpu_device = Device::Cpu;
     if let Some(t) = trunks.first() {
         let Placement {
             gpu: on_gpu,
@@ -966,7 +1131,7 @@ fn build_held(
         } else {
             0..0
         };
-        let gpu_device = gpu.unwrap_or(&Device::Cpu);
+        let gpu_device = gpu.unwrap_or(&cpu_device);
         for (layers, to_gpu, experts) in [
             (on_gpu, true, t.experts.clone()),
             (gpu_trunk, true, trunk_experts),
@@ -981,7 +1146,7 @@ fn build_held(
                 head: false,
                 experts,
             };
-            let device = if to_gpu { gpu_device } else { &Device::Cpu };
+            let device = if to_gpu { gpu_device } else { &cpu_device };
             // The part held before on the same device and engine that shares most layers:
             // with a GPU side, a part for the GPU reuses one on it (a ggml device's stages
             // have the CPU as candle's device too) and a part in RAM one in RAM. Without
@@ -997,13 +1162,35 @@ fn build_held(
                         .min(spec.layers.end)
                         .saturating_sub(held.start.max(spec.layers.start))
                 });
-            // Without a GPU side the process's choice stands (an integrated GPU's ggml).
-            trunk.push(if to_gpu || gpu.is_none() {
-                Stage::load_reusing(&mut source, spec, device, reuse)?
-            } else {
-                Stage::load_in_ram(&mut source, spec, reuse)?
-            });
+            parts.push((spec, device, to_gpu, reuse));
         }
+    }
+    // What has to be read: every piece of `want` but those shared with `old`.
+    let mut reading = choose::pieces(layout, want);
+    reading.retain(|id| match *id {
+        PieceId::Trunk(layer) => !parts.iter().any(|(spec, _, _, reuse)| {
+            let layer = layer as usize;
+            spec.layers.contains(&layer)
+                && reuse.is_some_and(|old| old.spec().layers.contains(&layer))
+        }),
+        PieceId::Expert { layer, expert } => {
+            !old.extra.has(layer, expert)
+                && !(old.trunk.iter()).any(|stage| stage.experts().has(layer, expert))
+        }
+        _ => true,
+    });
+    let mut source = Cancellable {
+        inner: Box::new(Counted::new(tensors.source(layout), layout, &reading, tell)),
+        cancel,
+    };
+    let mut trunk = Vec::new();
+    for (spec, device, to_gpu, reuse) in parts {
+        // Without a GPU side the process's choice stands (an integrated GPU's ggml).
+        trunk.push(if to_gpu || gpu.is_none() {
+            Stage::load_reusing(&mut source, spec, device, reuse)?
+        } else {
+            Stage::load_in_ram(&mut source, spec, reuse)?
+        });
     }
     let in_trunk = |layer, expert| trunk.iter().any(|stage| stage.experts().has(layer, expert));
     // The experts of an `inkling2_loop` trunk live inside its stage, not in the shared bank.
@@ -1197,6 +1384,7 @@ async fn load(
     let old = current(&shared);
     lock(&table).set_startup(Startup::Loading {
         model: model.clone(),
+        progress: None,
     });
     let held = tokio::task::spawn_blocking(move || {
         let held = build_held(
@@ -1206,6 +1394,16 @@ async fn load(
             gpu.as_ref(),
             &old,
             Some(&cancel),
+            &mut |progress| {
+                let write = lock(&table).note_startup(Startup::Loading {
+                    model: model.clone(),
+                    progress: Some(progress),
+                });
+                // Written with the table free: the disk may be slow.
+                if let Some(write) = write {
+                    write.write();
+                }
+            },
         )?;
         drop(old);
         ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
@@ -1404,6 +1602,28 @@ struct Adjuster {
     waited: bool,
     /// How many times in a row it gave way since it last took what it chose.
     yields: u32,
+    /// The next model of the ladder, while it gets it ready and serves another.
+    preparing: Option<prepare::Preparation>,
+    prepared: mpsc::UnboundedSender<prepare::Reported>,
+    /// The rungs it found no room on disk for, which it does not accept meanwhile,
+    /// and for each the bytes it needed and when it said so (`reconsider`).
+    refused: u8,
+    lacked: [(u64, Instant); 8],
+    /// The rungs whose model did not run once changed to, and when the last did not.
+    failed: u8,
+    failed_at: Instant,
+    /// What was left by the last change, until the new model runs.
+    fallback: Option<prepare::Fallback>,
+    /// The rung of the model to go back to, for the next step of the choice.
+    back: Option<usize>,
+    /// Since when the model served has not run.
+    broken_since: Option<Instant>,
+    /// When the network was last looked at, and since when without a gap, if there
+    /// was one (the PC slept).
+    sampled: Instant,
+    awake: Option<Instant>,
+    /// What was got ready before a change, to take it as it is.
+    prepared_want: Option<Holdings>,
     /// Own memory with no piece loaded, once measured: kept across a change of model,
     /// whose footprint starts again from it.
     baseline: Option<u64>,
@@ -1430,11 +1650,17 @@ impl Leaving {
 
 /// The stores of `others` whose pieces may be evicted: not the one of the model
 /// served before a switch while something still holds it (its disk tramos read
-/// their pieces from it on every call).
-fn evictable(others: &[Arc<PieceStore>], leaving: Option<&Leaving>) -> Vec<Arc<PieceStore>> {
+/// their pieces from it on every call), nor those of a model being got
+/// ready or left by a change that has not proved itself (`kept`).
+fn evictable(
+    others: &[Arc<PieceStore>],
+    leaving: Option<&Leaving>,
+    kept: [Option<&Arc<PieceStore>>; 2],
+) -> Vec<Arc<PieceStore>> {
     let busy = leaving.filter(|l| l.alive()).map(|l| &l.store);
     (others.iter())
         .filter(|s| busy.is_none_or(|busy| !Arc::ptr_eq(s, busy)))
+        .filter(|s| !kept.iter().flatten().any(|kept| Arc::ptr_eq(s, kept)))
         .cloned()
         .collect()
 }
@@ -1443,6 +1669,19 @@ fn evictable(others: &[Arc<PieceStore>], leaving: Option<&Leaving>) -> Vec<Arc<P
 struct Climb {
     ladder: AutoLadder,
     choice: Choice,
+    /// Nothing limited how far up it may go when it first chose.
+    free: bool,
+}
+
+impl Climb {
+    /// Of `rungs`, those it may choose at `now`: what was free while its first choice
+    /// is provisional still is.
+    fn allowed(&self, rungs: u8, now: Instant) -> u8 {
+        match self.free && self.choice.provisional(now) {
+            true => rungs,
+            false => self.ladder.below_ceiling(rungs),
+        }
+    }
 }
 
 /// The stores of the models of `climb` but `served`'s, the least capable first.
@@ -1490,6 +1729,7 @@ async fn adjust_with(
         // What it accepts may grow: each step is masked with what it accepts then.
         choice: Choice::with_waits(Instant::now(), ALL_RUNGS, timing.ladder),
         ladder,
+        free: false,
     });
     let others = other_stores(climb.as_ref(), &served);
     let others_bytes = others.iter().map(|s| s.disk_bytes()).sum();
@@ -1502,10 +1742,23 @@ async fn adjust_with(
     }
     let wait = jitter(&timing.startup, node.peer_id());
     info!(?wait, "choosing what to hold after a short random wait");
-    tokio::time::sleep(wait).await;
+    hold_back(wait, &peers, climb.as_ref(), &served, node.peer_id()).await;
     let (grown, mut done) = mpsc::unbounded_channel();
     let (disk_fetched, mut fetched) = mpsc::unbounded_channel();
+    let (prepared, mut preparations) = mpsc::unbounded_channel();
     let mut adjuster = Adjuster {
+        preparing: None,
+        prepared,
+        refused: 0,
+        lacked: [(0, Instant::now()); 8],
+        failed: 0,
+        failed_at: Instant::now(),
+        fallback: None,
+        back: None,
+        broken_since: None,
+        sampled: Instant::now(),
+        awake: None,
+        prepared_want: None,
         offer: 0,
         announced_offer: AtomicU32::new(0),
         announced_all: AtomicU8::new(0),
@@ -1577,6 +1830,7 @@ async fn adjust_with(
             _ = tick.tick() => adjuster.tick().await,
             Some(grown) = done.recv() => adjuster.grown(grown).await,
             Some(fetched) = fetched.recv() => adjuster.disk_fetched(fetched).await,
+            Some(report) = preparations.recv() => adjuster.prepared(report),
             Some(need) = turns.recv() => adjuster.relieve(need).await,
         }
     }
@@ -1701,21 +1955,33 @@ impl Adjuster {
     /// can run the model. If not, a question under way waits for layers, perhaps for the
     /// ones it is about to take.
     fn may_be_answering(&self, layout: &Layout) -> bool {
-        (!self.mine.tramos.is_empty() || !self.mine.disk.is_empty()) && self.network_runs(layout)
+        self.mine.serves() && self.network_runs(layout)
     }
 
     /// Whether the nodes, this one too, serve every layer of the model now.
     fn network_runs(&self, layout: &Layout) -> bool {
+        self.runs_without(layout, &[], &Scope::Everyone)
+    }
+
+    /// Whether the model served runs on the PCs of `scope`, with `gone` left out.
+    fn runs_without(&self, layout: &Layout, gone: &[PeerId], scope: &Scope) -> bool {
+        let scope = scope.narrowed(&Scope::except(gone.iter().copied()));
+        self.covered(self.model(), layout, scope)
+    }
+
+    /// Whether `model`, laid out as `layout`, runs on the PCs of `scope`.
+    fn covered(&self, model: &str, layout: &Layout, scope: Scope) -> bool {
         ModelConfig::from_metadata(&layout.metadata).is_ok_and(|config| {
             let finder = ChainFinder {
                 peers: self.peers.clone(),
-                model: self.model().to_owned(),
+                model: model.to_owned(),
                 layers: config.trunk_len() as u32,
                 experts: config.expert_count as u32,
                 dense_layers: config.leading_dense as u32,
                 // Whoever coordinates, it runs.
                 coordinator: 0,
                 tail: config.shared_tail().map(|layer| layer as u32),
+                scope,
             };
             finder.covered()
         })
@@ -1988,7 +2254,20 @@ impl Adjuster {
             // Chosen with memory still taken by a load given up: asked again.
             Change::Grow(_) if !self.abandoned.is_empty() => put_off = true,
             Change::Grow(_) if self.must_wait(layout, "growing") => put_off = true,
-            Change::Grow(want) => self.grow(layout.clone(), want, now).await,
+            Change::Grow(want) => {
+                // Just changed, it takes what it got ready, while that still fits.
+                let room = footprint.piece_budget(target, 0) + self.gpu_room(layout);
+                let want = match self.prepared_want.take() {
+                    Some(prepared)
+                        if self.mine.tramos.is_empty()
+                            && choose::bytes(layout, &prepared) <= room =>
+                    {
+                        prepared
+                    }
+                    _ => want,
+                };
+                self.grow(layout.clone(), want, now).await
+            }
         }
         // What the memory called for is asked again at the next sample, if it is still off
         // target; until then the GPU's room is the one its layers were placed by.
@@ -2544,8 +2823,11 @@ impl Adjuster {
             return u64::MAX;
         }
         let store = &self.served.store;
+        let next = (self.preparing.as_ref()).map_or(0, |next| next.reserved_bytes())
+            + self.kept_left().map_or(0, |left| left.disk_bytes());
         match self.meter.free_disk(store.dir()) {
-            Ok(free) => memory::disk_budget(free, store.disk_bytes() + self.others_bytes),
+            Ok(free) => memory::disk_budget(free, store.disk_bytes() + self.others_bytes)
+                .saturating_sub(next),
             Err(e) => {
                 warn!("cannot read the free disk: {e:#}");
                 u64::MAX
@@ -2625,6 +2907,9 @@ impl Adjuster {
             ram: self.ram,
             accepts,
             would,
+            next: (self.preparing.as_ref())
+                .filter(|next| !next.idle())
+                .map(prepare::Preparation::announced),
             ..holdings
         };
         holds_any(&holdings).then_some(holdings)
@@ -2634,8 +2919,8 @@ impl Adjuster {
     /// now; 0 without a ladder.
     fn rungs(&self) -> (u8, u8) {
         self.climb.as_ref().map_or((0, 0), |c| {
-            let all = c.ladder.accepts.load(Ordering::Relaxed);
-            (all, c.ladder.below_ceiling(all))
+            let all = c.ladder.accepts.load(Ordering::Relaxed) & !self.barred();
+            (all, c.allowed(all, Instant::now()))
         })
     }
 
@@ -2649,7 +2934,12 @@ impl Adjuster {
     /// What the node sees of the network now, and the reserve it weighs against it:
     /// `coordinating` real bytes of the coordinator are already loaded.
     fn seen(&mut self, layout: &Layout, now: Instant, coordinating: u64) -> Sampled {
-        let network = lock(&self.peers).network(self.model(), now, self.timing.rival_window);
+        let rung = (self.climb.as_ref()).and_then(|c| c.ladder.ladder.rung_of(self.model()));
+        let network = {
+            let peers = lock(&self.peers);
+            let window = self.timing.rival_window;
+            peers.network_of(self.model(), rung, now, window)
+        };
         let coverage = Coverage::from_network(layout, self.model(), network.served.iter());
         let taking = Coverage::from_network(layout, self.model(), network.taking.iter());
         let reserve = Reserve {
@@ -2668,7 +2958,7 @@ impl Adjuster {
     /// coordinator host is remembered between samples (`hosts_coordinator`'s hysteresis).
     fn reserve(&mut self) -> Reserve {
         let rung = Rung::builtin_named(self.model());
-        let serves = !(self.mine.tramos.is_empty() && self.mine.disk.is_empty());
+        let serves = self.mine.serves();
         let hosts = follow_host(
             &mut self.host,
             &lock(&self.peers),
@@ -2765,28 +3055,41 @@ impl Adjuster {
             offer_mb = offer_bytes(offer) >> 20,
             "announcing the piece bytes offered"
         );
+        self.say();
+    }
+
+    /// Tells the network what it holds, offers and gets ready, telling no step.
+    fn say(&self) {
         let announced = self.announcement(&self.mine);
         self.node.announce(announced.clone());
         let (whole, trunk) = self.gpu_parts();
         let mut peers = lock(&self.peers);
         peers.set_own(announced);
         peers.set_own_gpu(whole, trunk);
+        peers.set_no_room(self.barred());
     }
 
     /// With a ladder: steps its choice over the offers it hears and its own, and
     /// switches models when that moves. Whether the node has a model to follow its
     /// memory for: not while it still listens.
     async fn climb(&mut self) -> bool {
+        self.watch_served(Instant::now());
+        self.reconsider();
+        let barred = self.barred();
         let Some(climb) = &mut self.climb else {
             return true;
         };
         let now = Instant::now();
         // Chosen for a copy of this PC that turned out to be another file, it may be
         // above the ceiling now: choose again.
-        if (climb.choice.current()).is_some_and(|rung| climb.ladder.below_ceiling(1 << rung) == 0) {
+        // Nor is one there was no room on disk for, or that did not run.
+        let out =
+            |rung: usize| climb.ladder.below_ceiling(1 << rung) == 0 || barred & (1 << rung) != 0;
+        if climb.choice.current().is_some_and(out) {
             climb.choice.forget();
         }
-        let (ladder, accepts) = (&climb.ladder.ladder, climb.ladder.accepted());
+        let accepted = climb.allowed(climb.ladder.accepts.load(Ordering::Relaxed) & !barred, now);
+        let (ladder, accepts) = (&climb.ladder.ladder, accepted);
         let before = climb.choice.current();
         let serving = ladder.rung_of(&self.served.manifest.model);
         let mut offers = lock(&self.peers).offers(ladder);
@@ -2794,9 +3097,13 @@ impl Adjuster {
         // With no rung to serve yet, its memory is not there to be counted on.
         if accepts != 0 {
             offers.push(Offer {
-                // Waiting to change, it still serves (and announces) the old one,
-                // and every node must decide on the same offers.
-                rung: if self.moving.is_some() {
+                // Waiting to change with nothing got ready, it still serves (and
+                // announces) the old one, and every node must decide on the same
+                // offers. Else it announces its choice.
+                // Nor one of which nothing falls to it.
+                rung: if (self.moving.is_some() && self.preparing.is_none())
+                    || self.preparing.as_ref().is_some_and(|next| next.idle())
+                {
                     serving
                 } else {
                     before
@@ -2808,24 +3115,46 @@ impl Adjuster {
             });
         }
         let (seen, mask) = ladder.group_of(&offers, me);
+        // Back to the model left for one that did not run, while it is accepted and
+        // fits: not to whatever a fresh choice picks, which may not be on disk.
+        if let Some(back) = self.back.take()
+            && mask & accepts & (1 << back) != 0
+            && ladder.offered(&seen, back) >= ladder.rungs[back].need
+        {
+            climb.choice.go_back(back, now);
+        }
+        // A model others serve whole leaves nothing to listen for, and chosen early,
+        // a better one heard whole meanwhile is taken at once.
+        let unchosen = climb.choice.current().is_none();
+        if unchosen || climb.choice.provisional(now) {
+            let me = self.node.peer_id();
+            let scope = questions_scope(&self.peers, me);
+            let best = best_whole(&lock(&self.peers), ladder, mask & accepts, me, &scope);
+            if let Some(best) = best {
+                if unchosen {
+                    climb.choice.listen_at_most(HEARD_ENOUGH);
+                }
+                let ceiling = climb.ladder.ceiling.as_deref();
+                take_early(&mut climb.choice, ceiling, climb.free, best, now);
+            }
+        }
         let Some(rung) = climb.choice.step_within(ladder, &seen, mask & accepts, now) else {
             // A choice forgotten while it waited to change may leave no rung: it goes
             // on with the model it serves, open to questions again.
-            if self.moving.take().is_some() {
-                let drain = lock(&self.peers).drain();
-                drain.open_after_switch();
-                lock(&self.peers).publish_startup();
-            }
+            self.stop_waiting_to_change();
             return false;
         };
         let pending = climb.choice.pending(now);
         lock(&self.peers).set_network(render_network(ladder, rung, &offers, pending));
-        // The first choice is free and becomes the ceiling, before it is announced.
-        if before.is_none()
-            && let Some(ceiling) = &climb.ladder.ceiling
-        {
-            ceiling.choose(rung);
-        }
+        // The first choice is free and becomes the ceiling, before it is announced;
+        // made early, it stays free until it is no longer provisional.
+        note_choice(
+            &mut climb.free,
+            climb.choice.provisional(now),
+            before.is_none(),
+            climb.ladder.ceiling.as_deref(),
+            rung,
+        );
         let name = |i: usize| ladder.rungs[i].name.clone();
         match before {
             Some(old) if old == rung => {}
@@ -2847,14 +3176,34 @@ impl Adjuster {
         let drain = lock(&self.peers).drain();
         // What it holds, not the last choice: one that was forgotten leaves the node
         // serving, with answers to protect.
-        let serves = !self.mine.tramos.is_empty() || !self.mine.disk.is_empty();
+        let serves = self.mine.serves();
         if (before.is_some() || serves) && serving == Some(rung) {
             current.store(rung, Ordering::Relaxed);
-            if self.moving.take().is_some() {
-                drain.open_after_switch();
-                lock(&self.peers).publish_startup();
-            }
+            self.stop_waiting_to_change();
+            self.stay();
             return true;
+        }
+        // While it serves a model that runs, the next one is got ready first, and
+        // the change waits for its turn (`handover`). One that stops running for a
+        // moment does not rush a preparation under way.
+        let preparing = self.preparing.as_ref();
+        let unfinished = preparing.is_some_and(|next| !next.is_ready());
+        let turn_taken = self.moving.is_some()
+            && preparing.is_some_and(|next| next.rung == rung && next.is_ready());
+        let runs =
+            serves && (self.broken_since.is_none() || (unfinished && !self.broken_for_long(now)));
+        // Waiting for the answers under way, it looks again at each sample: the others
+        // may have let go meanwhile.
+        if turn_taken && !self.releases(now) {
+            self.stop_waiting_to_change();
+            return true;
+        }
+        if runs && !turn_taken {
+            // Another choice while it waited to change: it takes turns again.
+            self.stop_waiting_to_change();
+            if !self.follow_next(rung, &served, now).await {
+                return true;
+            }
         }
         let waiting = self.moving;
         if waiting.is_none() {
@@ -2871,7 +3220,18 @@ impl Adjuster {
             return true;
         }
         current.store(rung, Ordering::Relaxed);
+        // Its headers are read already.
+        let next = self.preparing.take().filter(|next| next.rung == rung);
+        let ready = next.as_ref().filter(|next| next.is_ready());
+        self.prepared_want = ready.map(|next| next.want.clone());
+        // What it leaves stays on disk until the next one proves to run.
+        self.fallback = (ready.is_some() && self.broken_since.is_none())
+            .then(|| self.leaving_behind(rung))
+            .flatten();
+        self.broken_since = None;
         self.switch(served, now).await;
+        self.layout = next.and_then(|next| next.layout());
+        self.show_next();
         self.moving = None;
         drain.open_after_switch();
         // Kept while closed; they were of the model just left.
@@ -2880,6 +3240,15 @@ impl Adjuster {
         }
         lock(&self.peers).publish_startup();
         true
+    }
+
+    /// If it was waiting to change, it no longer is: it takes questions again.
+    fn stop_waiting_to_change(&mut self) {
+        if self.moving.take().is_some() {
+            let drain = lock(&self.peers).drain();
+            drain.open_after_switch();
+            lock(&self.peers).publish_startup();
+        }
     }
 
     /// Stops what it was taking, about to change rung. The pieces stored stay, and
@@ -3212,7 +3581,16 @@ impl Adjuster {
         let (old, gpu, at) = (current(&self.shared), self.gpu_device(), placement.clone());
         let runner = self.disk_runner.clone();
         let built = tokio::task::spawn_blocking(move || {
-            let held = build_held(&*tensors, &layout, (&want, &at), gpu.as_ref(), &old, None)?;
+            let gpu = gpu.as_ref();
+            let held = build_held(
+                &*tensors,
+                &layout,
+                (&want, &at),
+                gpu,
+                &old,
+                None,
+                &mut |_| {},
+            )?;
             drop(old);
             let micros = if moved {
                 // Not cancellable on purpose: `rebuild` runs inline on the adjuster's
@@ -3258,10 +3636,14 @@ impl Adjuster {
     /// The ceiling of a node that asks before moving up, and the rung of the model
     /// it serves.
     fn ceiling_of_served(&self) -> Option<(Arc<Ceiling>, usize)> {
+        self.ceiling_of(self.served.manifest)
+    }
+
+    fn ceiling_of(&self, manifest: &'static Manifest) -> Option<(Arc<Ceiling>, usize)> {
         let ladder = &self.climb.as_ref()?.ladder;
         let ceiling = ladder.ceiling.clone()?;
-        let rung = (ladder.models.iter())
-            .position(|model| std::ptr::eq(model.manifest, self.served.manifest))?;
+        let rung =
+            (ladder.models.iter()).position(|model| std::ptr::eq(model.manifest, manifest))?;
         Some((ceiling, rung))
     }
 
@@ -3409,7 +3791,15 @@ impl Adjuster {
             return;
         };
         let store = self.served.store.clone();
-        let others = evictable(&self.others, self.leaving.as_ref());
+        // What is being fetched for the next model is not to go.
+        let next = self.preparing.as_ref().map(prepare::Preparation::store);
+        let left = self.kept_left();
+        let others = evictable(&self.others, self.leaving.as_ref(), [next, left]);
+        let next_bytes = [next, left]
+            .into_iter()
+            .flatten()
+            .map(|store| store.disk_bytes())
+            .sum::<u64>();
         let keep = store_keeps(&layout, self.in_ram(), self.on_disk(), |id| store.has(id));
         let budget = self.disk_budget();
         let evicted = tokio::task::spawn_blocking(move || {
@@ -3417,7 +3807,7 @@ impl Adjuster {
         })
         .await;
         match evicted.map_err(anyhow::Error::from).and_then(|e| e) {
-            Ok(others) => self.others_bytes = others,
+            Ok(others) => self.others_bytes = others + next_bytes,
             Err(e) => warn!("could not trim the stored pieces: {e:#}"),
         }
     }
@@ -3770,7 +4160,16 @@ impl Adjuster {
         // work loop only forgets the sessions that went through a tramo that changed.
         let runner = self.disk_runner.clone();
         let built = tokio::task::spawn_blocking(move || {
-            let held = build_held(&*tensors, &layout, (&ram, &at), gpu.as_ref(), &old, None)?;
+            let gpu = gpu.as_ref();
+            let held = build_held(
+                &*tensors,
+                &layout,
+                (&ram, &at),
+                gpu,
+                &old,
+                None,
+                &mut |_| {},
+            )?;
             runner.with_disk(held, &layout, &ram.disk)
         })
         .await;
@@ -3871,6 +4270,7 @@ fn holds_any(h: &Holdings) -> bool {
         || !h.disk_taking.is_empty()
         || h.offer > 0
         || h.ram > 0
+        || h.next.is_some()
 }
 
 /// What the log says of the node of `me` moving from rung `old` down to `new`:
@@ -5027,6 +5427,9 @@ mod tests {
             disk_after: DISK_AFTER,
             ladder: quick_waits(),
             drain_patience: DRAIN_PATIENCE,
+            handover_ready: Duration::from_millis(100),
+            handover_quiet: Duration::from_millis(300),
+            broken_wait: Duration::from_secs(1),
             idle_before_move: memory::IDLE_BEFORE_MOVE,
             idle_before_big_move: memory::IDLE_BEFORE_BIG_MOVE,
             max_move_wait: memory::MAX_MOVE_WAIT,
@@ -5266,6 +5669,232 @@ mod tests {
                 gate: &self.gate,
             })
         }
+    }
+
+    /// A store that notes the startup phase said at each tensor a load reads of it.
+    struct Listening {
+        store: Arc<PieceStore>,
+        table: Arc<Mutex<PeerTable>>,
+        heard: Arc<Mutex<Vec<Startup>>>,
+    }
+
+    struct ListeningSource<'a> {
+        inner: Box<dyn TensorSource + 'a>,
+        to: &'a Listening,
+    }
+
+    impl ListeningSource<'_> {
+        fn hear(&self) {
+            let said = lock(&self.to.table).startup().cloned();
+            lock(&self.to.heard).extend(said);
+        }
+    }
+
+    impl TensorSource for ListeningSource<'_> {
+        fn tensor(&mut self, name: &str) -> Result<QTensor> {
+            self.hear();
+            self.inner.tensor(name)
+        }
+        fn expert(&mut self, name: &str, expert: u32) -> Result<QTensor> {
+            self.hear();
+            self.inner.expert(name, expert)
+        }
+        fn metadata(&self) -> &HashMap<String, gguf_file::Value> {
+            self.inner.metadata()
+        }
+        fn has(&self, name: &str) -> bool {
+            self.inner.has(name)
+        }
+    }
+
+    impl Tensors for Listening {
+        fn source<'a>(&'a self, layout: &'a Layout) -> Box<dyn TensorSource + 'a> {
+            Box::new(ListeningSource {
+                inner: self.store.source(layout),
+                to: self,
+            })
+        }
+    }
+
+    /// The load of a node says in the startup phase how far it is, from nothing up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_load_says_its_progress_in_the_startup_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let store = Arc::new(PieceStore::open(dir.path().join("pieces"), manifest).unwrap());
+        let layout = Arc::new(tiny_layout());
+        let all = whole(&layout);
+        let table = Arc::new(Mutex::new(PeerTable::new()));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let served = Served {
+            manifest,
+            store: store.clone(),
+            tensors: Arc::new(Listening {
+                store,
+                table: table.clone(),
+                heard: heard.clone(),
+            }),
+            download: true,
+        };
+        let placement = Placement::of(&layout, &all, 0);
+        super::load(
+            (served, true.into()),
+            layout.clone(),
+            (all.clone(), placement, None),
+            (
+                Arc::new(std::sync::RwLock::new(Arc::new(Held::nothing()))),
+                table,
+            ),
+            Arc::default(),
+            Arc::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let done: Vec<u64> = lock(&heard)
+            .iter()
+            .map(|phase| match phase {
+                Startup::Loading {
+                    progress: Some(progress),
+                    ..
+                } => {
+                    assert_eq!(progress.total, choose::bytes(&layout, &all));
+                    assert!(progress.done <= progress.total);
+                    progress.done
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(done.first(), Some(&0), "{done:?}");
+        assert!(done.is_sorted(), "{done:?}");
+        let mut steps = done.clone();
+        steps.dedup();
+        assert!(steps.len() > 2, "{done:?}");
+    }
+
+    #[test]
+    fn a_choice_moved_early_raises_no_ceiling_that_was_not_free() {
+        let now = Instant::now();
+        let mut choice = Choice::new(now, ALL_RUNGS);
+        choice.listen_at_most(HEARD_ENOUGH);
+        choice.go_back(4, now);
+        // Rung 2 has a local copy not read yet, which turns out to be another file.
+        let ceiling = Ceiling::new(4, 0b100);
+        take_early(&mut choice, Some(&ceiling), false, 2, now);
+        assert_eq!(choice.current(), Some(2));
+        ceiling.reviewed(2, false);
+        assert!(!ceiling.admit(2), "no download without a yes");
+
+        let mut choice = Choice::new(now, ALL_RUNGS);
+        choice.listen_at_most(HEARD_ENOUGH);
+        choice.go_back(4, now);
+        let free = Ceiling::new(usize::MAX, 0);
+        free.hold(4);
+        take_early(&mut choice, Some(&free), true, 2, now);
+        assert!(free.admit(2));
+    }
+
+    /// A choice made early and left for another before it settles is still a free one:
+    /// the ceiling holds the one it ends with.
+    #[test]
+    fn a_provisional_choice_given_up_leaves_the_ceiling_free() {
+        let ceiling = Ceiling::new(usize::MAX, 0);
+        let mut free = false;
+        note_choice(&mut free, true, true, Some(&ceiling), 3);
+        // Its pieces are fetched, then it turns out not to run.
+        assert!(ceiling.admit(3));
+        // The choice made anew is better: it is as free.
+        note_choice(&mut free, true, true, Some(&ceiling), 1);
+        assert!(free && ceiling.admit(1));
+        note_choice(&mut free, false, false, Some(&ceiling), 1);
+        assert!(!free);
+        assert!(!ceiling.admit(0));
+    }
+
+    #[test]
+    fn a_model_is_whole_elsewhere_only_with_every_layer_served() {
+        let manifest = Manifest::builtin(ModelId::Qwen3_4b);
+        let layers = (manifest.node_pieces())
+            .filter(|(piece, _)| matches!(piece, PieceId::Trunk(_)))
+            .count() as u32;
+        let first = holding(vec![tramo(0..9, true, 0..0)]);
+        let rest = holding(vec![tramo(9..layers, true, 0..0)]);
+        assert!(covers(manifest, [&first, &rest].into_iter()));
+        assert!(!covers(manifest, [&first].into_iter()));
+        assert!(!covers(manifest, std::iter::empty()));
+    }
+
+    /// The wait before the first choice is cut short for a model given by name only
+    /// once a PC serves layers of it and none is taking any.
+    #[tokio::test]
+    async fn a_model_given_by_name_waits_unless_another_already_serves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, manifest) = tiny_online(&dir);
+        let store = Arc::new(PieceStore::open(dir.path().join("pieces"), manifest).unwrap());
+        let served = Served::from_store(manifest, store, true);
+        let peers = Mutex::new(PeerTable::new());
+        let me = PeerId::random();
+        let long = Duration::from_millis(700);
+        let waited = async || {
+            let started = Instant::now();
+            hold_back(long, &peers, None, &served, me).await;
+            started.elapsed()
+        };
+        let holds = |peer, tramos, taking| {
+            let holdings = Holdings {
+                model: manifest.model.clone(),
+                tramos,
+                taking,
+                ..Default::default()
+            };
+            hear(&mut lock(&peers), peer, Some(holdings));
+        };
+        assert!(waited().await >= long, "an empty table says nothing");
+        let other = PeerId::random();
+        holds(other, Vec::new(), Vec::new());
+        assert!(
+            waited().await >= long,
+            "nor one that serves and takes nothing"
+        );
+        holds(other, vec![tramo(0..1, true, 0..0)], Vec::new());
+        assert!(waited().await < long);
+        holds(PeerId::random(), Vec::new(), vec![tramo(1..2, true, 0..0)]);
+        assert!(waited().await >= long);
+    }
+
+    /// What a load reads reaches its total; one that shares everything says nothing, and
+    /// the next starts from nothing again.
+    #[test]
+    fn each_load_counts_from_nothing_to_what_it_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let (_server, manifest) = online(&path);
+        let store = PieceStore::open(dir.path().join("pieces"), manifest).unwrap();
+        store.import_file(&path).unwrap();
+        let layout = tiny_layout();
+        let all = whole(&layout);
+        let load = |want: &Holdings, old: &Held| {
+            let placement = Placement::of(&layout, want, 0);
+            let mut told = Vec::new();
+            let at = (want, &placement);
+            let held = build_held(&store, &layout, at, None, old, None, &mut |p| told.push(p));
+            (held.unwrap(), told)
+        };
+        let ends = |told: &[LoadProgress]| {
+            assert!(told.windows(2).all(|w| w[0].done < w[1].done), "{told:?}");
+            let (first, last) = (told[0], told[told.len() - 1]);
+            (first.done, last.done, last.total)
+        };
+        let less = holding(vec![tramo(0..1, true, 0..layout.experts)]);
+        let bytes = choose::bytes(&layout, &less);
+        let (held, told) = load(&less, &Held::nothing());
+        assert_eq!(ends(&told), (0, bytes, bytes));
+        let (_, told) = load(&less, &held);
+        assert_eq!(told, []);
+        // Growing reads only what it lacks.
+        let more = choose::bytes(&layout, &all) - bytes;
+        let (_, told) = load(&all, &held);
+        assert_eq!(ends(&told), (0, more, more));
     }
 
     /// Two nodes that start together and have room for one layer each do not both take
@@ -7087,6 +7716,24 @@ mod tests {
         NodeHandle,
         Multiaddr,
     ) {
+        start_ladder_dialing(rungs, dial, gpu, heard, timing, peers, Vec::new()).await
+    }
+
+    /// `start_ladder_timed`, its node dialing `bootstrap`.
+    async fn start_ladder_dialing(
+        rungs: &TwoRungs,
+        dial: Arc<Dial>,
+        gpu: Option<Arc<Dial>>,
+        heard: &[Holdings],
+        timing: Timing,
+        peers: Arc<Mutex<PeerTable>>,
+        bootstrap: Vec<Multiaddr>,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        mpsc::UnboundedReceiver<Step>,
+        NodeHandle,
+        Multiaddr,
+    ) {
         let first = rungs.models[1].clone();
         let (watch, steps) = mpsc::unbounded_channel();
         let auto = Auto {
@@ -7114,8 +7761,9 @@ mod tests {
                 Some(holdings.clone()),
             );
         }
-        let (node, mut events) = iamule_net::spawn(loopback(vec![])).unwrap();
+        let (node, mut events) = iamule_net::spawn(loopback(bootstrap)).unwrap();
         let addr = listening_addr(&mut events).await.unwrap();
+        peers.lock().unwrap().knows(node.peer_id());
         let rtt = Arc::new(AtomicU64::new(0));
         let task = tokio::spawn(serve_auto(auto, node.clone(), events, rtt, peers));
         (task, steps, node, addr)
@@ -7402,6 +8050,8 @@ mod tests {
         switches_to(&mut steps, TOP).await;
         let top = &rungs.models[0].store;
         assert!(top.has_node_pieces());
+        // With the pieces to coordinate it too, which a change back fetches first.
+        top.import_file(&rungs.dir.path().join(TOP)).unwrap();
 
         dial.free.store(SHORT, Ordering::Relaxed);
         switches_to(&mut steps, TINY).await;
@@ -7455,6 +8105,17 @@ mod tests {
         })
     }
 
+    /// Has `peers` hear of another PC that serves all of `held`: the node's own model
+    /// runs without it, so it leaves it with questions still coming.
+    fn another_serves(peers: &Arc<Mutex<PeerTable>>, held: &Holdings) {
+        let theirs = Holdings {
+            model: held.model.clone(),
+            tramos: held.tramos.clone(),
+            ..Default::default()
+        };
+        hear(&mut peers.lock().unwrap(), PeerId::random(), Some(theirs));
+    }
+
     /// A node of the ladder asked to change rung while it answers takes no new
     /// turns, keeps serving (and announcing) what it served until the answer is
     /// over, then changes and takes turns again.
@@ -7473,7 +8134,7 @@ mod tests {
             peers.clone(),
         )
         .await;
-        switches_to(&mut steps, TOP).await;
+        another_serves(&peers, &switches_to(&mut steps, TOP).await);
         let question = drain.question().expect("open");
         dial.free.store(SHORT, Ordering::Relaxed);
         until_closed(&drain, true).await;
@@ -7504,7 +8165,7 @@ mod tests {
         };
         let (task, mut steps, ..) =
             start_ladder_timed(&rungs, dial.clone(), None, &[], timing, peers.clone()).await;
-        switches_to(&mut steps, TOP).await;
+        another_serves(&peers, &switches_to(&mut steps, TOP).await);
         let _question = drain.question().expect("open");
         dial.free.store(SHORT, Ordering::Relaxed);
         until_closed(&drain, true).await;
@@ -7550,7 +8211,7 @@ mod tests {
             peers.clone(),
         )
         .await;
-        switches_to(&mut steps, TOP).await;
+        another_serves(&peers, &switches_to(&mut steps, TOP).await);
         let question = drain.question().expect("open");
         dial.free.store(SHORT, Ordering::Relaxed);
         until_closed(&drain, true).await;
@@ -7569,6 +8230,198 @@ mod tests {
         let mut rungs = two_rungs();
         let ceiling = Arc::new(Ceiling::new(1, 0b01));
         rungs.ceiling = Some(ceiling.clone());
+        // The copy the choice counts on, so that it is got ready and waits to change.
+        rungs.models[0]
+            .store
+            .import_file(&rungs.dir.path().join(TOP))
+            .unwrap();
+        let dial = dial_of(SHORT);
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let drain = peers.lock().unwrap().drain();
+        let (task, mut steps, ..) = start_ladder_with(
+            &rungs,
+            dial.clone(),
+            None,
+            &[],
+            quick_waits(),
+            peers.clone(),
+        )
+        .await;
+        another_serves(&peers, &switches_to(&mut steps, TINY).await);
+        let question = drain.question().expect("open");
+        dial.free.store(ROOMY, Ordering::Relaxed);
+        until_closed(&drain, true).await;
+        ceiling.reviewed(0, false);
+        until_closed(&drain, false).await;
+        let let_go = std::iter::from_fn(|| steps.try_recv().ok())
+            .any(|step| matches!(step, Step::Announced(h) if h.tramos.is_empty()));
+        assert!(!let_go, "it let go of its layers with a question");
+        assert_eq!(rungs.current.load(Ordering::Relaxed), 1);
+        drop(question);
+        task.abort();
+    }
+
+    /// With another model to get ready, the node goes on serving the one it has,
+    /// open to questions, and changes once no question has come for a while.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_serves_its_model_while_it_fetches_the_next() {
+        let rungs = two_rungs();
+        let dial = dial_of(SHORT);
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let drain = peers.lock().unwrap().drain();
+        let (task, mut steps, node, addr) = start_ladder_with(
+            &rungs,
+            dial.clone(),
+            None,
+            &[],
+            quick_waits(),
+            peers.clone(),
+        )
+        .await;
+        switches_to(&mut steps, TINY).await;
+        let question = drain.question().expect("open");
+        dial.free.store(ROOMY, Ordering::Relaxed);
+        let heard = heard_from(&addr, node.peer_id(), |h| {
+            h.next.as_ref().is_some_and(|next| next.ready)
+        })
+        .await;
+        assert_eq!(heard.model, TINY);
+        assert!(!heard.tramos.is_empty(), "{heard:?}");
+        // The pieces to coordinate it are there before the change.
+        assert!(rungs.models[0].store.has(&PieceId::Ends));
+        assert_eq!(rungs.current.load(Ordering::Relaxed), 1);
+        drop(question);
+        moves_to(&mut steps, TOP).await;
+        assert_eq!(rungs.current.load(Ordering::Relaxed), 0);
+        task.abort();
+    }
+
+    /// The choice coming back to what the node serves: it forgets the next model,
+    /// whose pieces stay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_choice_that_comes_back_stops_the_fetch_and_keeps_its_pieces() {
+        let rungs = two_rungs();
+        let dial = dial_of(SHORT);
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let drain = peers.lock().unwrap().drain();
+        let (task, mut steps, node, addr) = start_ladder_with(
+            &rungs,
+            dial.clone(),
+            None,
+            &[],
+            quick_waits(),
+            peers.clone(),
+        )
+        .await;
+        switches_to(&mut steps, TINY).await;
+        let _question = drain.question().expect("open");
+        dial.free.store(ROOMY, Ordering::Relaxed);
+        heard_from(&addr, node.peer_id(), |h| {
+            h.next.as_ref().is_some_and(|next| next.ready)
+        })
+        .await;
+        dial.free.store(SHORT, Ordering::Relaxed);
+        heard_from(&addr, node.peer_id(), |h| h.next.is_none()).await;
+        assert!(rungs.models[0].store.has(&PieceId::Ends));
+        assert_eq!(rungs.current.load(Ordering::Relaxed), 1);
+        task.abort();
+    }
+
+    /// A preparation of the top rung of `rungs`, its headers read, that would take
+    /// its first layer; and where its tasks report.
+    async fn preparation_of_the_top(
+        rungs: &TwoRungs,
+    ) -> (
+        prepare::Preparation,
+        mpsc::UnboundedReceiver<prepare::Reported>,
+    ) {
+        let (reports, mut done) = mpsc::unbounded_channel();
+        let mut next = prepare::Preparation::new(0, rungs.models[0].clone(), reports);
+        next.read_headers(Instant::now());
+        next.report(done.recv().await.unwrap(), Instant::now(), PATIENCE);
+        let layout = next.layout().expect("the headers");
+        assert!(layout.layers > 1, "a layer it does not take");
+        let first = Holdings {
+            model: TOP.into(),
+            tramos: vec![tramo(0..1, true, 0..layout.experts)],
+            ..Default::default()
+        };
+        assert!(next.take(&layout, first));
+        (next, done)
+    }
+
+    /// How long a preparation waits to try again in the tests that drive it.
+    const PATIENCE: Duration = Duration::from_millis(100);
+
+    /// Ready means that what it takes, and what it needs to coordinate the model
+    /// though no layer of its own, is on disk.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_pieces_to_coordinate_are_there_before_the_change() {
+        let rungs = two_rungs();
+        let store = rungs.models[0].store.clone();
+        let (mut next, mut done) = preparation_of_the_top(&rungs).await;
+        assert!(!store.has(&PieceId::Ends));
+        next.fetch(Download::new(true, None), None);
+        let report = done.recv().await.unwrap();
+        assert!(next.report(report, Instant::now(), PATIENCE));
+        assert!(next.announced().ready);
+        assert!(store.has(&PieceId::Trunk(0)) && store.has(&PieceId::Ends));
+        assert!(!store.has(&PieceId::Trunk(1)), "nothing it does not need");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_fetch_is_tried_again() {
+        let rungs = two_rungs();
+        let (mut next, mut done) = preparation_of_the_top(&rungs).await;
+        rungs.servers[0].set_mode(Mode::Corrupt);
+        next.fetch(Download::new(true, None), None);
+        let report = done.recv().await.unwrap();
+        assert!(!next.report(report, Instant::now(), PATIENCE));
+        assert!(!next.announced().ready);
+        rungs.servers[0].set_mode(Mode::Normal);
+        tokio::time::sleep(PATIENCE).await;
+        next.fetch(Download::new(true, None), None);
+        let report = done.recv().await.unwrap();
+        assert!(next.report(report, Instant::now(), PATIENCE));
+        assert!(next.announced().ready);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_a_preparation_stops_it_and_keeps_its_pieces() {
+        let rungs = two_rungs();
+        let store = rungs.models[0].store.clone();
+        let (mut next, mut done) = preparation_of_the_top(&rungs).await;
+        tokio::task::block_in_place(|| fetch(&store, &PieceId::Ends));
+        rungs.servers[0].starts.try_iter().count();
+        // Held back until it is dropped.
+        let fetching = next.fetching.clone();
+        let held = lock(&fetching);
+        next.fetch(Download::new(true, None), None);
+        let cancel = next.cancel.clone();
+        drop(next);
+        drop(held);
+        let (of, outcome) = done.recv().await.unwrap();
+        assert!(Arc::ptr_eq(&of, &cancel) && cancel.load(Ordering::Relaxed));
+        assert!(outcome.is_err(), "it was stopped");
+        assert_eq!(rungs.servers[0].starts.try_iter().count(), 0);
+        assert!(store.has(&PieceId::Ends) && !store.has(&PieceId::Trunk(0)));
+    }
+
+    /// Puts on disk the headers of the model of rung `rung`, so that only its
+    /// pieces are left to fetch.
+    fn headers_on_disk(rungs: &TwoRungs, rung: usize) {
+        let name = [TOP, TINY][rung];
+        let model = &rungs.models[rung];
+        let gguf = std::fs::read(rungs.dir.path().join(name)).unwrap();
+        let header = model.manifest.files[0].header_len as usize;
+        model.store.import_header(0, &gguf[..header]).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_fetch_leaves_the_node_serving_what_it_had() {
+        let rungs = two_rungs();
+        headers_on_disk(&rungs, 0);
+        rungs.servers[0].set_mode(Mode::Corrupt);
         let dial = dial_of(SHORT);
         let peers = Arc::new(Mutex::new(PeerTable::new()));
         let drain = peers.lock().unwrap().drain();
@@ -7582,16 +8435,399 @@ mod tests {
         )
         .await;
         switches_to(&mut steps, TINY).await;
-        let question = drain.question().expect("open");
         dial.free.store(ROOMY, Ordering::Relaxed);
-        until_closed(&drain, true).await;
-        ceiling.reviewed(0, false);
-        until_closed(&drain, false).await;
-        let let_go = std::iter::from_fn(|| steps.try_recv().ok())
-            .any(|step| matches!(step, Step::Announced(h) if h.tramos.is_empty()));
-        assert!(!let_go, "it let go of its layers with a question");
+        timeout(Duration::from_secs(60), async {
+            while rungs.servers[0].starts.try_recv().is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("it fetches the next model");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        while let Ok(step) = steps.try_recv() {
+            if let Step::Swapped(held) = step {
+                assert_eq!(held.model, TINY);
+                assert!(!held.tramos.is_empty(), "{held:?}");
+            }
+        }
         assert_eq!(rungs.current.load(Ordering::Relaxed), 1);
+        assert!(!drain.closed());
+        task.abort();
+    }
+
+    /// With no room beside what it serves it stays, and says it accepts the rung no
+    /// more; once there is room it accepts it again and moves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_room_on_disk_the_node_stays_and_stops_accepting_the_rung() {
+        let rungs = two_rungs();
+        let dial = dial_of(SHORT);
+        let (task, mut steps, node, addr) =
+            start_ladder(&rungs, dial.clone(), &[], quick_waits()).await;
+        switches_to(&mut steps, TINY).await;
+        dial.disk.store(1, Ordering::Relaxed);
+        dial.free.store(ROOMY, Ordering::Relaxed);
+        let heard = heard_from(&addr, node.peer_id(), |h| h.accepts == 0b10).await;
+        assert_eq!(heard.model, TINY);
+        assert!(heard.next.is_none(), "{heard:?}");
+        assert_eq!(rungs.current.load(Ordering::Relaxed), 1);
+        assert!(!rungs.models[0].store.has(&PieceId::Ends));
+
+        dial.disk.store(0, Ordering::Relaxed);
+        heard_from(&addr, node.peer_id(), |h| h.accepts == 0b11).await;
+        moves_to(&mut steps, TOP).await;
+        task.abort();
+    }
+
+    #[test]
+    fn cleaning_up_keeps_the_pieces_being_fetched_for_the_next_model() {
+        let rungs = two_rungs();
+        let stores: Vec<_> = rungs.models.iter().map(|m| m.store.clone()).collect();
+        let free = evictable(&stores, None, [Some(&stores[0]), None]);
+        assert_eq!(free.len(), 1);
+        assert!(Arc::ptr_eq(&free[0], &stores[1]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn memory_pressure_while_fetching_still_shrinks() {
+        let rungs = two_rungs();
+        headers_on_disk(&rungs, 0);
+        rungs.servers[0].hold();
+        let _release = ReleasesOnDrop(&rungs.servers[0]);
+        let dial = dial_of(SHORT);
+        let (task, mut steps, node, addr) =
+            start_ladder(&rungs, dial.clone(), &[], quick_waits()).await;
+        let held = switches_to(&mut steps, TINY).await;
+        dial.free.store(ROOMY, Ordering::Relaxed);
+        heard_from(&addr, node.peer_id(), |h| h.next.is_some()).await;
+        timeout(Duration::from_secs(60), async {
+            while rungs.servers[0].starts.try_recv().is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a fetch under way");
+        while steps.try_recv().is_ok() {}
+        // The process holds the tiny model, whole, and the PC has nothing left beside.
+        let layout = tiny_layout();
+        let real = Footprint::new(1000, true).real(choose::bytes(&layout, &held));
+        dial.own.store(1000 + real, Ordering::Relaxed);
+        dial.free.store(0, Ordering::Relaxed);
+        loop {
+            if let Step::Swapped(now) = next_slow(&mut steps).await {
+                assert_eq!(now.model, TINY);
+                if choose::bytes(&layout, &now) < choose::bytes(&layout, &held) {
+                    break;
+                }
+            }
+        }
+        task.abort();
+    }
+
+    /// Runs what it holds when dropped, however the test ends.
+    struct RunsOnDrop<F: Fn()>(F);
+
+    impl<F: Fn()> Drop for RunsOnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    /// Two PCs, each serving the whole bottom model, that hear of each other.
+    struct TwoPcs {
+        pcs: [TwoRungs; 2],
+        drains: [Arc<crate::drain::Drain>; 2],
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+        steps: Vec<mpsc::UnboundedReceiver<Step>>,
+        ids: Vec<PeerId>,
+    }
+
+    impl TwoPcs {
+        async fn start() -> Self {
+            let pcs = [two_rungs(), two_rungs()];
+            let peers = [(); 2].map(|_| Arc::new(Mutex::new(PeerTable::new())));
+            let drains = peers.each_ref().map(|p| p.lock().unwrap().drain());
+            let (mut tasks, mut steps, mut ids) = (Vec::new(), Vec::new(), Vec::new());
+            let mut bootstrap = Vec::new();
+            // Wide enough for a slow PC to hear of the other within them.
+            let timing = Timing {
+                handover_ready: Duration::from_secs(1),
+                handover_quiet: Duration::from_secs(5),
+                ..quick()
+            };
+            for (pc, table) in pcs.iter().zip(&peers) {
+                pc.accepts.store(0b10, Ordering::Relaxed);
+                let (task, its_steps, node, addr) = start_ladder_dialing(
+                    pc,
+                    dial_of(ROOMY),
+                    None,
+                    &[],
+                    timing.clone(),
+                    table.clone(),
+                    bootstrap,
+                )
+                .await;
+                bootstrap = vec![addr.with(Protocol::P2p(node.peer_id()))];
+                tasks.push(task);
+                steps.push(its_steps);
+                ids.push(node.peer_id());
+            }
+            for its_steps in &mut steps {
+                let held = switches_to(its_steps, TINY).await;
+                let layout = tiny_layout();
+                assert_eq!(
+                    choose::pieces(&layout, &held),
+                    choose::pieces(&layout, &whole(&layout))
+                );
+            }
+            timeout(Duration::from_secs(20), async {
+                let hears = |i: usize| {
+                    (peers[i].lock().unwrap().peers())
+                        .any(|(p, e)| *p == ids[1 - i] && e.holds_something())
+                };
+                while !(hears(0) && hears(1)) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("they hear each other");
+            Self {
+                pcs,
+                drains,
+                tasks,
+                steps,
+                ids,
+            }
+        }
+
+        /// From now on PC `i` accepts the top model and no other, so that no split
+        /// keeps one of the two on the bottom one.
+        fn wants_the_top(&self, i: usize) {
+            self.pcs[i].accepts.store(0b01, Ordering::Relaxed);
+        }
+
+        /// Takes the steps made: which PCs serve something, and which the top model.
+        fn follow(&mut self, serves: &mut [bool; 2], on_top: &mut [bool; 2]) {
+            for i in 0..2 {
+                while let Ok(step) = self.steps[i].try_recv() {
+                    if let Step::Swapped(held) = step {
+                        serves[i] = !held.tramos.is_empty();
+                        on_top[i] = serves[i] && held.model == TOP;
+                    }
+                    assert!(serves[0] || serves[1], "both let go");
+                }
+            }
+        }
+    }
+
+    impl Drop for TwoPcs {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+    }
+
+    /// Two PCs that serve the whole model get the next one ready at once, while
+    /// questions come to both: at every moment one of them serves a whole model and
+    /// takes questions, and they never let go together.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_nodes_that_change_at_once_never_leave_a_question_unanswered() {
+        let mut two = TwoPcs::start().await;
+        two.wants_the_top(0);
+        two.wants_the_top(1);
+        let (mut serves, mut on_top) = ([true; 2], [false; 2]);
+        let mut asked = 0;
+        timeout(Duration::from_secs(60), async {
+            while on_top != [true; 2] {
+                two.follow(&mut serves, &mut on_top);
+                // To one and the other in turn, the other if that one cannot; and
+                // to the one on the top model once there is one, as Auto does.
+                asked += 1;
+                let first = on_top.iter().position(|&top| top).unwrap_or(asked % 2);
+                let question = [first, 1 - first]
+                    .into_iter()
+                    .filter(|&i| serves[i])
+                    .find_map(|i| two.drains[i].question());
+                assert!(question.is_some(), "no one answers");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                drop(question);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both change");
+    }
+
+    /// One PC lets go first and waits for a long answer; the other gets ready
+    /// meanwhile and lets go: the first takes questions again, with what it serves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_waiting_for_an_answer_stays_once_the_other_lets_go() {
+        let mut two = TwoPcs::start().await;
+        // The one whose turn comes later is ready first.
+        let keys = [0, 1].map(|i| crate::peers::peer_key(&two.ids[i]));
+        let waits = usize::from(keys[1] > keys[0]);
+        let other = 1 - waits;
+        // The other's download is held back, so that the first lets go first.
+        let held = &two.pcs[other].servers[0];
+        held.hold();
+        let release = RunsOnDrop(held.releaser());
+        let question = two.drains[waits].question().expect("open");
+        two.wants_the_top(0);
+        two.wants_the_top(1);
+        until_closed(&two.drains[waits], true).await;
+        drop(release);
+        let (mut serves, mut on_top) = ([true; 2], [false; 2]);
+        let drains = two.drains.clone();
+        let answers = |serves: [bool; 2]| (0..2).any(|i| serves[i] && !drains[i].closed());
+        timeout(Duration::from_secs(60), async {
+            while !on_top[other] {
+                two.follow(&mut serves, &mut on_top);
+                assert!(answers(serves), "no one takes questions: {serves:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the other changes");
+        assert!(!on_top[waits], "it kept the model of its answer");
         drop(question);
+        timeout(Duration::from_secs(60), async {
+            while !on_top[waits] {
+                two.follow(&mut serves, &mut on_top);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("then it changes");
+    }
+
+    /// A node on the bottom model, about to get the top one ready, whose table says
+    /// that a model runs by another PC alone, which serves the whole bottom one.
+    /// Returns that PC too.
+    async fn kept_running_by_another(
+        rungs: &TwoRungs,
+        dial: Arc<Dial>,
+        timing: Timing,
+        peers: &Arc<Mutex<PeerTable>>,
+    ) -> (
+        PeerId,
+        tokio::task::JoinHandle<()>,
+        mpsc::UnboundedReceiver<Step>,
+        NodeHandle,
+        Multiaddr,
+    ) {
+        let (task, mut steps, node, addr) =
+            start_ladder_timed(rungs, dial, None, &[], timing, peers.clone()).await;
+        let held = switches_to(&mut steps, TINY).await;
+        let other = PeerId::random();
+        let theirs = Holdings {
+            model: TINY.into(),
+            tramos: held.tramos,
+            ..Default::default()
+        };
+        let mut table = peers.lock().unwrap();
+        hear(&mut table, other, Some(theirs));
+        table.forgets_me();
+        drop(table);
+        (other, task, steps, node, addr)
+    }
+
+    /// Waits until the node says it holds nothing of `model`: it changed to it.
+    async fn changes_to(steps: &mut mpsc::UnboundedReceiver<Step>, model: &str) {
+        let nothing = Holdings {
+            model: model.into(),
+            ..Default::default()
+        };
+        while next_slow(steps).await != Step::Announced(nothing.clone()) {}
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_model_that_stops_running_for_a_moment_does_not_rush_the_next() {
+        let rungs = two_rungs();
+        headers_on_disk(&rungs, 0);
+        rungs.servers[0].hold();
+        let _release = ReleasesOnDrop(&rungs.servers[0]);
+        let dial = dial_of(SHORT);
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let timing = Timing {
+            broken_wait: Duration::from_secs(5),
+            ..quick()
+        };
+        let (other, task, mut steps, ..) =
+            kept_running_by_another(&rungs, dial.clone(), timing, &peers).await;
+        dial.free.store(ROOMY, Ordering::Relaxed);
+        timeout(Duration::from_secs(60), async {
+            while rungs.servers[0].starts.try_recv().is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("it fetches the next model");
+        while steps.try_recv().is_ok() {}
+        hear(&mut peers.lock().unwrap(), other, Some(Holdings::default()));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!told_of(&mut steps, TOP), "it did not wait");
+        assert_eq!(rungs.current.load(Ordering::Relaxed), 1);
+        // Gone for good: it changes without it.
+        changes_to(&mut steps, TOP).await;
+        task.abort();
+    }
+
+    #[test]
+    fn no_file_is_fetched_for_a_model_not_accepted_yet() {
+        let file = crate::models::ModelFile {
+            name: "no-such-tokenizer.json",
+            url: "http://127.0.0.1:9/no-such-tokenizer.json",
+            size: 1,
+            sha256: "00",
+        };
+        // Its copy on this PC is still to be read, above the rung the person has.
+        let ceiling = Arc::new(Ceiling::new(1, 0b01));
+        let download = Download::new(true, Some((ceiling, 0)));
+        let cancel = AtomicBool::new(false);
+        let fetched = prepare::fetch_files(&[file], TOP, &download, &cancel, &Why::client());
+        let refused = fetched.expect_err("not before a yes").to_string();
+        assert!(refused.contains("accepted"), "{refused}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preparation_holds_what_it_just_chose() {
+        let rungs = two_rungs();
+        let (next, _done) = preparation_of_the_top(&rungs).await;
+        assert!(next.just_chose(Instant::now(), PATIENCE));
+        assert!(!next.just_chose(Instant::now() + PATIENCE, PATIENCE));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_broken_model_is_left_for_one_there_was_no_room_beside_it_for() {
+        let rungs = two_rungs();
+        let dial = dial_of(SHORT);
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let (other, task, mut steps, node, addr) =
+            kept_running_by_another(&rungs, dial.clone(), quick(), &peers).await;
+        dial.disk.store(1, Ordering::Relaxed);
+        dial.free.store(ROOMY, Ordering::Relaxed);
+        heard_from(&addr, node.peer_id(), |h| h.accepts == 0b10).await;
+        hear(&mut peers.lock().unwrap(), other, Some(Holdings::default()));
+        changes_to(&mut steps, TOP).await;
+        task.abort();
+    }
+
+    /// The model changed to never runs, and the one left stops running: the node goes
+    /// back to it from its disk, and does not accept the other for a while.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_whose_next_model_never_runs_is_undone() {
+        let rungs = two_rungs();
+        let dial = dial_of(SHORT);
+        let peers = Arc::new(Mutex::new(PeerTable::new()));
+        let (other, task, mut steps, node, addr) =
+            kept_running_by_another(&rungs, dial.clone(), quick(), &peers).await;
+        dial.free.store(ROOMY, Ordering::Relaxed);
+        moves_to(&mut steps, TOP).await;
+        rungs.servers[1].starts.try_iter().count();
+        hear(&mut peers.lock().unwrap(), other, Some(Holdings::default()));
+        moves_to(&mut steps, TINY).await;
+        assert_eq!(rungs.servers[1].starts.try_iter().count(), 0, "from disk");
+        heard_from(&addr, node.peer_id(), |h| h.accepts == 0b10).await;
         task.abort();
     }
 
@@ -7626,7 +8862,7 @@ mod tests {
             store: old.clone(),
         };
         let others = [other.clone(), old.clone()];
-        let stores = |leaving| evictable(&others, leaving);
+        let stores = |leaving| evictable(&others, leaving, [None, None]);
         let ptrs =
             |stores: Vec<Arc<PieceStore>>| stores.iter().map(Arc::as_ptr).collect::<Vec<_>>();
         assert_eq!(ptrs(stores(Some(&leaving))), [Arc::as_ptr(&other)]);
@@ -8336,7 +9572,8 @@ mod tests {
         assert_eq!(placement.cpu, 0..layout.layers);
         let config = ModelConfig::read(&path).unwrap();
         let old = Held::helper(ExpertBank::default(), config.hidden_size);
-        let held = build_held(&store, &layout, (&all, &placement), None, &old, None).unwrap();
+        let at = (&all, &placement);
+        let held = build_held(&store, &layout, at, None, &old, None, &mut |_| {}).unwrap();
         assert_eq!(held.trunk.len(), 1);
 
         let load = |spec: StageSpec| {
@@ -8448,14 +9685,8 @@ mod tests {
                     Duration::from_secs(1),
                     0,
                 ),
-                rival_window: RIVAL_WINDOW,
                 retry: Duration::from_secs(5),
-                disk_after: DISK_AFTER,
-                ladder: Waits::default(),
-                drain_patience: DRAIN_PATIENCE,
-                idle_before_move: memory::IDLE_BEFORE_MOVE,
-                idle_before_big_move: memory::IDLE_BEFORE_BIG_MOVE,
-                max_move_wait: memory::MAX_MOVE_WAIT,
+                ..Timing::default()
             },
             watch: Some(watch),
             ladder: None,
@@ -9381,7 +10612,7 @@ mod tests {
         n.worker
             .jobs
             .send(Job::Stage {
-                request,
+                request: Box::new(request),
                 reply,
                 own: false,
             })
@@ -9404,7 +10635,7 @@ mod tests {
         n.worker
             .jobs
             .send(Job::Stage {
-                request,
+                request: Box::new(request),
                 reply,
                 own: false,
             })
@@ -9446,7 +10677,7 @@ mod tests {
         n.worker
             .jobs
             .send(Job::Stage {
-                request,
+                request: Box::new(request),
                 reply,
                 own: false,
             })
@@ -9630,7 +10861,7 @@ mod tests {
         n.worker
             .jobs
             .send(Job::Stage {
-                request,
+                request: Box::new(request),
                 reply,
                 own: false,
             })
@@ -9771,7 +11002,7 @@ mod tests {
         n.worker
             .jobs
             .send(Job::Stage {
-                request,
+                request: Box::new(request),
                 reply,
                 own: false,
             })

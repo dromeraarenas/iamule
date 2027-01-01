@@ -19,7 +19,8 @@ use iamule_model::{
 };
 use iamule_net::{
     Activations, CACHE_LOST, ExpertRequest, ExpertResponse, Holdings, Ledger, MAX_GRID_ROWS,
-    NO_ROOM_MEMORY, NetEvent, NodeHandle, PeerId, StagePositions, StageRequest, StageResponse,
+    NO_ROOM_MEMORY, NetEvent, NodeHandle, PeerId, Scope, StagePositions, StageRequest,
+    StageResponse,
 };
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -1469,8 +1470,16 @@ impl ExpertCompute for RemoteExperts {
         };
         let asked: Vec<u32> = work.iter().map(|(expert, _)| *expert).collect();
         let model = &self.model;
-        let helpers = choose_helpers(&lock(&self.peers), &self.cooling, model, layer, &asked)
-            .map_err(|e| anyhow!(e))?;
+        let scope = self.node.scope();
+        let helpers = choose_helpers(
+            &lock(&self.peers),
+            &self.cooling,
+            scope,
+            model,
+            layer,
+            &asked,
+        )
+        .map_err(|e| anyhow!(e))?;
         let mut inputs = work
             .iter()
             .map(|(_, rows)| rows_to_activations(rows).map(Some))
@@ -1549,12 +1558,13 @@ const SLOW_HELPER: Duration = if cfg!(test) {
 };
 
 /// For each expert of `layer` in `experts`, the peer to ask for it: the
-/// closest by round trip among the peers that announce it for `model` (in a
+/// closest by round trip among the peers `scope` allows that announce it for `model` (in a
 /// helper or a trunk tramo), those `cooling` leaves out only when no other
 /// holds it. An expert nobody holds is a lost cache.
 fn choose_helpers(
     peers: &PeerTable,
     cooling: &Cooling,
+    scope: &Scope,
     model: &str,
     layer: u32,
     experts: &[u32],
@@ -1563,6 +1573,7 @@ fn choose_helpers(
     // always the same way.
     let mut holders: Vec<(bool, Duration, PeerId, &Holdings)> = peers
         .peers()
+        .filter(|(peer, _)| scope.allows(peer))
         .filter_map(|(peer, entry)| match &entry.holdings {
             Some(Some(holdings)) if holdings.model == model => Some((
                 cooling.contains(peer),
@@ -1765,7 +1776,7 @@ pub(crate) fn current(shared: &Shared) -> Arc<Held> {
 
 pub(crate) enum Job {
     Stage {
-        request: StageRequest,
+        request: Box<StageRequest>,
         reply: oneshot::Sender<StageResponse>,
         /// From this node's own coordinator: part of a question already let in.
         own: bool,
@@ -1986,22 +1997,8 @@ pub(crate) async fn run_node_with_jobs(
 ) {
     let held = Arc::new(held);
     let shared: Shared = Arc::new(RwLock::new(held.clone()));
-    // The experts of each call are asked for the model of the layers it runs.
-    let remote: RemoteFor = {
-        let (node, peers) = (node.clone(), peers.clone());
-        let rt = tokio::runtime::Handle::current();
-        // Kept across models: a helper that misbehaves does so for any.
-        let cooling = Cooling::default();
-        Box::new(move |model| {
-            Arc::new(RemoteExperts {
-                node: node.clone(),
-                peers: peers.clone(),
-                rt: rt.clone(),
-                model,
-                cooling: cooling.clone(),
-            })
-        })
-    };
+    let me = node.peer_id();
+    let remote = remote_experts(node.clone(), peers.clone());
     let experts = ExpertLane::new(shared.clone(), rtt.clone(), lock(&peers).drain());
     // What each peer has waiting of the stage work: the work loop serves it
     // one peer at a time (`Fair`).
@@ -2036,6 +2033,8 @@ pub(crate) async fn run_node_with_jobs(
         counters,
     ));
     // Gone with this function, whether it returns or is dropped.
+    let _ready = matches!(measure, Measure::Auto(_))
+        .then(|| AbortOnDrop(tokio::spawn(coordinator.clone().stay_ready())));
     let _measuring = AbortOnDrop(match measure {
         Measure::Fixed(meter) => {
             tokio::spawn(watch_memory(meter, jobs.clone(), memory::SAMPLE_EVERY))
@@ -2087,7 +2086,10 @@ pub(crate) async fn run_node_with_jobs(
                 request,
                 reply,
             } => match stage_backlog.enter(peer, request_bytes(&request)) {
-                Ok(ticket) => stage_job(peer, request, holding(ticket, reply)),
+                Ok(ticket) => match stage_job(me, peer, request, holding(ticket, reply)) {
+                    Some(job) => job,
+                    None => continue,
+                },
                 Err(why) => {
                     let _ = reply.send(Err(why));
                     continue;
@@ -2132,8 +2134,25 @@ fn counts_coordinating(fixed: bool, held: &Held) -> bool {
     !(fixed && held.gpu_parts().contains(&true))
 }
 
-/// What computes the experts a trunk lacks, for the layers of a model.
-type RemoteFor = Box<dyn Fn(Arc<str>) -> Arc<dyn ExpertCompute + Send + Sync> + Send>;
+/// What computes the experts a trunk lacks, for one call: for the model of the
+/// layers it runs, among the peers its scope allows.
+type RemoteFor = Box<dyn Fn(Arc<str>, &Scope) -> Arc<dyn ExpertCompute + Send + Sync> + Send>;
+
+/// The experts of each call asked of the peers in `peers` through `node`.
+fn remote_experts(node: NodeHandle, peers: Arc<Mutex<PeerTable>>) -> RemoteFor {
+    let rt = tokio::runtime::Handle::current();
+    // Kept across calls and models: a helper that misbehaves does so for any.
+    let cooling = Cooling::default();
+    Box::new(move |model, scope: &Scope| {
+        Arc::new(RemoteExperts {
+            node: node.within(scope),
+            peers: peers.clone(),
+            rt: rt.clone(),
+            model,
+            cooling: cooling.clone(),
+        })
+    })
+}
 
 /// The bytes of hidden states `states` carries, as they wait in memory.
 fn activation_bytes(states: &Activations) -> u64 {
@@ -2173,21 +2192,27 @@ fn holding<T: Send + 'static>(ticket: Ticket, mut reply: oneshot::Sender<T>) -> 
 }
 
 /// The job of a stage call `peer` sent. The quota and the caches go to that
-/// peer, the one that really sent it: an `asker` it writes itself is not to be
-/// trusted (a fresh one per call would dodge its quota, another PC's would spend
-/// or drop that PC's). A coordinator's calls for several PCs share its quota;
-/// their random session ids keep their caches apart.
+/// peer, the one that really sent it: a call does not say whose question it is.
+/// A coordinator's calls for several PCs share its quota; their random session
+/// ids keep their caches apart.
+/// `me`, this node, runs nothing of a question whose scope leaves it out: `None`,
+/// the call refused.
 fn stage_job(
+    me: PeerId,
     peer: PeerId,
     mut request: StageRequest,
     reply: oneshot::Sender<StageResponse>,
-) -> Job {
+) -> Option<Job> {
+    if !request.scope.allows(&me) {
+        let _ = reply.send(Err("this PC is not one the question may reach".into()));
+        return None;
+    }
     request.asker = peer;
-    Job::Stage {
-        request,
+    Some(Job::Stage {
+        request: Box::new(request),
         reply,
         own: false,
-    }
+    })
 }
 
 /// The node's work loop: runs the stage calls one at a time, and keeps the caches
@@ -2210,7 +2235,6 @@ async fn work(
     let mut cache_memory: Option<u64> = None;
     let mut status_due = Instant::now();
     sessions.set_on_gpu(held.gpu_parts());
-    let mut remote = remote_for(held.model.clone());
     let drain = lock(&peers).drain();
     // Stage calls waiting, served one peer at a time; other jobs keep their place.
     let mut waiting = Fair::default();
@@ -2283,9 +2307,6 @@ async fn work(
                 sessions.set_on_gpu(new.gpu_parts());
                 if had_gpu_memory && sessions.gpu_memory.is_none() {
                     status_due = publish_caches(&sessions, cache_memory, &peers);
-                }
-                if new.model != held.model {
-                    remote = remote_for(new.model.clone());
                 }
                 *shared.write().unwrap_or_else(PoisonError::into_inner) = new.clone();
                 held = new;
@@ -2376,7 +2397,8 @@ async fn work(
                     reply_later(&rtt, reply, Err(refused));
                     continue;
                 }
-                match compute(&held, &remote, &mut sessions, request, cache_memory).await {
+                let remote = remote_for(held.model.clone(), &request.scope);
+                match compute(&held, &remote, &mut sessions, *request, cache_memory).await {
                     Ran::Done(result) => {
                         drain.after(key, sessions.in_turn(key));
                         reply_later(&rtt, reply, result.map_err(|e| outward(&e)));
@@ -2422,6 +2444,7 @@ async fn work(
                 }
                 let result = if made {
                     let request = *p.request;
+                    let remote = remote_for(held.model.clone(), &request.scope);
                     let ran = compute(&held, &remote, &mut sessions, request, cache_memory).await;
                     // Still short, it is refused: a call waits only once.
                     ran.result().map_err(|e| outward(&e))
@@ -3222,7 +3245,7 @@ pub(crate) mod tests {
         worker
             .jobs
             .send(Job::Stage {
-                request,
+                request: Box::new(request),
                 reply,
                 own,
             })
@@ -3404,12 +3427,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_stage_call_whose_scope_leaves_the_node_out_is_refused() {
+        let [me, sender, other] = [(); 3].map(|_| PeerId::random());
+        let mut request = call(0..1, 7, 0, 1);
+        request.scope = Scope::only([sender, other]);
+        let (reply, mut answer) = oneshot::channel();
+        assert!(stage_job(me, sender, request.clone(), reply).is_none());
+        let said = answer.try_recv().unwrap().unwrap_err();
+        assert!(said.contains("may reach"), "{said}");
+        request.scope = Scope::only([sender, me]);
+        let (reply, _answer) = oneshot::channel();
+        assert!(stage_job(me, sender, request, reply).is_some());
+    }
+
+    #[test]
+    fn an_excluded_pc_computes_nothing() {
+        let [me, sender, other] = [(); 3].map(|_| PeerId::random());
+        let mut request = call(0..1, 7, 0, 1);
+        request.scope = Scope::except([me]);
+        let (reply, mut answer) = oneshot::channel();
+        assert!(stage_job(me, sender, request.clone(), reply).is_none());
+        assert!(answer.try_recv().unwrap().is_err());
+        request.scope = Scope::except([other]);
+        let (reply, _answer) = oneshot::channel();
+        assert!(stage_job(me, sender, request, reply).is_some());
+        // Nor is it chosen to help with experts.
+        let mut table = PeerTable::new();
+        for peer in [sender, other] {
+            announce(&mut table, peer, TINY, vec![tramo(0..4, false, 0..8)]);
+        }
+        let scope = Scope::except([other]);
+        let chosen = choose_helpers(&table, &Cooling::default(), &scope, TINY, 0, &[1, 2]);
+        assert_eq!(chosen, Ok(vec![sender, sender]));
+    }
+
+    #[test]
     fn a_stage_call_is_charged_to_the_peer_that_sent_it() {
         let (sender, claimed) = (PeerId::random(), PeerId::random());
         let mut request = call(0..1, 7, 0, 1);
         request.asker = claimed;
         let (reply, _answer) = oneshot::channel();
-        let Job::Stage { request, .. } = stage_job(sender, request, reply) else {
+        let me = PeerId::random();
+        let Some(Job::Stage { request, .. }) = stage_job(me, sender, request, reply) else {
             panic!("a stage call is a stage job");
         };
         assert_eq!(request.asker, sender);
@@ -3518,6 +3577,11 @@ pub(crate) mod tests {
 
         /// Serving `held`, asking `remote` for the experts it lacks.
         fn with_remote(held: Held, remote: Arc<dyn ExpertCompute + Send + Sync>) -> Self {
+            Self::with_remote_for(held, Box::new(move |_, _: &Scope| remote.clone()))
+        }
+
+        /// Serving `held`, getting what computes each call's experts from `remote_for`.
+        fn with_remote_for(held: Held, remote_for: RemoteFor) -> Self {
             let held = Arc::new(held.of(TINY));
             let shared: Shared = Arc::new(RwLock::new(held.clone()));
             let (jobs, queue) = mpsc::unbounded_channel();
@@ -3525,7 +3589,7 @@ pub(crate) mod tests {
             tokio::spawn(work(
                 held,
                 shared.clone(),
-                Box::new(move |_| remote.clone()),
+                remote_for,
                 queue,
                 Arc::new(AtomicU64::new(0)),
                 peers.clone(),
@@ -3548,7 +3612,7 @@ pub(crate) mod tests {
             let own = false;
             self.jobs
                 .send(Job::Stage {
-                    request,
+                    request: Box::new(request),
                     reply,
                     own,
                 })
@@ -3724,7 +3788,7 @@ pub(crate) mod tests {
             worker
                 .jobs
                 .send(Job::Stage {
-                    request,
+                    request: Box::new(request),
                     reply,
                     own,
                 })
@@ -3766,7 +3830,7 @@ pub(crate) mod tests {
         worker
             .jobs
             .send(Job::Stage {
-                request,
+                request: Box::new(request),
                 reply,
                 own,
             })
@@ -5979,7 +6043,7 @@ pub(crate) mod tests {
 
         let cooling = Cooling::default();
         let choose = |table: &PeerTable, layer, experts: &[u32]| {
-            choose_helpers(table, &cooling, m, layer, experts)
+            choose_helpers(table, &cooling, &Scope::Everyone, m, layer, experts)
         };
         assert_eq!(choose(&table, 3, &[70, 10, 97]), Ok(vec![near, far, far]));
         // `near` holds its experts for layers 0..24 only.
@@ -6119,6 +6183,7 @@ pub(crate) mod tests {
             until: 0,
             hidden,
             positions: StagePositions::Run(offset),
+            scope: Scope::Everyone,
         }
     }
 
@@ -6481,6 +6546,102 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_call_asks_no_helper_outside_the_list() {
+        let alone = Arc::new(tokio::sync::Barrier::new(1));
+        let (a, a_addr) = fake_helper(echo, alone.clone()).await;
+        let (b, b_addr) = fake_helper(echo, alone).await;
+        let remote = remote_over(&[
+            (a, a_addr, tramo(0..2, false, 0..1)),
+            (b, b_addr, tramo(0..2, false, 1..3)),
+        ])
+        .await;
+        let of_call = remote_experts(remote.node.clone(), remote.peers.clone());
+        let work = || vec![(0, rows(1, 8, 1)), (1, rows(1, 8, 2))];
+        let closed = of_call(TINY.into(), &Scope::only([a]));
+        let err = tokio::task::spawn_blocking(move || closed.compute(1, work()))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("no peer holds expert 1"), "{err}");
+        let open = of_call(TINY.into(), &Scope::Everyone);
+        tokio::task::spawn_blocking(move || open.compute(1, work()))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_calls_at_once_keep_their_own_scope() {
+        fn doubled(mut request: ExpertRequest) -> ExpertResponse {
+            for (_, rows) in &mut request.work {
+                rows.data.iter_mut().for_each(|x| *x *= 2.0);
+            }
+            Ok(request.work)
+        }
+        // Each answers only once both have been asked.
+        let both = Arc::new(tokio::sync::Barrier::new(2));
+        let (a, a_addr) = fake_helper(echo, both.clone()).await;
+        let (b, b_addr) = fake_helper(doubled, both).await;
+        let remote = remote_over(&[
+            (a, a_addr, tramo(0..2, false, 0..1)),
+            (b, b_addr, tramo(0..2, false, 0..1)),
+        ])
+        .await;
+        let of_call = remote_experts(remote.node.clone(), remote.peers.clone());
+        let sent = rows(1, 8, 1);
+        let only = |peer: PeerId| {
+            let remote = of_call(TINY.into(), &Scope::only([peer]));
+            let sent = sent.clone();
+            tokio::task::spawn_blocking(move || remote.compute(1, vec![(0, sent)]))
+        };
+        let (first, second) = timeout(Duration::from_secs(15), async {
+            tokio::join!(only(a), only(b))
+        })
+        .await
+        .expect("each call asked its own helper");
+        let want = flat(&sent);
+        let twice: Vec<f32> = want.iter().map(|x| x * 2.0).collect();
+        assert_eq!(flat(&first.unwrap().unwrap()[0]), want);
+        assert_eq!(flat(&second.unwrap().unwrap()[0]), twice);
+    }
+
+    /// A call parked until the planner made room is run with its own scope.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relieved_call_keeps_its_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tiny_file(&dir);
+        let held = Held::trunk(stage(&path, 0..1, 0..TINY_EXPERTS, false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let none: Arc<dyn ExpertCompute + Send + Sync> = Arc::new(NoExperts);
+        let remote_for: RemoteFor = Box::new(move |_, scope: &Scope| {
+            lock(&record).push(scope.clone());
+            none.clone()
+        });
+        let worker = Worker::with_remote_for(held, remote_for);
+        let (planner, mut asked) = mpsc::unbounded_channel();
+        worker.jobs.send(Job::Relief(planner)).unwrap();
+        worker.jobs.send(Job::PretendShort(pretended())).unwrap();
+        let scope = Scope::only([PeerId::random()]);
+        let mut request = request_for(0..1, 1, 0, hidden(2, 1));
+        request.until = 64;
+        request.scope = scope.clone();
+        let (reply, answer) = oneshot::channel();
+        worker
+            .jobs
+            .send(Job::Stage {
+                request: Box::new(request),
+                reply,
+                own: false,
+            })
+            .unwrap();
+        let need = asked.recv().await.unwrap();
+        worker.jobs.send(Job::Relieved(need.ask, true)).unwrap();
+        answer.await.unwrap().unwrap();
+        assert_eq!(*lock(&seen), [scope.clone(), scope]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_helper_answering_other_experts_counts_as_lost() {
         fn reversed(request: ExpertRequest) -> ExpertResponse {
             Ok(request.work.into_iter().rev().collect())
@@ -6810,6 +6971,7 @@ pub(crate) mod tests {
             dense_layers: 1,
             coordinator: 0,
             tail: None,
+            scope: Scope::Everyone,
         };
         let chain = finder.find(&std::collections::HashSet::new()).unwrap();
         assert_eq!(chain.len(), 1);
@@ -6896,6 +7058,7 @@ pub(crate) mod tests {
                 dense_layers: 0,
                 coordinator: 0,
                 tail: None,
+                scope: Scope::Everyone,
             };
             let chain = finder.find(&std::collections::HashSet::new()).unwrap();
             assert_eq!(
@@ -7537,6 +7700,7 @@ pub(crate) mod tests {
             dense_layers: 0,
             coordinator: 0,
             tail: None,
+            scope: Scope::Everyone,
         };
         let mut c = tiny_conversation(&path, &a, &[&a, &b], Some(finder)).await;
         let prompt1 = [2u32, 6, 1, 8, 3];
@@ -7863,6 +8027,7 @@ pub(crate) mod tests {
             dense_layers: 0,
             coordinator: 0,
             tail: None,
+            scope: Scope::Everyone,
         };
         let mut c = tiny_conversation(&path, &a, &[&a, &b], Some(finder)).await;
         let prompt1 = long_prompt(1300);

@@ -13,12 +13,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use iamule_control::STARTING_OVER;
+use iamule_control::{READING_CONVERSATION, STARTING_OVER};
 use iamule_model::{
     CHUNK, GreedyLm, HiddenDraft, LOOKUP_MAX, MediaRows, MtpDraft, Stage, computing_on,
 };
 use iamule_net::{
-    Activations, Ledger, NodeHandle, PeerId, StageFailed, StagePositions, StageRequest,
+    Activations, Ledger, NodeHandle, PeerId, Scope, StageFailed, StagePositions, StageRequest,
     is_cache_lost, is_no_room_memory, is_no_room_quota, node_said,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -35,7 +35,9 @@ use crate::node::{Job, check_activations, lock, to_activations, to_stage_positio
 use crate::outward::INTERNAL;
 use crate::whole::WholeLocal;
 
-/// A call is given up after the chain has been rebuilt this many times for it.
+/// A question starts over at most this many times, however many calls it takes,
+/// because its chain broke or a node lost what it had read. A call is also given up
+/// after this many rebuilds for lack of room, counted apart.
 pub const MAX_REBUILDS: usize = 3;
 /// Pause before the n-th rebuild of a call (times n squared): a node that just
 /// left is still listed for a moment, and choosing at once would pick it again.
@@ -163,14 +165,19 @@ fn worth_rebuilding(e: &anyhow::Error) -> Option<Recomputed> {
     })
 }
 
-/// Hears the notes of a turn that reads its conversation again, as
-/// [`STARTING_OVER`] begins them.
+/// Hears the notes of a turn that reads its conversation: again, as
+/// [`STARTING_OVER`] begins them, or a long stretch of it, as
+/// [`READING_CONVERSATION`] does.
 #[derive(Clone)]
 pub(crate) struct Restarts(Arc<dyn Fn(String) + Send + Sync>);
 
 impl Restarts {
     pub(crate) fn new(tell: impl Fn(String) + Send + Sync + 'static) -> Self {
         Self(Arc::new(tell))
+    }
+
+    pub(crate) fn tell(&self, note: impl Into<String>) {
+        (self.0)(note.into());
     }
 }
 
@@ -209,8 +216,10 @@ pub struct TurnState {
     answered: HashSet<usize>,
     /// Hears once that every hop has: the nodes took the turn.
     taken: Option<oneshot::Sender<()>>,
-    /// Hears that the turn reads the conversation again.
+    /// Hears that the turn reads the conversation, again or a long stretch of it.
     restarts: Option<Restarts>,
+    /// The last percent of a long read told to `restarts`.
+    read_told: Option<usize>,
     /// The calls made now repeat earlier ones on a rebuilt chain.
     repeating: bool,
     /// No llama.cpp session fit the GPU for this turn: its calls go on the chain, without
@@ -247,13 +256,30 @@ impl TurnState {
         };
     }
 
-    /// `restarts` hears each time the turn reads the conversation again;
-    /// `None` lets go of whoever did.
+    /// `restarts` hears each time the turn reads the conversation again, and how
+    /// far a long read of it is; `None` lets go of whoever did.
     pub(crate) fn tell_restarts(&mut self, restarts: Option<Restarts>) {
         self.restarts = restarts;
     }
 
-    /// The chain broke and is chosen again, for the `attempt`th time in a call.
+    /// A call has read `done` of the `total` positions it brings. Only a call that
+    /// goes in several chunks is told, once per percent; a replay is not, as the
+    /// note that the turn started over stands for it.
+    fn reading(&mut self, done: usize, total: usize) {
+        if total <= CHUNK || done >= total || self.repeating {
+            return;
+        }
+        let percent = done * 100 / total;
+        if self.read_told == Some(percent) {
+            return;
+        }
+        self.read_told = Some(percent);
+        if let Some(Restarts(tell)) = &self.restarts {
+            tell(format!("{READING_CONVERSATION} ({percent}%)"));
+        }
+    }
+
+    /// The chain broke and is chosen again, for the `attempt`th time in a question.
     fn restarted(&self, attempt: usize) {
         if let Some(Restarts(tell)) = &self.restarts {
             tell(format!("{STARTING_OVER} ({attempt} of {MAX_REBUILDS})"));
@@ -354,7 +380,7 @@ impl TurnState {
 
     /// A chain chosen again, without the nodes that had no room for the turn;
     /// its first call to each hop announces the turn again. `attempt` counts
-    /// from 1 the rebuilds made for the call in hand. If only those nodes
+    /// from 1, as in [`Rebuild::rebuild`]. If only those nodes
     /// could make a chain, a turn under way asks them for less
     /// ([`TurnState::ask_less`]); else it does not fit: [`NoRoom::Memory`].
     pub async fn rechoose(
@@ -447,6 +473,24 @@ impl Stages {
         }
     }
 
+    /// The same calls, reaching only what `scope` allows too.
+    pub(crate) fn within(&self, scope: &Scope) -> Self {
+        Self {
+            node: self.node.within(scope),
+            ..self.clone()
+        }
+    }
+
+    /// The node they go out from.
+    pub(crate) fn peer_id(&self) -> PeerId {
+        self.node.peer_id()
+    }
+
+    /// The PCs these calls may reach.
+    pub(crate) fn scope(&self) -> &Scope {
+        self.node.scope()
+    }
+
     /// What the node these calls go out from and each peer have done for each other.
     pub(crate) fn ledger(&self) -> &Ledger {
         self.node.ledger()
@@ -473,11 +517,7 @@ impl Stages {
         let own = self.own.as_ref().filter(|_| peer == self.node.peer_id());
         let Some(own) = own else {
             // Another node learns who calls it, never whose question it is:
-            // only this node's own work loop charges the quota by `asker`.
-            let request = StageRequest {
-                asker: self.node.peer_id(),
-                ..request
-            };
+            // `asker` is not sent.
             let cols = cols.and_then(|cols| u32::try_from(cols).ok());
             return self.node.forward_expecting(peer, request, cols).await;
         };
@@ -487,9 +527,14 @@ impl Stages {
                 said: "the node stopped".into(),
             })
         };
+        // The work loop takes it without the handle: it carries the scope from here.
+        let request = StageRequest {
+            scope: self.node.scope().narrowed(&request.scope),
+            ..request
+        };
         let (reply, response) = oneshot::channel();
         let job = Job::Stage {
-            request,
+            request: Box::new(request),
             reply,
             own: true,
         };
@@ -665,6 +710,7 @@ impl RemoteTarget {
             until: 0,
             hidden: Activations::default(),
             positions: StagePositions::Run(0),
+            scope: self.stages.scope().clone(),
         };
         let stages = self.stages.clone();
         runtime.spawn(async move {
@@ -769,8 +815,11 @@ impl RemoteTarget {
         let seat = self.whole.seat.as_mut().expect("fit left a session");
         let before = &self.whole.history[..offset];
         let sent = Instant::now();
+        let turn = &mut self.turn;
         let predicted = computing_on(self.ends.device(), || {
-            seat.argmax_after(before, tokens, offset)
+            seat.argmax_after(before, tokens, offset, &mut |done, total| {
+                turn.reading(done, total)
+            })
         })?;
         let took = sent.elapsed();
         for hop in 0..self.chain.len() {
@@ -817,6 +866,7 @@ impl RemoteTarget {
             until: self.turn.until_for(h, end),
             hidden,
             positions: to_stage_positions(self.media.positions().of(rows)),
+            scope: self.stages.scope().clone(),
         }
     }
 
@@ -836,6 +886,7 @@ impl RemoteTarget {
                 (h < last).then(|| self.ends.config().width_entering(end))
             })
             .collect();
+        self.turn.reading(0, tokens.len());
         for wave in waves(chunks.len(), self.chain.len()) {
             for &(h, c) in &wave {
                 if h == 0 {
@@ -912,6 +963,7 @@ impl RemoteTarget {
                     hidden[c] = Some(answer);
                     continue;
                 }
+                self.turn.reading(c * CHUNK + chunks[c].len(), tokens.len());
                 // A call repeated after a rebuild gives the states the draft took in already.
                 let draft = self.mtp.as_ref().filter(|_| !self.turn.repeating);
                 // Only the last chunk's predictions are wanted (see `GreedyLm`).
@@ -975,14 +1027,15 @@ pub(crate) fn audit_of(
     cooling: Cooling,
 ) -> Option<Audit> {
     let ledger = stages.ledger().clone();
-    let (model, peers) = (&finder.model, &finder.peers);
-    Audit::maybe_new(chain, model, peers, cooling, new_session(), ledger)
+    let (model, peers, scope) = (&finder.model, &finder.peers, &finder.scope);
+    Audit::maybe_new(chain, model, peers, scope, cooling, new_session(), ledger)
 }
 
 /// A target that can be put together again after it broke.
 pub trait Rebuild: GreedyLm {
-    /// Makes the target usable again, with nothing cached. `attempt` counts
-    /// from 1 the rebuilds made for the call in hand; `why` says what broke.
+    /// Makes the target usable again, with nothing cached. `why` says what broke,
+    /// and `attempt` counts from 1: the restarts of the question for a broken chain
+    /// or a lost cache, the rebuilds of the call in hand for anything else.
     fn rebuild(&mut self, attempt: usize, why: Recomputed) -> impl Future<Output = Result<()>>;
 
     /// The turn about to start reaches `until` positions; the first call to
@@ -1057,6 +1110,8 @@ pub struct Replaying<T> {
     pub rebuilds: usize,
     /// Why the last rebuild was made.
     pub cause: Option<Recomputed>,
+    /// Times the question in hand started over ([`MAX_REBUILDS`]).
+    restarts: usize,
     /// The lowest offset the target's caches can go back to; 0 if any.
     floor: usize,
 }
@@ -1068,8 +1123,14 @@ impl<T> Replaying<T> {
             calls: Vec::new(),
             rebuilds: 0,
             cause: None,
+            restarts: 0,
             floor: 0,
         }
+    }
+
+    /// A new question: it has its own count of restarts.
+    pub fn new_question(&mut self) {
+        self.restarts = 0;
     }
 
     /// The lowest offset a call can start at without the target refusing it,
@@ -1113,7 +1174,7 @@ impl<T: Rebuild> Replaying<T> {
 impl<T: Rebuild> GreedyLm for Replaying<T> {
     async fn argmax(&mut self, tokens: &[u32], offset: usize) -> Result<Vec<u32>> {
         let mut result = self.inner.argmax(tokens, offset).await;
-        let mut attempt = 0;
+        let mut for_room = 0;
         loop {
             match result {
                 Ok(predicted) => {
@@ -1129,10 +1190,27 @@ impl<T: Rebuild> GreedyLm for Replaying<T> {
                     return Ok(predicted);
                 }
                 Err(e) => {
-                    let Some(why) = worth_rebuilding(&e).filter(|_| attempt < MAX_REBUILDS) else {
+                    let Some(why) = worth_rebuilding(&e) else {
                         return Err(e);
                     };
-                    attempt += 1;
+                    let starts_over = matches!(why, Recomputed::ChainBroke | Recomputed::CacheLost);
+                    let made = if starts_over {
+                        &mut self.restarts
+                    } else {
+                        &mut for_room
+                    };
+                    if *made == MAX_REBUILDS {
+                        return Err(if starts_over {
+                            e.context(format!(
+                                "the answer started over {MAX_REBUILDS} times and was given up: \
+                                 ask again"
+                            ))
+                        } else {
+                            e
+                        });
+                    }
+                    *made += 1;
+                    let attempt = *made;
                     self.rebuilds += 1;
                     self.cause = Some(why);
                     warn!("{e:#}; choosing the nodes again ({attempt} of {MAX_REBUILDS})");
@@ -1155,10 +1233,28 @@ impl<T: Rebuild> GreedyLm for Replaying<T> {
 mod tests {
     use super::*;
     use crate::bench::loopback;
-    use crate::node::tests::{TINY, stage};
+    use crate::node::tests::{TINY, hidden, request_for, stage};
     use iamule_model::testing::{TINY_LAYERS, TINY_VOCAB, tiny_qwen35_mrope_gguf};
     use iamule_model::{EncodedImage, media_ids};
     use iamule_net::StagePositions;
+
+    /// The work loop takes the calls of its own node without the handle that
+    /// would write the scope into them.
+    #[tokio::test]
+    async fn a_call_to_the_own_node_carries_the_scope_too() {
+        let (node, _events) = iamule_net::spawn(loopback(vec![])).unwrap();
+        let me = node.peer_id();
+        let (jobs, mut queue) = mpsc::unbounded_channel();
+        let scope = Scope::only([me]);
+        let stages = super::Stages::of_node(node, &jobs).within(&scope);
+        let call = request_for(0..1, 1, 0, hidden(1, 1));
+        tokio::spawn(async move { stages.forward(me, call, None).await });
+        let Some(Job::Stage { request, own, .. }) = queue.recv().await else {
+            panic!("the call never reached the work loop");
+        };
+        assert!(own);
+        assert_eq!(request.scope, scope);
+    }
 
     #[test]
     fn a_chain_is_whole_only_as_one_run_of_every_layer() {
@@ -1294,6 +1390,24 @@ mod tests {
             (offset, rows, positions),
             (700, 1, StagePositions::Run(440))
         );
+    }
+
+    /// A call read in several chunks says how far it is, in order; one that fits
+    /// a chunk says nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_long_read_says_how_far_it_is() {
+        let (mut target, _calls, _jobs) = tiny_target();
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let notes = heard.clone();
+        let restarts = Restarts::new(move |note| lock(&notes).push(note));
+        target.turn.tell_restarts(Some(restarts));
+        let tokens: Vec<u32> = (0..1100).map(|i| i % TINY_VOCAB as u32).collect();
+
+        target.argmax(&tokens[..CHUNK], 0).await.unwrap();
+        assert!(lock(&heard).is_empty());
+        target.argmax(&tokens, 0).await.unwrap();
+        let said = [0, 46, 93].map(|p| format!("{READING_CONVERSATION} ({p}%)"));
+        assert_eq!(*lock(&heard), said);
     }
 
     /// What a hop answers reaches the head only as the hidden states sent for:
@@ -1607,6 +1721,33 @@ mod tests {
     }
 
     #[test]
+    fn a_question_starts_over_only_so_many_times() {
+        // Once in the first call, then three times in the second one.
+        let mut target = Replaying::new(Flaky::new(target_rule, &[1, 3, 5, 7]));
+        block_on(target.argmax(PROMPT, 0)).unwrap();
+        let err = block_on(target.argmax(&[4], PROMPT.len())).unwrap_err();
+        assert!(err.is::<Broken>(), "{err:#}");
+        assert_eq!(target.rebuilds, MAX_REBUILDS);
+        assert_eq!(target.inner.calls, 7);
+    }
+
+    #[test]
+    fn the_next_question_has_its_own_count() {
+        let mut target = Replaying::new(Flaky::new(target_rule, &[1, 2, 3, 5]));
+        block_on(target.argmax(PROMPT, 0)).unwrap();
+        target.new_question();
+        block_on(target.argmax(&[4], PROMPT.len())).unwrap();
+        assert_eq!(target.rebuilds, 4);
+    }
+
+    #[test]
+    fn running_out_of_restarts_says_so() {
+        let mut target = Replaying::new(Flaky::new(target_rule, &[1, 2, 3, 4]));
+        let err = block_on(target.argmax(PROMPT, 0)).unwrap_err();
+        assert!(err.to_string().contains("started over 3 times"), "{err:#}");
+    }
+
+    #[test]
     fn an_error_of_this_machine_is_not_retried() {
         struct Local;
         impl GreedyLm for Local {
@@ -1686,6 +1827,7 @@ mod tests {
             until: 0,
             hidden: Default::default(),
             positions: StagePositions::Run(0),
+            scope: Scope::Everyone,
         };
         let stages: super::Stages = caller.clone().into();
         let _ = stages.forward(other.peer_id(), request, None).await;

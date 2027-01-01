@@ -1,6 +1,6 @@
 //! What a node holds, and how it tells its peers.
 //!
-//! Holdings travel over `/iamule/holdings/0.11.0`, a request/response protocol:
+//! Holdings travel over `/iamule/holdings/0.13.1`, a request/response protocol:
 //! the request is a `u64` little-endian sequence number followed by the UTF-8
 //! text of [`Holdings::encode`] (empty when the node holds nothing), the
 //! response is an empty acknowledgement. The sequence number grows with every
@@ -35,10 +35,18 @@
 //! under no model (`:r37`).
 //!
 //! A `w31` says which rungs it would serve if its owner said yes, when they are more
-//! than the `a` ones. It goes only over [`HOLDINGS_WOULD_PROTOCOL`]: a 0.12.x node
-//! takes a part it does not know for garbage and drops the whole announcement.
+//! than the `a` ones.
 //!
 //! A `v1` says the node reads images, for the model it serves.
+//!
+//! A node that fetches the next model of the ladder while it serves its own says so
+//! with `p2` (the rung it prepares) and, after it, the tramos it will hold of it,
+//! each written as above after an `N` while they are fetched (`Nt0..18x0..0;Nd18..20`)
+//! and after an `n` once they are all on its disk. None of them is served.
+//!
+//! A part starting with a letter the reader does not know is skipped, so that marks
+//! can be added without breaking the network; a known one badly written makes the
+//! whole announcement garbage.
 //!
 //! A capital letter marks a tramo the node is still downloading or loading. It
 //! serves none of it yet; saying so lets nodes that choose at the same time
@@ -51,10 +59,7 @@ use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::StreamProtocol;
 use libp2p::request_response;
 
-pub const HOLDINGS_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/holdings/0.11.0");
-/// [`HOLDINGS_PROTOCOL`] with [`Holdings::would`]. Nodes offer both, and talk this one
-/// between those that know it.
-pub const HOLDINGS_WOULD_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/holdings/0.13.0");
+pub const HOLDINGS_PROTOCOL: StreamProtocol = StreamProtocol::new("/iamule/holdings/0.13.1");
 
 /// Holdings are a short line of text; anything bigger is garbage.
 const MAX_HOLDINGS_BYTES: usize = 64 * 1024;
@@ -62,8 +67,8 @@ const SEQ_BYTES: usize = 8;
 /// Disk tramos a node runs at most: one right before its trunk, one right after, and
 /// one detached from it.
 pub const MAX_DISK_TRAMOS: usize = 3;
-/// Served and taken tramos a node announces at most: a reader expands each one into
-/// its layers and experts.
+/// Served, taken and next tramos a node announces at most: a reader expands each one
+/// into its layers and experts.
 const MAX_TRAMOS: usize = 256;
 /// Bytes a model name heard from a node has at most.
 const MAX_NAME_BYTES: usize = 200;
@@ -83,6 +88,18 @@ pub struct Tramo {
     pub layers: Range<u32>,
     pub trunk: bool,
     pub experts: Range<u32>,
+}
+
+/// What a node is to hold of the model it serves next, fetched while it serves the
+/// one of its [`Holdings`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Next {
+    /// The rung of the model ladder.
+    pub rung: u8,
+    pub tramos: Vec<Tramo>,
+    pub disk: Vec<Range<u32>>,
+    /// Whether everything of them is on its disk.
+    pub ready: bool,
 }
 
 /// Everything a node holds of one model.
@@ -123,9 +140,16 @@ pub struct Holdings {
     pub would: u8,
     /// Whether it reads images, for the model it serves (`v1`).
     pub vision: bool,
+    /// What it prepares to serve next, if it is changing models.
+    pub next: Option<Next>,
 }
 
 impl Holdings {
+    /// Whether it serves some tramo, in RAM or on disk.
+    pub fn serves(&self) -> bool {
+        !self.tramos.is_empty() || !self.disk.is_empty()
+    }
+
     /// What the node holds or is about to: `tramos` and `taking` together, as
     /// holdings that serve all of it. For nodes deciding what to take.
     pub fn with_taking(&self) -> Holdings {
@@ -144,6 +168,7 @@ impl Holdings {
             accepts: self.accepts,
             would: self.would,
             vision: self.vision,
+            next: self.next.clone(),
         }
     }
 
@@ -166,16 +191,20 @@ impl Holdings {
         self.disk_micros = NO_DISK_MICROS;
     }
 
-    /// The text of [`HOLDINGS_PROTOCOL`], which every node reads.
+    /// The text of [`HOLDINGS_PROTOCOL`] and of the gateway.
     pub fn encode(&self) -> String {
-        self.text(false)
-    }
-
-    /// The text of the protocol in use, with [`Holdings::would`] only where `would`.
-    pub(crate) fn text(&self, would: bool) -> String {
         let served = self.tramos.iter().map(|t| (t, false));
         let taking = self.taking.iter().map(|t| (t, true));
-        let mut fit: Vec<(&Tramo, bool)> = served.chain(taking).collect();
+        let next = self.next.iter().flat_map(|n| &n.tramos);
+        // Each with what goes before it: nothing for what is held or taken.
+        let mark = match &self.next {
+            Some(next) if next.ready => "n",
+            _ => "N",
+        };
+        let mut fit: Vec<(&Tramo, bool, &str)> = (served.chain(taking))
+            .map(|(t, taking)| (t, taking, ""))
+            .chain(next.map(|t| (t, false, mark)))
+            .collect();
         // Over the limit the last helper tramos are left out, never a trunk:
         // a node that says less is still heard.
         let mut over = fit.len().saturating_sub(MAX_TRAMOS);
@@ -185,24 +214,23 @@ impl Holdings {
                 over -= 1;
             }
         }
-        let mut tramos: Vec<String> = fit
-            .into_iter()
-            .map(|(t, taking)| {
-                let kind = if t.trunk { 't' } else { 'h' };
-                format!(
-                    "{}{}..{}x{}..{}",
-                    if taking {
-                        kind.to_ascii_uppercase()
-                    } else {
-                        kind
-                    },
-                    t.layers.start,
-                    t.layers.end,
-                    t.experts.start,
-                    t.experts.end
-                )
-            })
-            .collect();
+        let next_tramos = fit.split_off(fit.iter().take_while(|f| f.2.is_empty()).count());
+        let written = |(t, taking, mark): (&Tramo, bool, &str)| {
+            let kind = if t.trunk { 't' } else { 'h' };
+            format!(
+                "{mark}{}{}..{}x{}..{}",
+                if taking {
+                    kind.to_ascii_uppercase()
+                } else {
+                    kind
+                },
+                t.layers.start,
+                t.layers.end,
+                t.experts.start,
+                t.experts.end
+            )
+        };
+        let mut tramos: Vec<String> = fit.into_iter().map(written).collect();
         if self.layer_micros > 0 {
             tramos.push(format!("s{}", self.layer_micros));
         }
@@ -224,16 +252,22 @@ impl Holdings {
         if self.accepts > 0 {
             tramos.push(format!("a{}", self.accepts));
         }
-        if would && self.would > 0 {
+        if self.would > 0 {
             tramos.push(format!("w{}", self.would));
         }
         if self.vision {
             tramos.push("v1".into());
         }
+        if let Some(next) = &self.next {
+            tramos.push(format!("p{}", next.rung));
+            tramos.extend(next_tramos.into_iter().map(written));
+            let disk = next.disk.iter();
+            tramos.extend(disk.map(|r| format!("{mark}d{}..{}", r.start, r.end)));
+        }
         format!("{}:{}", self.model, tramos.join(";"))
     }
 
-    /// `None` for anything that is not the text of either holdings protocol.
+    /// `None` for anything that is not the text of the holdings protocol.
     pub fn decode(s: &str) -> Option<Self> {
         // The model name may hold ':'; the tramos never do.
         let (model, tramos) = s.rsplit_once(':')?;
@@ -255,7 +289,12 @@ impl Holdings {
             accepts: 0,
             would: 0,
             vision: false,
+            next: None,
         };
+        // What it prepares, gathered apart: its `p` may come after its tramos.
+        let mut rung = None;
+        let mut next = Next::default();
+        let mut marked = None;
         if !tramos.is_empty() {
             for part in tramos.split(';') {
                 if let Some(micros) = part.strip_prefix('s') {
@@ -297,6 +336,31 @@ impl Holdings {
                     holdings.disk_taking.push(decode_disk(layers)?);
                     continue;
                 }
+                if let Some(i) = part.strip_prefix('p') {
+                    rung = Some(i.parse().ok().filter(|i| *i < 8)?);
+                    continue;
+                }
+                if let Some(rest) = part.strip_prefix(['n', 'N']) {
+                    let ready = part.starts_with('n');
+                    // All fetched or all being fetched.
+                    if marked.replace(ready).is_some_and(|other| other != ready) {
+                        return None;
+                    }
+                    if let Some(layers) = rest.strip_prefix('d') {
+                        next.disk.push(decode_disk(layers)?);
+                    } else {
+                        let (tramo, taking) = decode_tramo(rest)?;
+                        if taking {
+                            return None;
+                        }
+                        next.tramos.push(tramo);
+                    }
+                    continue;
+                }
+                let first = part.chars().next()?;
+                if first.is_ascii_alphabetic() && !matches!(first, 't' | 'h' | 'T' | 'H') {
+                    continue;
+                }
                 let (tramo, taking) = decode_tramo(part)?;
                 if taking {
                     holdings.taking.push(tramo);
@@ -305,18 +369,32 @@ impl Holdings {
                 }
             }
         }
+        if marked.is_some() && rung.is_none() {
+            return None;
+        }
+        holdings.next = rung.map(|rung| Next {
+            rung,
+            ready: marked == Some(true),
+            ..next
+        });
         // Only an offer goes under no model: nothing held, nor taken.
         let unnamed_fits = !holdings.model.is_empty()
             || ((holdings.offer > 0 || holdings.ram > 0)
                 && holdings.tramos.is_empty()
                 && holdings.taking.is_empty()
                 && holdings.disk.is_empty()
-                && holdings.disk_taking.is_empty());
-        let tramos_fit = holdings.tramos.len() + holdings.taking.len() <= MAX_TRAMOS;
+                && holdings.disk_taking.is_empty()
+                && holdings.next.is_none());
+        let next = holdings.next.as_ref();
+        let tramos_fit = holdings.tramos.len()
+            + holdings.taking.len()
+            + next.map_or(0, |next| next.tramos.len())
+            <= MAX_TRAMOS;
         (unnamed_fits
             && tramos_fit
             && disk_tramos_fit(&holdings.disk)
-            && disk_tramos_fit(&holdings.disk_taking))
+            && disk_tramos_fit(&holdings.disk_taking)
+            && next.is_none_or(|next| disk_tramos_fit(&next.disk)))
         .then_some(holdings)
     }
 }
@@ -435,15 +513,14 @@ impl request_response::Codec for HoldingsCodec {
 
     async fn write_request<T>(
         &mut self,
-        protocol: &StreamProtocol,
+        _: &StreamProtocol,
         io: &mut T,
         req: HoldingsMessage,
     ) -> io::Result<()>
     where
         T: AsyncWrite + Unpin + Send,
     {
-        let would = *protocol == HOLDINGS_WOULD_PROTOCOL;
-        let text = req.holdings.map(|h| h.text(would)).unwrap_or_default();
+        let text = req.holdings.map(|h| h.encode()).unwrap_or_default();
         if text.len() > MAX_HOLDINGS_BYTES {
             return Err(invalid("holdings exceed the message limit"));
         }
@@ -491,7 +568,6 @@ mod tests {
         assert_eq!(h.encode(), plain);
         h.vision = true;
         assert_eq!(h.encode(), format!("{plain};v1"));
-        assert_eq!(h.text(true), format!("{plain};v1"));
         assert_eq!(Holdings::decode(&h.encode()), Some(h));
         for bad in ["v0", "v2", "v", "v11"] {
             assert_eq!(Holdings::decode(&format!("{plain};{bad}")), None, "{bad}");
@@ -815,29 +891,8 @@ mod tests {
         }
     }
 
-    /// What `protocol` puts on the wire for `holdings`, and what is read back from it.
-    async fn sent(protocol: StreamProtocol, holdings: &Holdings) -> (String, Holdings) {
-        let mut wire = futures::io::Cursor::new(Vec::new());
-        let message = HoldingsMessage {
-            seq: 1,
-            holdings: Some(holdings.clone()),
-        };
-        let mut codec = HoldingsCodec;
-        codec
-            .write_request(&protocol, &mut wire, message)
-            .await
-            .unwrap();
-        let bytes = wire.into_inner();
-        let text = String::from_utf8(bytes[SEQ_BYTES..].to_vec()).unwrap();
-        let mut wire = futures::io::Cursor::new(bytes);
-        let read = codec.read_request(&protocol, &mut wire).await.unwrap();
-        (text, read.holdings.unwrap())
-    }
-
-    /// With a 0.12.x node only the old protocol is spoken: it gets the text it knows,
-    /// and what it says is read as accepting no more than it serves now.
     #[tokio::test]
-    async fn the_rungs_after_a_yes_stay_off_the_wire_of_old_nodes() {
+    async fn the_rungs_after_a_yes_travel() {
         let held_back = Holdings {
             model: "M".into(),
             offer: 40,
@@ -845,18 +900,61 @@ mod tests {
             would: 0b111,
             ..Default::default()
         };
-        // To an old node: exactly what 0.12.x writes and reads.
-        let (text, read) = sent(HOLDINGS_PROTOCOL, &held_back).await;
-        assert_eq!(text, "M:o40;a4");
-        // From an old node: no `w`.
-        assert_eq!((read.would, read.after_yes()), (0, 0b100));
-        // Between new nodes it travels.
-        let (text, read) = sent(HOLDINGS_WOULD_PROTOCOL, &held_back).await;
-        assert_eq!(text, "M:o40;a4;w7");
+        assert_eq!(held_back.encode(), "M:o40;a4;w7");
+        let read = Holdings::decode("M:o40;a4;w7").unwrap();
         assert_eq!(read, held_back);
         assert_eq!(read.after_yes(), 0b111);
         assert_eq!(read.with_taking().would, 0b111);
         for s in ["M:w0", "M:w256", "M:wx"] {
+            assert_eq!(Holdings::decode(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_node_prepares_survives_the_wire() {
+        let fetching = Holdings {
+            model: "M".into(),
+            tramos: vec![tramo(0..12, true, 0..0)],
+            next: Some(Next {
+                rung: 2,
+                tramos: vec![tramo(0..18, true, 0..0), tramo(20..24, false, 0..64)],
+                disk: vec![18..20],
+                ready: false,
+            }),
+            ..Default::default()
+        };
+        let text = "M:t0..12x0..0;p2;Nt0..18x0..0;Nh20..24x0..64;Nd18..20";
+        assert_eq!(fetching.encode(), text);
+        assert_eq!(Holdings::decode(text), Some(fetching.clone()));
+        assert_eq!(fetching.with_taking().next, fetching.next);
+        let mut ready = fetching;
+        ready.next.as_mut().unwrap().ready = true;
+        assert_eq!(Holdings::decode(&ready.encode()), Some(ready.clone()));
+        assert!(ready.encode().contains(";p2;nt0..18x0..0;"));
+        // Chosen, with nothing to say of it yet.
+        let chosen = Holdings::decode("M:p0").unwrap().next.unwrap();
+        assert_eq!((chosen.rung, chosen.ready), (0, false));
+    }
+
+    #[test]
+    fn an_unknown_mark_is_ignored() {
+        let h = Holdings::decode("M:t0..4x0..0;x;q17;Zfoo;o40").unwrap();
+        assert_eq!((h.tramos.len(), h.offer), (1, 40));
+    }
+
+    #[test]
+    fn a_known_mark_badly_written_is_still_refused() {
+        for s in [
+            "M:p8",
+            "M:px",
+            "M:nt0..4x0..0",
+            "M:p1;nt0..4x0..0;Nt4..8x0..0",
+            "M:p1;nT0..4x0..0",
+            "M:p1;Nx",
+            "M:p1;Nd4..4",
+            "M:p1;Nd0..4;Nd4..8",
+            ":p1;o85",
+        ] {
             assert_eq!(Holdings::decode(s), None, "{s:?}");
         }
     }
@@ -882,12 +980,12 @@ mod tests {
             "",
             "nonsense",
             ":t0..1x0..0",
-            "m:x",
             "m:t5..5x0..0",
             "m:t9..3x0..0",
             "m:t0..4x9..3",
             "m:t0..4",
             "m:z0..4x0..0",
+            "m:7",
             "m:t0..4x0..0;",
             "m:t-1..4x0..0",
             "m:t0..99999999999x0..0",

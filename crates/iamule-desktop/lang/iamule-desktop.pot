@@ -76,11 +76,6 @@ msgstr ""
 msgid "{} tokens"
 msgstr ""
 
-msgid "{n} node"
-msgid_plural "{n} nodes"
-msgstr[0] ""
-msgstr[1] ""
-
 msgid "Remove access for {}?"
 msgstr ""
 
@@ -213,25 +208,10 @@ msgstr ""
 msgid "No key"
 msgstr ""
 
-msgid "+ New chat"
-msgstr ""
-
-msgid "Connected agents"
-msgstr ""
-
-msgid "+ Agent"
-msgstr ""
-
-msgid "No agents yet. Create one to give it its key."
-msgstr ""
-
 msgid "Add key"
 msgstr ""
 
 msgid "Connect to the internet"
-msgstr ""
-
-msgid "Node connection"
 msgstr ""
 
 msgid "Starting…"
@@ -258,21 +238,6 @@ msgstr ""
 msgid "This PC"
 msgstr ""
 
-msgid "Votes"
-msgstr ""
-
-msgid "Node"
-msgstr ""
-
-msgid "Memory offered"
-msgstr ""
-
-msgid "Votes for"
-msgstr ""
-
-msgid "Accepts"
-msgstr ""
-
 msgid "Network"
 msgstr ""
 
@@ -285,25 +250,10 @@ msgstr ""
 msgid "Connect a node to see peers, latency and coverage."
 msgstr ""
 
-msgid "Peer"
-msgstr ""
-
-msgid "Serves"
-msgstr ""
-
 msgid "Latency"
 msgstr ""
 
-msgid "Traffic"
-msgstr ""
-
-msgid "Section {}"
-msgstr ""
-
 msgid "Settings"
-msgstr ""
-
-msgid "Appearance"
 msgstr ""
 
 msgid "Theme"
@@ -321,9 +271,6 @@ msgstr ""
 msgid "Language"
 msgstr ""
 
-msgid "Off: only nodes on your local network."
-msgstr ""
-
 msgid "Only agents with a key"
 msgstr ""
 
@@ -331,9 +278,6 @@ msgid "Anything that arrives without a key is rejected."
 msgstr ""
 
 msgid "Start the node to change it."
-msgstr ""
-
-msgid "Models and folders"
 msgstr ""
 
 msgid "Models folder"
@@ -354,9 +298,6 @@ msgstr ""
 msgid "Remove"
 msgstr ""
 
-msgid "Performance and GPU"
-msgstr ""
-
 msgid "Share my GPU and memory"
 msgstr ""
 
@@ -369,9 +310,6 @@ msgstr ""
 msgid "On: this node may download by itself the pieces of the network's models it chooses to serve, up to 70 % of the free disk space, and the GPU libraries it needs. Before moving up to a bigger model, the app asks you. Off: it serves only what is already on this computer. In Local mode it only downloads if you turned it on yourself."
 msgstr ""
 
-msgid "Memory"
-msgstr ""
-
 msgid "RAM for IAMule"
 msgstr ""
 
@@ -381,28 +319,13 @@ msgstr ""
 msgid "GPU memory for IAMule"
 msgstr ""
 
-msgid "Saving restarts the node."
-msgstr ""
-
 msgid "Save memory shares"
-msgstr ""
-
-msgid "Updates"
 msgstr ""
 
 msgid "Check for updates"
 msgstr ""
 
 msgid "Update to {}"
-msgstr ""
-
-msgid "Update available: {}"
-msgstr ""
-
-msgid "A newer network version is out: {}"
-msgstr ""
-
-msgid "IAMule {} → {}"
 msgstr ""
 
 msgid "Nodes are running a newer network version: {}"
@@ -423,9 +346,6 @@ msgstr ""
 msgid "Update"
 msgstr ""
 
-msgid "Advanced"
-msgstr ""
-
 msgid "Keep running in the tray when closed"
 msgstr ""
 
@@ -441,7 +361,7 @@ msgstr ""
 msgid "Search the internet from the chat"
 msgstr ""
 
-msgid "Searches go from this computer to the chosen search engine (DuckDuckGo, or your SearXNG instance). Off by default; applies to new chats."
+msgid "Searches go from this computer to the chosen search engine (DuckDuckGo, or your SearXNG instance). Off by default."
 msgstr ""
 
 msgid "Your own SearXNG instance (optional)"
@@ -457,21 +377,6 @@ msgid "Save"
 msgstr ""
 
 msgid "Save SearXNG instance"
-msgstr ""
-
-msgid "Dark theme"
-msgstr ""
-
-msgid "Switch to light theme"
-msgstr ""
-
-msgid "Switch to dark theme"
-msgstr ""
-
-msgid "Stop node"
-msgstr ""
-
-msgid "Start node"
 msgstr ""
 
 msgid "Home"
@@ -497,42 +402,6 @@ msgid "This PC"
 msgstr ""
 
 msgctxt "rust"
-msgid "Direct"
-msgstr ""
-
-msgctxt "rust"
-msgid "Direct (hole-punched)"
-msgstr ""
-
-msgctxt "rust"
-msgid "Via relay"
-msgstr ""
-
-msgctxt "rust"
-msgid "RAM {} ({} free)"
-msgstr ""
-
-msgctxt "rust"
-msgid "RAM offered {}"
-msgstr ""
-
-msgctxt "rust"
-msgid "{} ms/layer"
-msgstr ""
-
-msgctxt "rust"
-msgid "Turns served to others"
-msgstr ""
-
-msgctxt "rust"
-msgid "Layers served"
-msgstr ""
-
-msgctxt "rust"
-msgid "Pieces stored"
-msgstr ""
-
-msgctxt "rust"
 msgid "disk {}"
 msgstr ""
 
@@ -553,18 +422,6 @@ msgid "model {}"
 msgstr ""
 
 msgctxt "rust"
-msgid "Requests to this API"
-msgstr ""
-
-msgctxt "rust"
-msgid "Bytes shared"
-msgstr ""
-
-msgctxt "rust"
-msgid "given to others"
-msgstr ""
-
-msgctxt "rust"
 msgid "Ready"
 msgstr ""
 
@@ -573,19 +430,7 @@ msgid "Loading"
 msgstr ""
 
 msgctxt "rust"
-msgid "Missing layers"
-msgstr ""
-
-msgctxt "rust"
 msgid "Unknown"
-msgstr ""
-
-msgctxt "rust"
-msgid "{}/{} layers"
-msgstr ""
-
-msgctxt "rust"
-msgid "{} layers"
 msgstr ""
 
 msgctxt "rust"
@@ -632,34 +477,6 @@ msgstr ""
 
 msgctxt "rust"
 msgid "The last download failed."
-msgstr ""
-
-msgctxt "rust"
-msgid "Credits given"
-msgstr ""
-
-msgctxt "rust"
-msgid "Formula"
-msgstr ""
-
-msgctxt "rust"
-msgid "Credits confirmed by receipts"
-msgstr ""
-
-msgctxt "rust"
-msgid "Credits received"
-msgstr ""
-
-msgctxt "rust"
-msgid "Priority"
-msgstr ""
-
-msgctxt "rust"
-msgid "Who has done more work for this node goes first here: ×2 from 100,000 layer-tokens, ×3 from 1,000,000, ×4 from 10,000,000. One call in four still goes in turn, and the extra weight never takes from another PC what it holds within half of the cache memory. Credits count only at the node that signed them."
-msgstr ""
-
-msgctxt "rust"
-msgid "given {} · received {} · confirmed {} · priority here ×{} · there ×{}"
 msgstr ""
 
 msgctxt "rust"
@@ -727,22 +544,6 @@ msgid "{}: {} saturated, served by {}"
 msgstr ""
 
 msgctxt "rust"
-msgid "Peers"
-msgstr ""
-
-msgctxt "rust"
-msgid "Credits"
-msgstr ""
-
-msgctxt "rust"
-msgid "Model: Auto · last answer: {}"
-msgstr ""
-
-msgctxt "rust"
-msgid "Model: {} · last answer: {}"
-msgstr ""
-
-msgctxt "rust"
 msgid "No results."
 msgstr ""
 
@@ -752,10 +553,6 @@ msgstr ""
 
 msgctxt "rust"
 msgid "Searched: {}"
-msgstr ""
-
-msgctxt "rust"
-msgid "Context: {} tokens ({} already on the nodes)"
 msgstr ""
 
 msgctxt "rust"
@@ -903,7 +700,7 @@ msgid "The IAMule API did not answer"
 msgstr ""
 
 msgctxt "rust"
-msgid "The answer was cut off"
+msgid "It stopped before it was finished."
 msgstr ""
 
 msgctxt "rust"
@@ -983,14 +780,6 @@ msgid "Connected to {} node (none serves layers)"
 msgid_plural "Connected to {} nodes (none serves layers)"
 msgstr[0] ""
 msgstr[1] ""
-
-msgctxt "rust"
-msgid "{} ({} serving layers)"
-msgstr ""
-
-msgctxt "rust"
-msgid "Network"
-msgstr ""
 
 msgctxt "rust"
 msgid "{} (update: {})"
@@ -1104,26 +893,14 @@ msgctxt "rust"
 msgid "The node restarted to load the CUDA libraries again."
 msgstr ""
 
-msgid "NVIDIA acceleration"
-msgstr ""
-
 msgctxt "rust"
 msgid "Removing the CUDA libraries…"
-msgstr ""
-
-msgid "Sent"
 msgstr ""
 
 msgid "Resume"
 msgstr ""
 
 msgid "Resume {}"
-msgstr ""
-
-msgid "No downloads yet."
-msgstr ""
-
-msgid "Nothing sent yet."
 msgstr ""
 
 msgid "A download is running"
@@ -1286,10 +1063,6 @@ msgid "The last download stopped: {}"
 msgstr ""
 
 msgctxt "rust"
-msgid "Sent to other nodes since the node started"
-msgstr ""
-
-msgctxt "rust"
 msgid "{} of {} · {}/s · {} left"
 msgstr ""
 
@@ -1319,9 +1092,6 @@ msgctxt "rust"
 msgid "Spreading the layers…"
 msgstr ""
 
-msgid "See downloads"
-msgstr ""
-
 msgid "Waiting to send: {}"
 msgstr ""
 
@@ -1330,30 +1100,6 @@ msgstr ""
 
 msgctxt "rust"
 msgid "{} connected, {} serve layers"
-msgstr ""
-
-msgctxt "rust"
-msgid "no layers"
-msgstr ""
-
-msgctxt "rust"
-msgid "Model pieces given"
-msgstr ""
-
-msgctxt "rust"
-msgid "Model pieces given, confirmed by receipts"
-msgstr ""
-
-msgctxt "rust"
-msgid "Model pieces received"
-msgstr ""
-
-msgctxt "rust"
-msgid "Clients of this PC"
-msgstr ""
-
-msgctxt "rust"
-msgid "Credits received include what the clients on this PC asked for through this node."
 msgstr ""
 
 msgid "Try opening the port again"
@@ -1385,9 +1131,6 @@ msgstr[0] ""
 msgstr[1] ""
 
 msgid "No node serves any model yet."
-msgstr ""
-
-msgid "On this PC · {}"
 msgstr ""
 
 msgid "Only ask over the network"
@@ -1630,6 +1373,10 @@ msgid "{} was not attached: it is empty."
 msgstr ""
 
 msgctxt "rust"
+msgid "{} was not attached: it is a folder."
+msgstr ""
+
+msgctxt "rust"
 msgid "{} could not be read."
 msgstr ""
 
@@ -1651,13 +1398,7 @@ msgstr ""
 msgid "Remove {}"
 msgstr ""
 
-msgid "Images"
-msgstr ""
-
 msgid "This model does not understand images"
-msgstr ""
-
-msgid "Audio"
 msgstr ""
 
 msgid "Attached files travel with the conversation: the node that coordinates the answer can read them."
@@ -1671,12 +1412,6 @@ msgid "Attach files"
 msgstr ""
 
 msgid "Save code"
-msgstr ""
-
-msgid "Save as…"
-msgstr ""
-
-msgid "Saved as written by the model: check it before opening it."
 msgstr ""
 
 msgid "The answer was cut off because it reached the length limit."
@@ -1713,7 +1448,7 @@ msgstr ""
 msgid "Reading the files…"
 msgstr ""
 
-msgid "Save as PDF…"
+msgid "Drop to attach"
 msgstr ""
 
 msgctxt "rust"
@@ -1887,14 +1622,6 @@ msgid "Ready: IAMule picks the model. Your PC does not change"
 msgstr ""
 
 msgctxt "rust"
-msgid "This chat uses Auto. Each chat keeps its own model."
-msgstr ""
-
-msgctxt "rust"
-msgid "This chat uses Auto (now {}). Each chat keeps its own model."
-msgstr ""
-
-msgctxt "rust"
 msgid "serving part of {}"
 msgstr ""
 
@@ -2016,10 +1743,6 @@ msgctxt "rust"
 msgid "back to Auto in {} min"
 msgstr ""
 
-msgctxt "rust"
-msgid "When you send, your PC loads {}. If you do not use it for {} min, it goes back to Auto."
-msgstr ""
-
 msgid "Back to Auto now"
 msgstr ""
 
@@ -2056,14 +1779,6 @@ msgid "Your PC and the network serve it. Asking takes a download of {}. You will
 msgstr ""
 
 msgctxt "rust"
-msgid "This chat uses {}."
-msgstr ""
-
-msgctxt "rust"
-msgid "This chat uses {}, loaded on your PC while you use it."
-msgstr ""
-
-msgctxt "rust"
 msgid "Downloading what is needed to ask {}…"
 msgstr ""
 
@@ -2085,6 +1800,10 @@ msgstr ""
 
 msgctxt "rust"
 msgid "No computer could answer. Try again in a while."
+msgstr ""
+
+msgctxt "rust"
+msgid "You changed who can answer you."
 msgstr ""
 
 msgctxt "rust"
@@ -2120,11 +1839,11 @@ msgid "Reading the images: {} of {}"
 msgstr ""
 
 msgctxt "rust"
-msgid "Waiting for a turn…"
+msgid "Reading the conversation: {} %"
 msgstr ""
 
 msgctxt "rust"
-msgid "The nodes are working on it…"
+msgid "Waiting for a turn…"
 msgstr ""
 
 msgctxt "rust"
@@ -2181,9 +1900,6 @@ msgid "Continue"
 msgstr ""
 
 msgid "The queue is paused."
-msgstr ""
-
-msgid "Files"
 msgstr ""
 
 msgid "Attach text, code, PDF, image, audio and video files"
@@ -2377,9 +2093,6 @@ msgctxt "rust"
 msgid "Files of another chat are still being read: wait for it to end."
 msgstr ""
 
-msgid "Another chat is getting image reading ready. Waiting to send: {}"
-msgstr ""
-
 msgctxt "rust"
 msgid "The app was closed before this question was answered."
 msgstr ""
@@ -2389,7 +2102,7 @@ msgid "The app was closed while this answer was being written."
 msgstr ""
 
 msgctxt "rust"
-msgid "No computer can read images now: the photos of earlier messages were not sent."
+msgid "Answered without the photos of earlier messages."
 msgstr ""
 
 msgctxt "rust"
@@ -2449,4 +2162,551 @@ msgstr ""
 
 msgctxt "rust"
 msgid "Watching the video…"
+msgstr ""
+
+msgid "IAMule asks you"
+msgstr ""
+
+msgid "Folder: {}"
+msgstr ""
+
+msgid "Choose another folder…"
+msgstr ""
+
+msgid "“Always allow” lets this agent create, change and delete files in this folder and its subfolders until you remove it. The terminal and the internet will still ask."
+msgstr ""
+
+msgid "Whoever wrote this order may be a stranger. Allow it only if you understand it."
+msgstr ""
+
+msgid "It is denied on its own in {} s."
+msgstr ""
+
+msgid "Deny"
+msgstr ""
+
+msgid "Allow once"
+msgstr ""
+
+msgid "Always allow in this folder"
+msgstr ""
+
+msgid "Ask before dangerous orders"
+msgstr ""
+
+msgid "IAMule is not checking the orders of this agent."
+msgstr ""
+
+msgid "Folders where it may create, change and delete files without asking"
+msgstr ""
+
+msgid "None."
+msgstr ""
+
+msgid "Remove folder {}"
+msgstr ""
+
+msgid "Answers may come from strangers’ computers. IAMule asks you before handing your agent an order it does not recognise as reading, but it cannot know whether an answer is honest."
+msgstr ""
+
+msgid "Stop asking for {}?"
+msgstr ""
+
+msgid "IAMule will no longer check its orders: whatever an answer tells it to do reaches the agent without asking you."
+msgstr ""
+
+msgid "Stop asking"
+msgstr ""
+
+msgctxt "rust"
+msgid "Create or change files"
+msgstr ""
+
+msgctxt "rust"
+msgid "Create, change or delete files"
+msgstr ""
+
+msgctxt "rust"
+msgid "Delete files"
+msgstr ""
+
+msgctxt "rust"
+msgid "Run commands in the terminal"
+msgstr ""
+
+msgctxt "rust"
+msgid "Use the internet"
+msgstr ""
+
+msgctxt "rust"
+msgid "Read files"
+msgstr ""
+
+msgctxt "rust"
+msgid "Use a tool IAMule does not know"
+msgstr ""
+
+msgctxt "rust"
+msgid "The agent “{}” wants to:"
+msgstr ""
+
+msgctxt "rust"
+msgid "A program without an agent key wants to:"
+msgstr ""
+
+msgctxt "rust"
+msgid "Other calls that need no permission: {}"
+msgstr ""
+
+msgctxt "rust"
+msgid "[… {} characters not shown …]"
+msgstr ""
+
+msgctxt "rust"
+msgid "Too long to show whole: check the start and the end. A folder cannot be remembered."
+msgstr ""
+
+msgctxt "rust"
+msgid "Commands and unknown tools must be seen whole, and these are too long: they can only be denied."
+msgstr ""
+
+msgctxt "rust"
+msgid "That folder does not cover everything the agent wants to do. Choose one that does, or allow it only once."
+msgstr ""
+
+msgctxt "rust"
+msgid "That folder cannot be given to an agent: it is too broad, or it holds settings or secrets. Choose another one."
+msgstr ""
+
+msgctxt "rust"
+msgid "It cannot be allowed like this, because it is not shown whole."
+msgstr ""
+
+msgctxt "rust"
+msgid "Folder for the agent"
+msgstr ""
+
+msgid "Connected"
+msgstr ""
+
+msgid "Not connected"
+msgstr ""
+
+msgid "Remove computer {}"
+msgstr ""
+
+msgid "Code of the other computer"
+msgstr ""
+
+msgid "Name (optional)"
+msgstr ""
+
+msgid "Add computer"
+msgstr ""
+
+msgid "Only this PC"
+msgstr ""
+
+msgctxt "rust"
+msgid "Only this PC"
+msgstr ""
+
+msgctxt "rust"
+msgid "The whole network"
+msgstr ""
+
+msgctxt "rust"
+msgid "Not saved: {} Your questions still go to: {}."
+msgstr ""
+
+msgctxt "rust"
+msgid "Start IAMule on this computer to use this option."
+msgstr ""
+
+msgctxt "rust"
+msgid "This PC does not have the whole of {} ready, so it may not be able to answer."
+msgstr ""
+
+msgctxt "rust"
+msgid "Your computers do not have the whole of {} ready between them, so they may not be able to answer."
+msgstr ""
+
+msgctxt "rust"
+msgid "This PC does not have any whole model ready, so it may not be able to answer."
+msgstr ""
+
+msgctxt "rust"
+msgid "Your computers do not have any whole model ready, so they may not be able to answer."
+msgstr ""
+
+msgctxt "rust"
+msgid "IAMule is not running on this computer. Start it and try again."
+msgstr ""
+
+msgctxt "rust"
+msgid "The other computer"
+msgstr ""
+
+msgctxt "rust"
+msgid "The computers allowed do not have the whole model between them. Turn on more of them, choose a smaller model, or change who can answer you in Settings."
+msgstr ""
+
+msgctxt "rust"
+msgid "None of the computers allowed could answer. Check that they are on, connected and have the same version of IAMule, and try again."
+msgstr ""
+
+msgctxt "rust"
+msgid "IAMule on this computer was started in a way that uses the whole network. Turn off the limit in Settings, or start it normally."
+msgstr ""
+
+msgctxt "rust"
+msgid "The computers allowed could not answer. Try again, or change who can answer you in Settings."
+msgstr ""
+
+msgctxt "rust"
+msgid "That is not a computer’s code. Copy it whole from the other computer."
+msgstr ""
+
+msgctxt "rust"
+msgid "That is the code of this computer. Paste the one of the other computer."
+msgstr ""
+
+msgctxt "rust"
+msgid "Start IAMule on this computer first."
+msgstr ""
+
+msgctxt "rust"
+msgid "IAMule on this computer does not know that option. Update it."
+msgstr ""
+
+msgctxt "rust"
+msgid "IAMule could not do it."
+msgstr ""
+
+msgctxt "rust"
+msgid "This PC has {} ready but cannot read pictures with it, so it may not be able to answer."
+msgstr ""
+
+msgctxt "rust"
+msgid "Your computers have {} ready but cannot read pictures with it, so they may not be able to answer."
+msgstr ""
+
+msgctxt "rust"
+msgid "No model this PC has ready can read pictures, so it may not be able to answer."
+msgstr ""
+
+msgctxt "rust"
+msgid "No model your computers have ready can read pictures, so they may not be able to answer."
+msgstr ""
+
+msgctxt "rust"
+msgid "Loading {} — {}%"
+msgstr ""
+
+msgctxt "rust"
+msgid "Loading {} — {}% · about {} left"
+msgstr ""
+
+msgctxt "rust"
+msgid "answering with {} · preparing {}"
+msgstr ""
+
+msgctxt "rust"
+msgid "answering with {} · preparing {}, {} %"
+msgstr ""
+
+msgctxt "rust"
+msgid "answering with {} · {} ready; it will switch at a quiet moment"
+msgstr ""
+
+msgid "Write…"
+msgstr ""
+
+msgid "Add agent"
+msgstr ""
+
+msgid "Agents"
+msgstr ""
+
+msgid "Computers: {}"
+msgstr ""
+
+msgid "New chat"
+msgstr ""
+
+msgctxt "rust"
+msgid "Loading model"
+msgstr ""
+
+msgctxt "rust"
+msgid "Downloading model"
+msgstr ""
+
+msgctxt "rust"
+msgid "ready"
+msgstr ""
+
+msgctxt "rust"
+msgid "High"
+msgstr ""
+
+msgctxt "rust"
+msgid "Highest"
+msgstr ""
+
+msgctxt "rust"
+msgid "Normal"
+msgstr ""
+
+msgctxt "rust"
+msgid "Very high"
+msgstr ""
+
+msgctxt "rust"
+msgid "Waiting for its turn…"
+msgstr ""
+
+msgid "Add"
+msgstr ""
+
+msgid "Another chat is getting image reading ready."
+msgstr ""
+
+msgid "Attach"
+msgstr ""
+
+msgid "Changing it restarts IAMule."
+msgstr ""
+
+msgid "Document"
+msgstr ""
+
+msgid "Download {}"
+msgstr ""
+
+msgid "General"
+msgstr ""
+
+msgid "Graphics card"
+msgstr ""
+
+msgid "How soon it attends you. It grows the more you work for that PC."
+msgstr ""
+
+msgid "It contacts GitHub."
+msgstr ""
+
+msgid "Models"
+msgstr ""
+
+msgid "Network version {}"
+msgstr ""
+
+msgid "Priority"
+msgstr ""
+
+msgid "Privacy"
+msgstr ""
+
+msgid "Save answer"
+msgstr ""
+
+msgid "Saving restarts IAMule."
+msgstr ""
+
+msgid "Searches go to an outside search engine."
+msgstr ""
+
+msgid "Start IAMule"
+msgstr ""
+
+msgid "IAMule is on"
+msgstr ""
+
+msgid "IAMule is off"
+msgstr ""
+
+msgid "Turned off, you cannot chat and this PC stops helping the others."
+msgstr ""
+
+msgid "Turn it on to chat and help the others."
+msgstr ""
+
+msgid "On"
+msgstr ""
+
+msgid "Off"
+msgstr ""
+
+msgid "Adding…"
+msgstr ""
+
+msgid "Only this PC answers now. Turn this off and on again for the groups to answer too."
+msgstr ""
+
+msgid "Stop IAMule"
+msgstr ""
+
+msgid "There is an update"
+msgstr ""
+
+msgid "{} is on this PC"
+msgstr ""
+
+msgctxt "rust"
+msgid "On this PC"
+msgstr ""
+
+msgctxt "rust"
+msgid "On 1 PC"
+msgstr ""
+
+msgctxt "rust"
+msgid "On {} PCs"
+msgstr ""
+
+msgctxt "rust"
+msgid "Shared among {} PCs"
+msgstr ""
+
+msgctxt "rust"
+msgid "Incomplete"
+msgstr ""
+
+msgid "Close"
+msgstr ""
+
+msgid "{n} node"
+msgid_plural "{n} nodes"
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "Local network"
+msgstr ""
+
+msgid "Outside your network"
+msgstr ""
+
+msgid "Group"
+msgstr ""
+
+msgid "Start IAMule on this computer to add others."
+msgstr ""
+
+msgid "It does not have this PC: add it again"
+msgstr ""
+
+msgctxt "rust"
+msgid "That code is no longer valid. Copy a new one on the other computer."
+msgstr ""
+
+msgctxt "rust"
+msgid "The other computer was not found. Check that it is on, with IAMule open and up to date, and try again."
+msgstr ""
+
+msgid "Only my groups"
+msgstr ""
+
+msgid "Valid once, for 10 minutes"
+msgstr ""
+
+msgid "This PC and the groups that are on answer."
+msgstr ""
+
+msgid "Fold group {}"
+msgstr ""
+
+msgid "Unfold group {}"
+msgstr ""
+
+msgid "{n} computer"
+msgid_plural "{n} computers"
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "Group name"
+msgstr ""
+
+msgid "Save the name of group {}"
+msgstr ""
+
+msgid "Turn on group {}"
+msgstr ""
+
+msgid "Add computer to group {}"
+msgstr ""
+
+msgid "Copy code of group {}"
+msgstr ""
+
+msgid "Rename group {}"
+msgstr ""
+
+msgid "Confirm deleting group {}"
+msgstr ""
+
+msgid "Delete group {}"
+msgstr ""
+
+msgid "Press the bin again to delete the group."
+msgstr ""
+
+msgid "There, press “Copy code” in one of its groups."
+msgstr ""
+
+msgid "New group"
+msgstr ""
+
+msgid "Name of the new group"
+msgstr ""
+
+msgid "Cancel the new group"
+msgstr ""
+
+msgctxt "rust"
+msgid "Only my groups"
+msgstr ""
+
+msgctxt "rust"
+msgid "No computer is in a group that is on: add one or turn a group on in Settings, or turn off “Only my groups”."
+msgstr ""
+
+msgctxt "rust"
+msgid "No computer is in a group that is on. Add one or turn a group on in Settings, under “Privacy”, or turn off “Only my groups”."
+msgstr ""
+
+msgctxt "rust"
+msgid "{} does not have this computer in any of its groups. Add it again in Settings, “Privacy”, with a new code from it."
+msgstr ""
+
+msgctxt "rust"
+msgid "That computer is already in the group."
+msgstr ""
+
+msgctxt "rust"
+msgid "No more computers fit in your groups."
+msgstr ""
+
+msgctxt "rust"
+msgid "That name is empty or too long."
+msgstr ""
+
+msgctxt "rust"
+msgid "That group no longer exists."
+msgstr ""
+
+msgctxt "rust"
+msgid "No more groups fit."
+msgstr ""
+
+msgctxt "rust"
+msgid "The groups could not be read or written."
+msgstr ""
+
+msgctxt "rust"
+msgid "That computer was no longer in the group."
+msgstr ""
+
+msgctxt "rust"
+msgid "Searching the internet: {}…"
 msgstr ""

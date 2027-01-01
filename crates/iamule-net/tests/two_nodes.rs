@@ -3,11 +3,14 @@ use std::time::{Duration, Instant};
 mod common;
 
 use common::{dense, listening, local_config, request, serve_doubling_stage, wait_for};
+use futures::StreamExt;
 use iamule_net::{
     Activations, ChatChunk, ChatErrorKind, ChatMessage, ChatReply, ChatRequest, ExpertRequest,
     FinishReason, Holdings, MAX_PIECE_CHUNK, NetEvent, NodeConfig, NodeHandle, PIECE_NOT_STORED,
-    PeerId, PieceRequest, Tramo, spawn,
+    PeerId, PieceRequest, Scope, Tramo, spawn,
 };
+use libp2p::StreamProtocol;
+use libp2p::swarm::SwarmEvent;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::timeout;
 
@@ -311,6 +314,8 @@ fn question(model: &str) -> ChatRequest {
         max_tokens: Some(16),
         stop: vec![],
         conversation: Some(7),
+        scope: Scope::Everyone,
+        to: None,
     }
 }
 
@@ -785,4 +790,201 @@ async fn a_stage_call_costs_one_round_trip() {
     // One round trip is 200 ms, two are 400.
     assert!(fastest >= Duration::from_millis(200), "{fastest:?}");
     assert!(fastest < Duration::from_millis(320), "{fastest:?}");
+}
+
+/// A node that only speaks the chat protocol of before is not asked over it.
+#[tokio::test]
+async fn a_node_of_the_old_chat_protocol_is_not_asked() {
+    const LISTEN: &str = "/ip4/127.0.0.1/udp/0/quic-v1";
+    let mut old = libp2p::SwarmBuilder::with_new_identity()
+        .with_tokio()
+        .with_quic()
+        .with_behaviour(|_| libp2p_stream::Behaviour::new())
+        .unwrap()
+        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
+        .build();
+    let mut questions = (old.behaviour().new_control())
+        .accept(StreamProtocol::new("/iamule/chat/0.2.0"))
+        .unwrap();
+    old.listen_on(LISTEN.parse().unwrap()).unwrap();
+    let addr = loop {
+        if let SwarmEvent::NewListenAddr { address, .. } = old.select_next_some().await {
+            break address;
+        }
+    };
+    let old_id = *old.local_peer_id();
+    tokio::spawn(async move {
+        loop {
+            old.select_next_some().await;
+        }
+    });
+    let (node, _events) = spawn(local_config(LISTEN, vec![])).unwrap();
+    node.dial(addr);
+    timeout(Duration::from_secs(10), async {
+        while node.connections(old_id).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the node never connected to the old one");
+
+    assert!(node.chat(old_id, question("model.gguf")).await.is_err());
+    let asked = timeout(Duration::from_millis(500), questions.next()).await;
+    assert!(asked.is_err(), "asked over the old protocol");
+}
+
+#[tokio::test]
+async fn a_closed_handle_sends_nothing_outside_its_list() {
+    let ((a, mut a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/tcp/0").await;
+    let a_id = a.peer_id();
+    // Work of A's that B has yet to sign for.
+    b.ledger().receive(a_id, 8);
+    for scope in [Scope::only([b.peer_id()]), Scope::only([])] {
+        let closed = b.within(&scope);
+        assert!(closed.chat(a_id, question("model.gguf")).await.is_err());
+        assert!(closed.forward(a_id, request(0)).await.is_err());
+        let experts = ExpertRequest {
+            model: "model.gguf".into(),
+            layer: 0,
+            work: vec![],
+        };
+        assert!(closed.experts(a_id, experts).await.is_err());
+        assert!(closed.send_receipt(a_id, "m.gguf", 1).await.is_err());
+        // Nor can it be opened again.
+        let reopened = closed.within(&Scope::Everyone);
+        assert!(reopened.forward(a_id, request(0)).await.is_err());
+    }
+    assert_eq!(b.ledger().unreceipted(a_id), Some(8));
+
+    // The first thing A hears of B is what the open handle sends.
+    let open = b.clone();
+    tokio::spawn(async move { open.forward(a_id, request(5)).await });
+    let first = wait_for(&mut a_events, |e| {
+        matches!(
+            e,
+            NetEvent::StageRequest { .. }
+                | NetEvent::ExpertRequest { .. }
+                | NetEvent::ChatRequest { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(&first, NetEvent::StageRequest { request, .. } if request.offset == 5),
+        "A heard of a closed call: {first:?}"
+    );
+    assert_eq!(a.ledger().account(&b.peer_id()).confirmed, 0);
+}
+
+#[tokio::test]
+async fn a_closed_handle_writes_its_scope_in_what_it_sends() {
+    let ((a, mut a_events), (b, _b_events)) = connected_pair("/ip4/127.0.0.1/tcp/0").await;
+    let a_id = a.peer_id();
+    let (seen, mut scopes) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(event) = a_events.recv().await {
+            match event {
+                NetEvent::StageRequest { request, reply, .. } => {
+                    let _ = seen.send(request.scope);
+                    let _ = reply.send(Ok(request.hidden));
+                }
+                NetEvent::ChatRequest { request, reply, .. } => {
+                    let _ = seen.send(request.scope);
+                    let _ = reply
+                        .send(ChatChunk::Error {
+                            kind: ChatErrorKind::NoRoom,
+                            message: "busy".into(),
+                        })
+                        .await;
+                }
+                _ => {}
+            }
+        }
+    });
+    let scope = Scope::only([a_id, PeerId::random()]);
+    let closed = b.within(&scope);
+    // What the caller writes does not widen it.
+    closed.forward(a_id, request(0)).await.unwrap();
+    assert_eq!(scopes.recv().await.unwrap(), scope);
+    let reply = closed.chat(a_id, question("model.gguf")).await.unwrap();
+    assert_eq!(scopes.recv().await.unwrap(), scope);
+    drop(reply);
+    b.forward(a_id, request(0)).await.unwrap();
+    assert_eq!(scopes.recv().await.unwrap(), Scope::Everyone);
+}
+
+/// A, the node of the PC that asks; B, another PC of its owner; and C, a
+/// program on A's PC. What C asks of B goes there as A's.
+#[tokio::test]
+async fn the_other_own_pc_sees_the_node_and_not_the_api() {
+    let ((c, _c_events), (a, _a_events), (b, mut b_events)) = program_node_and_other().await;
+    let scope = Scope::only([a.peer_id(), b.peer_id()]);
+    let mut asked = question("model.gguf");
+    asked.to = Some(b.peer_id());
+    let mut reply = (c.within(&scope).chat(a.peer_id(), asked).await).unwrap();
+    let NetEvent::ChatRequest {
+        peer,
+        request,
+        reply: answer,
+        ..
+    } = wait_for(&mut b_events, |e| matches!(e, NetEvent::ChatRequest { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(peer, a.peer_id());
+    assert_eq!((request.to, request.scope), (None, scope));
+    let text = ChatChunk::Text("hello".into());
+    answer.send(text.clone()).await.unwrap();
+    assert_eq!(reply.next().await.unwrap().unwrap(), text);
+}
+
+#[tokio::test]
+async fn a_forwarded_chat_that_is_cancelled_closes_both_ends() {
+    let ((c, _c_events), (a, _a_events), (b, mut b_events)) = program_node_and_other().await;
+    let mut asked = question("model.gguf");
+    asked.to = Some(b.peer_id());
+    let reply = c.chat(a.peer_id(), asked.clone()).await.unwrap();
+    let heard = |e: &NetEvent| matches!(e, NetEvent::ChatRequest { .. });
+    let NetEvent::ChatRequest { reply: answer, .. } = wait_for(&mut b_events, heard).await else {
+        unreachable!()
+    };
+    drop(reply);
+    timeout(Duration::from_secs(10), answer.closed())
+        .await
+        .expect("B never heard that C gave up");
+
+    // And the other way round: B gives up, C hears of it.
+    let mut reply = c.chat(a.peer_id(), asked).await.unwrap();
+    let NetEvent::ChatRequest { reply: answer, .. } = wait_for(&mut b_events, heard).await else {
+        unreachable!()
+    };
+    drop(answer);
+    let last = timeout(Duration::from_secs(10), reply.next())
+        .await
+        .expect("C never heard that B gave up");
+    assert!(
+        matches!(last, Some(Ok(ChatChunk::Error { .. }))),
+        "{last:?}"
+    );
+}
+
+type Pc = (NodeHandle, UnboundedReceiver<NetEvent>);
+
+/// C, a program on the PC of the node A; A; and B, another PC connected to A.
+async fn program_node_and_other() -> (Pc, Pc, Pc) {
+    const LISTEN: &str = "/ip4/127.0.0.1/tcp/0";
+    let (a, mut a_events) = spawn(local_config(LISTEN, vec![])).unwrap();
+    let addr = listening(&mut a_events).await;
+    let a_id = a.peer_id();
+    let connected = |e: &NetEvent| matches!(e, NetEvent::PeerConnected(p) if *p == a_id);
+    let (c, mut c_events) = spawn(local_config(LISTEN, vec![addr.clone()])).unwrap();
+    wait_for(&mut c_events, connected).await;
+    let (b, mut b_events) = spawn(local_config(LISTEN, vec![addr])).unwrap();
+    wait_for(&mut b_events, connected).await;
+    let b_id = b.peer_id();
+    wait_for(
+        &mut a_events,
+        |e| matches!(e, NetEvent::PeerConnected(p) if *p == b_id),
+    )
+    .await;
+    ((c, c_events), (a, a_events), (b, b_events))
 }
