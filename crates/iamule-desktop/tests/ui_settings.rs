@@ -377,10 +377,10 @@ fn the_hardware_switch_is_off_by_default_and_fires_its_callback() {
 }
 
 #[test]
-fn the_web_search_switch_is_off_by_default_says_where_searches_go_and_fires_its_callback() {
+fn the_web_search_switch_says_where_searches_go_and_fires_its_callback() {
     let window = window_at(PRIVACY);
     assert!(!window.get_web_search());
-    let hint = "Las búsquedas salen de este equipo hacia el buscador elegido (DuckDuckGo, o tu instancia SearXNG). Apagado por defecto.";
+    let hint = "Las búsquedas salen de este equipo hacia el buscador elegido (DuckDuckGo, o tu instancia SearXNG). Con Internet viene encendido; con Solo local, solo si lo enciendes tú.";
     assert!(!missing(&window, hint));
     let seen = calls();
     window.on_search_toggled({

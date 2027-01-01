@@ -63,12 +63,12 @@ es.WizardSelectDir=Carpeta del programa
 es.SelectDirDesc=¿Dónde instalo IAMule?
 es.SelectDirLabel3=IAMule se instalará en esta carpeta.
 es.SelectDirBrowseLabel=Pulsa Siguiente para continuar, o Examinar para elegir otra.
-en.WizardSelectTasks=Network
-es.WizardSelectTasks=Red
-en.SelectTasksDesc=Will you let other nodes connect?
-es.SelectTasksDesc=¿Dejas que otros nodos se conecten?
-en.SelectTasksLabel2=That way other computers can use what you share. You can change it later.
-es.SelectTasksLabel2=Así otros equipos podrán usar lo que compartas. Puedes cambiarlo más adelante.
+en.WizardSelectTasks=Options
+es.WizardSelectTasks=Opciones
+en.SelectTasksDesc=How do you want IAMule to work?
+es.SelectTasksDesc=¿Cómo quieres que funcione IAMule?
+en.SelectTasksLabel2=Untick what you do not want. You can change it later.
+es.SelectTasksLabel2=Quita lo que no quieras. Puedes cambiarlo más adelante.
 es.WizardReady=Resumen
 es.ReadyLabel1=Todo listo para instalar IAMule.
 es.ReadyLabel2a=Pulsa Instalar para empezar, o Atrás si quieres cambiar algo.
@@ -95,6 +95,12 @@ en.FirewallTask=Allow other nodes to connect (firewall rule; asks for an adminis
 es.FirewallTask=Permitir que otros nodos se conecten (cortafuegos; pide administrador)
 en.FirewallGroup=Network:
 es.FirewallGroup=Red:
+en.StartTask=Start IAMule with Windows, in the background
+es.StartTask=Arrancar IAMule con Windows, en segundo plano
+en.StartGroup=Start:
+es.StartGroup=Inicio:
+en.StartSummary=Start: with Windows, in the background
+es.StartSummary=Inicio: con Windows, en segundo plano
 en.FirewallSummary=Firewall: allow other nodes to connect
 es.FirewallSummary=Cortafuegos: permitir que otros nodos se conecten
 en.ModelsInside=The models folder cannot be inside the program folder.
@@ -129,8 +135,8 @@ en.StepProgram=Program folder
 es.StepProgram=Carpeta del programa
 en.StepModels=Models folder
 es.StepModels=Carpeta de los modelos
-en.StepNetwork=Network
-es.StepNetwork=Red
+en.StepOptions=Options
+es.StepOptions=Opciones
 en.StepReady=Summary
 es.StepReady=Resumen
 en.StepCopy=Copying files
@@ -139,7 +145,8 @@ en.StepDone=Done
 es.StepDone=Listo
 
 [Tasks]
-Name: "firewall"; Description: "{cm:FirewallTask}"; GroupDescription: "{cm:FirewallGroup}"
+Name: "firewall"; Description: "{cm:FirewallTask}"; GroupDescription: "{cm:FirewallGroup}"; Check: AsksFirewall
+Name: "start"; Description: "{cm:StartTask}"; GroupDescription: "{cm:StartGroup}"; Check: AsksStart
 
 [Files]
 ; The mule of each page, drawn 1300 wide: twice its size on a screen at 100 %.
@@ -176,7 +183,7 @@ const
   StepWelcome = 0;
   StepProgram = 1;
   StepModels = 2;
-  StepNetwork = 3;
+  StepOptions = 3;
   StepReady = 4;
   StepCopy = 5;
   StepDone = 6;
@@ -277,7 +284,14 @@ begin
   Result := AsksFirewall() and WizardIsTaskSelected('firewall');
 end;
 
-// An update asks nothing, the firewall only once.
+// Starting with Windows is asked once: install.ps1 leaves the marker. A silent run turns it
+// on, as install.ps1 does by itself.
+function AsksStart(): Boolean;
+begin
+  Result := not WizardSilent() and not FileExists(ExpandConstant('{userappdata}\iamule\autostart-set'));
+end;
+
+// An update asks nothing, the options only once.
 procedure PlanSteps();
 var
   I: Integer;
@@ -286,7 +300,7 @@ begin
     StepShown[I] := True;
   StepShown[StepProgram] := not Updating();
   StepShown[StepModels] := StepShown[StepProgram];
-  StepShown[StepNetwork] := AsksFirewall();
+  StepShown[StepOptions] := AsksFirewall() or AsksStart();
 end;
 
 // Shows one of the drawings of images\ over the pages.
@@ -341,7 +355,7 @@ begin
   case Step of
     StepWelcome: ShowPicture('hello');
     StepProgram, StepModels: ShowPicture('home');
-    StepNetwork: ShowPicture('net');
+    StepOptions: ShowPicture('net');
     StepReady, StepCopy: ShowPicture('load');
     StepDone: ShowPicture('done');
   end;
@@ -427,7 +441,7 @@ begin
   Names[StepWelcome] := 'StepWelcome';
   Names[StepProgram] := 'StepProgram';
   Names[StepModels] := 'StepModels';
-  Names[StepNetwork] := 'StepNetwork';
+  Names[StepOptions] := 'StepOptions';
   Names[StepReady] := 'StepReady';
   Names[StepCopy] := 'StepCopy';
   Names[StepDone] := 'StepDone';
@@ -461,7 +475,7 @@ end;
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   if PageID = wpSelectTasks then
-    Result := not AsksFirewall()
+    Result := not AsksFirewall() and not AsksStart()
   else
     Result := Updating() and ((PageID = wpSelectDir) or (PageID = ModelsPage.ID));
 end;
@@ -572,6 +586,8 @@ begin
     CustomMessage('ModelsTitle') + ':' + NewLine + Space + Models;
   if AddsFirewall() then
     Result := Result + NewLine + NewLine + CustomMessage('FirewallSummary');
+  if AsksStart() and WizardIsTaskSelected('start') then
+    Result := Result + NewLine + NewLine + CustomMessage('StartSummary');
 end;
 
 // The netsh commands of firewall.ps1 (Get-FirewallCommand), built here: what runs as
@@ -631,6 +647,8 @@ begin
     if CompareText(Trim(ModelsPage.Values[0]), OfferedModels) <> 0 then
       Parameters := Parameters + ' -ModelsDir ' + Quoted(ModelsFolder());
   end;
+  if AsksStart() and not WizardIsTaskSelected('start') then
+    Parameters := Parameters + ' -NoAutostart';
   PlanSteps();
   ShowStep(StepCopy);
   Failed := not RunInstaller(ExpandConstant('{tmp}\payload\install.ps1'), Parameters + ' -Steps', Code);
@@ -649,7 +667,7 @@ begin
   begin
     WizardForm.FilenameLabel.Caption := CustomMessage('DoingFirewall');
     if not AddFirewallRules() then
-      FailedStep := StepNetwork;
+      FailedStep := StepOptions;
   end;
 end;
 
@@ -669,7 +687,7 @@ begin
   else if CurPageID = ModelsPage.ID then
     ShowStep(StepModels)
   else if CurPageID = wpSelectTasks then
-    ShowStep(StepNetwork)
+    ShowStep(StepOptions)
   else if CurPageID = wpReady then
     ShowStep(StepReady)
   // Unpacking the files, which can take a while.

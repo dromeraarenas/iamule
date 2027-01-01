@@ -11,6 +11,9 @@ of each tag are its section below.
 
 ### Added
 
+- Desktop app: a new look. Home has a cover that follows the season and the hour, and suggestions to start a chat; the mule walks to the stable while the node starts; the first screen has a picture for each choice; the sidebar is the same on every page; and there is a new icon.
+- Terminal: `iamule`, `ask`, `status` and `models` are drawn for a person at a terminal, in Spanish or English; to a pipe or a file they write what they always did. New: `iamule status --verbose` and `iamule models --all`.
+- Installers: `setup.exe` shows the mule on each page, and the terminal wizard is redone and also opens from `install.cmd` on Windows.
 - Desktop app: while a model is being prepared, the startup screen and the chat that waits for it show which one, with a progress bar of what this PC has read and the time left.
 - IAMule asks you before handing your agent (OpenCode, Continue…) an order it does not recognise as reading, since the answer may come from a stranger's computer. The desktop app asks in a small window on top; `iamule api` asks in its terminal. "Always allow in this folder" lets an agent with a key create, change and delete files there until you remove it in its page, where asking can also be turned off. Terminal commands are always asked about, and so are writes with a relative path, which includes the file changes of Continue. New `iamule api --allow-folder <DIR>`.
 - Pictures are read on an NVIDIA GPU when the engine that computes the text already uses CUDA through ggml and there is memory to spare at that moment (the `mmproj` plus some 1.25 GiB); otherwise on the CPU, as before. No layer or conversation is given up for it.
@@ -34,6 +37,8 @@ of each tag are its section below.
 
 ### Changed
 
+- Desktop chat: searching the web is on from the start with Internet, also after updating if you never moved its switch. With Local only it stays off until you turn it on. *Settings → Privacy* changes it.
+- The installers ask whether IAMule starts when you log in (yes unless you say no), instead of turning it on without saying so. `-NoAutostart` (`install.ps1`) and `--no-autostart` (`install.sh`) say no.
 - Changing model no longer leaves a gap while the new one downloads: an automatic PC goes on answering with the model it has, fetches the new one beside it and then changes, in turns with the other PCs. When nobody else can answer with the old one it waits for five minutes without questions. The status file and `/api/status` say what it serves and what it prepares (`preparing`).
 - A PC that can serve the capable model alone stays on it: smaller PCs that only fit the last model of the ladder form their own group instead of pulling it down. The same group is also kept with less margin than is asked to form it, and each time a PC goes to a model and comes straight back it waits twice as long before moving up or following the others again (two hours at most); leaving a model that no longer fits never waits longer.
 - A question starts over at most 3 times in all when its chain breaks or a node loses what it had read, instead of 3 times for every call; then it fails and says so.

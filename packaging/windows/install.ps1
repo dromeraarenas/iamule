@@ -12,7 +12,8 @@
 # and translates the code.
 #
 # With a person at the terminal and no option at all (install.cmd, double-clicked), it opens
-# the program's wizard (`iamule setup`), which asks for the folders and the firewall and
+# the program's wizard (`iamule setup`), which asks for the folders, the firewall and the
+# start with Windows, and
 # runs this script again with the answers. -Firewall adds the rules of firewall.ps1, which
 # asks for an administrator; refused, IAMule stays installed without firewall.txt in the
 # program folder. -FirewallLog (the tests) only writes the command down.
@@ -22,7 +23,8 @@
 #
 # IAMule starts with Windows, in the background: a value in the user's Run key, written
 # once per installation (a marker in the configuration says so), so that an update never
-# puts back what the person removed. -RunKey is where; only the real installation (the
+# puts back what the person removed. -NoAutostart leaves it off, and counts as that once.
+# -RunKey is where; only the real installation (the
 # default -UninstallKey) writes the real one.
 #
 # -Update is what the app (and `iamule update`) run once a release is downloaded and its
@@ -48,6 +50,7 @@ param(
     # setup.exe: say which operation is next, for its list of steps.
     [switch]$Steps,
     [string]$RunKey = '',
+    [switch]$NoAutostart,
     [switch]$Firewall,
     [string]$FirewallLog = ''
 )
@@ -225,7 +228,11 @@ function Set-Autostart {
         if (-not (Test-Path -LiteralPath $RunKey)) { New-Item -Path $RunKey -Force | Out-Null }
         $current = (Get-Item -LiteralPath $RunKey).GetValue('IAMule', $null)
         if ((Test-Path -LiteralPath $marker) -and $null -eq $current) { return }
-        Set-ItemProperty -LiteralPath $RunKey -Name 'IAMule' -Value $command -Type String
+        if (-not $NoAutostart) {
+            Set-ItemProperty -LiteralPath $RunKey -Name 'IAMule' -Value $command -Type String
+        } elseif ($null -ne $current) {
+            Remove-ItemProperty -LiteralPath $RunKey -Name 'IAMule'
+        }
         New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
         [IO.File]::WriteAllText($marker, '')
     } catch {

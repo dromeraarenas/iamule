@@ -1,8 +1,9 @@
 //! `iamule setup`: the wizard the installers open when a person is at the terminal and
 //! said no option, `install.sh` on Linux and macOS and `install.ps1` on Windows. It asks
-//! where the program and the models go (and on Windows whether other nodes may connect)
-//! and then runs that same script with the answers; installing stays the script's job. An
-//! IAMule already installed is updated where it is. Its texts are in Spanish or English.
+//! where the program and the models go (on Windows, whether other nodes may connect) and
+//! whether the app starts on login, and then runs that same script with the answers;
+//! installing stays the script's job. An IAMule already installed is updated where it is.
+//! Its texts are in Spanish or English.
 
 use std::env::consts::EXE_SUFFIX;
 use std::ffi::OsString;
@@ -40,11 +41,20 @@ struct Choice {
     models: Option<PathBuf>,
     /// Add the firewall rules, which asks for an administrator. Only on a yes.
     firewall: bool,
+    /// The app starts on login, as the installer does unless told not to.
+    start: bool,
 }
 
 /// Whether the firewall rules of the IAMule in `program` exist.
 fn has_rules(program: &Path) -> bool {
     program.join(FIREWALL_MARKER).exists()
+}
+
+/// Whether to ask about starting on login: there is an app to start, and no installation
+/// has settled it yet (the installers leave the marker in `config`).
+fn asks_start(installer: &Path, config: &Path) -> bool {
+    let app = format!("iamule-app{EXE_SUFFIX}");
+    installer.with_file_name(app).is_file() && !config.join("autostart-set").exists()
 }
 
 impl Choice {
@@ -135,7 +145,16 @@ fn folder_args(installer: &Path, program: &Path, models: Option<&Path>) -> Vec<O
 /// not open the wizard again.
 fn install_args(installer: &Path, choice: &Choice) -> Vec<OsString> {
     let mut args = folder_args(installer, &choice.program, choice.models.as_deref());
-    if is_powershell(installer) {
+    let windows = is_powershell(installer);
+    if !choice.start {
+        let option = if windows {
+            "-NoAutostart"
+        } else {
+            "--no-autostart"
+        };
+        args.push(option.into());
+    }
+    if windows {
         if choice.firewall {
             args.push("-Firewall".into());
         }
@@ -186,6 +205,8 @@ struct Texts {
     enter: &'static str,
     ask_firewall: &'static str,
     firewall_note: &'static str,
+    ask_start: &'static str,
+    start_note: &'static str,
     yes: &'static str,
     yes_or_no: &'static str,
     no_rule_percent: &'static str,
@@ -226,6 +247,8 @@ const SPANISH: Texts = Texts {
     enter: "Intro",
     ask_firewall: "¿Dejas que otros equipos se conecten?",
     firewall_note: "Crea una regla en el cortafuegos; pide administrador.",
+    ask_start: "¿Arranco IAMule al iniciar sesión?",
+    start_note: "En segundo plano, con su icono en la bandeja.",
     yes: "Sí",
     yes_or_no: "Responde sí o no.",
     no_rule_percent: "La carpeta lleva un %, así que no se crea la regla del cortafuegos.",
@@ -266,6 +289,8 @@ const ENGLISH: Texts = Texts {
     enter: "Enter",
     ask_firewall: "Do you let other computers connect?",
     firewall_note: "Adds a firewall rule; asks for an administrator.",
+    ask_start: "Do I start IAMule when you log in?",
+    start_note: "In the background, with its icon in the tray.",
     yes: "Yes",
     yes_or_no: "Answer yes or no.",
     no_rule_percent: "The folder holds a %, so no firewall rule is added.",
@@ -415,12 +440,14 @@ impl<R: BufRead, W: Write> Prompt<R, W> {
     }
 
     /// The folders, unless IAMule is `installed` in `offered`; with `windows`, the
-    /// firewall, until its rules exist. `None` if the person gives up.
+    /// firewall, until its rules exist; with `asks_start`, starting on login. `None` if the
+    /// person gives up.
     fn choose(
         &mut self,
         offered: &Path,
         installed: bool,
         windows: bool,
+        asks_start: bool,
         current: &Path,
         problem: impl Fn(&Path, Option<&Path>) -> Option<String>,
     ) -> Result<Option<Choice>> {
@@ -428,6 +455,7 @@ impl<R: BufRead, W: Write> Prompt<R, W> {
             program: offered.to_path_buf(),
             models: None,
             firewall: false,
+            start: true,
         };
         if !installed {
             let texts = self.texts;
@@ -460,6 +488,12 @@ impl<R: BufRead, W: Write> Prompt<R, W> {
                 };
                 choice.firewall = firewall;
             }
+        }
+        if asks_start {
+            let Some(start) = self.yes(self.texts.ask_start, self.texts.start_note)? else {
+                return Ok(None);
+            };
+            choice.start = start;
         }
         Ok(Some(choice))
     }
@@ -586,7 +620,7 @@ fn models_folder(program: &Path, fallback: &Path) -> String {
 }
 
 /// The greeting, before any question.
-fn greeting(term: Term, texts: &Texts, installed: bool, windows: bool, program: &Path) -> String {
+fn greeting(term: Term, texts: &Texts, installed: bool, asks: bool) -> String {
     let will = if installed {
         texts.will_update
     } else {
@@ -597,8 +631,6 @@ fn greeting(term: Term, texts: &Texts, installed: bool, windows: bool, program: 
         term.strong(&format!("{will} {}.", env!("CARGO_PKG_VERSION"))),
         term.paint(GREY, texts.quick),
     ];
-    // Updating asks at most about the firewall.
-    let asks = !installed || (windows && !has_rules(program));
     if asks {
         lines.push(String::new());
         lines.push(term.paint(GREY, texts.press_enter));
@@ -654,7 +686,10 @@ pub fn run(args: SetupArgs) -> Result<()> {
     let offered = args.program_dir.as_path();
     let installed = offered.join(format!("iamule{EXE_SUFFIX}")).is_file();
     let windows = is_powershell(installer);
-    println!("{}", greeting(term, texts, installed, windows, offered));
+    let asks_start = asks_start(installer, &models_dir::config_dir()?);
+    // Updating asks only what is not settled yet.
+    let asks = !installed || asks_start || (windows && !has_rules(offered));
+    println!("{}", greeting(term, texts, installed, asks));
 
     let current = models_dir::current().path.clone();
     let mut prompt = Prompt {
@@ -663,9 +698,14 @@ pub fn run(args: SetupArgs) -> Result<()> {
         term,
         texts,
     };
-    let chosen = prompt.choose(offered, installed, windows, &current, |program, models| {
-        refusal(installer, program, models)
-    })?;
+    let chosen = prompt.choose(
+        offered,
+        installed,
+        windows,
+        asks_start,
+        &current,
+        |program, models| refusal(installer, program, models),
+    )?;
     let Some(choice) = chosen else {
         println!("\n  {}", texts.cancelled);
         std::process::exit(CANCELLED);
@@ -697,6 +737,17 @@ mod tests {
         installed: bool,
         windows: bool,
     ) -> (Option<Choice>, String) {
+        choose_all(typed, offered, installed, windows, false)
+    }
+
+    /// The same, asking about starting on login too if `asks_start`.
+    fn choose_all(
+        typed: &str,
+        offered: &Path,
+        installed: bool,
+        windows: bool,
+        asks_start: bool,
+    ) -> (Option<Choice>, String) {
         let mut prompt = Prompt {
             input: Cursor::new(typed.as_bytes().to_vec()),
             out: Vec::new(),
@@ -705,9 +756,14 @@ mod tests {
         };
         let current = std::env::temp_dir().join("modelos");
         let choice = prompt
-            .choose(offered, installed, windows, &current, |dir, _| {
-                dir.ends_with("taken").then(|| "taken ggml".into())
-            })
+            .choose(
+                offered,
+                installed,
+                windows,
+                asks_start,
+                &current,
+                |dir, _| dir.ends_with("taken").then(|| "taken ggml".into()),
+            )
             .unwrap();
         (choice, String::from_utf8(prompt.out).unwrap())
     }
@@ -720,6 +776,7 @@ mod tests {
             program: offered.clone(),
             models: None,
             firewall: true,
+            start: true,
         };
         assert_eq!(choice, Some(proposed));
         for part in ["¿Dónde instalo IAMule?", "cortafuegos", "programa ñ"] {
@@ -743,6 +800,7 @@ mod tests {
             program: other,
             models: None,
             firewall: false,
+            start: true,
         };
         assert_eq!(choice, Some(chosen));
         assert!(shown.contains("ggml"), "{shown}");
@@ -766,6 +824,30 @@ mod tests {
         assert_eq!(choose("", &offered, false, true).0, None);
         assert_eq!(choose("\n\n", &offered, false, true).0, None);
         assert_eq!(choose("", &offered, true, true).0, None);
+    }
+
+    #[test]
+    fn starting_on_login_is_asked_and_enter_says_yes() {
+        let offered = std::env::temp_dir().join("programa");
+        let start = |typed| choose_all(typed, &offered, true, false, true);
+        let (choice, shown) = start("\n");
+        assert_eq!(choice.map(|c| c.start), Some(true));
+        assert!(shown.contains(SPANISH.ask_start), "{shown}");
+        assert_eq!(start("no\n").0.map(|c| c.start), Some(false));
+        assert_eq!(start("").0, None);
+    }
+
+    #[test]
+    fn starting_on_login_is_asked_once_and_only_with_an_app() {
+        let zip = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let installer = zip.path().join("install.sh");
+        assert!(!asks_start(&installer, config.path()));
+        let app = zip.path().join(format!("iamule-app{EXE_SUFFIX}"));
+        std::fs::write(app, "").unwrap();
+        assert!(asks_start(&installer, config.path()));
+        std::fs::write(config.path().join("autostart-set"), "").unwrap();
+        assert!(!asks_start(&installer, config.path()));
     }
 
     #[test]
@@ -821,6 +903,7 @@ mod tests {
             program: PathBuf::from("/opt/a b"),
             models: None,
             firewall: false,
+            start: true,
         };
         let sh = Path::new("/z/install.sh");
         let ps1 = Path::new("/z/install.ps1");
@@ -849,6 +932,17 @@ mod tests {
                 "-Firewall",
                 "-Steps"
             ])
+        );
+        choice.models = None;
+        choice.firewall = false;
+        choice.start = false;
+        assert_eq!(
+            install_args(sh, &choice),
+            want(&["--install-dir", "/opt/a b", "--no-autostart"])
+        );
+        assert_eq!(
+            install_args(ps1, &choice),
+            want(&["-InstallDir", "/opt/a b", "-NoAutostart", "-Steps"])
         );
     }
 

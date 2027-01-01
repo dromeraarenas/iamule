@@ -394,7 +394,7 @@ msgstr ""
 msgid "Search the internet from the chat"
 msgstr ""
 
-msgid "Searches go from this computer to the chosen search engine (DuckDuckGo, or your SearXNG instance). Off by default."
+msgid "Searches go from this computer to the chosen search engine (DuckDuckGo, or your SearXNG instance). On from the start with Internet; with Local only, just if you turn it on."
 msgstr ""
 
 msgid "Your own SearXNG instance (optional)"

@@ -3,7 +3,7 @@
 # the GPU libraries of the archive (`cuda` and `ggml` folders), the `iamule` command in ~/.local/bin and a way to open the app (or the local panel,
 # if the archive has no app). Models are never moved or copied.
 #
-#   sh install.sh [--models-dir DIR] [--install-dir DIR]
+#   sh install.sh [--models-dir DIR] [--install-dir DIR] [--no-autostart]
 #
 # --check installs nothing: it says whether those folders can be used, `ok`, or why not as
 # a short code (`command-folder`, `character $`, `taken ggml`, `inside-program`,
@@ -14,11 +14,12 @@
 #
 # With a person at the terminal and no options, it opens the program's wizard
 # (`iamule setup`), which asks for the folders (not when IAMule is already installed) and
-# runs this script again with them.
+# about starting on login, and runs this script again with the answers.
 #
 # With the app, the first installation that knows how makes it start on login, in the
 # background (XDG autostart; a LaunchAgent on macOS). A marker in the configuration says it
-# was done once, so that an update never puts back what the person removed.
+# was done once, so that an update never puts back what the person removed. --no-autostart
+# leaves it off, and counts as that once.
 #
 # --update is what the app (and `iamule update`) run once a release is downloaded and its
 # signature checked: it writes `running` to --result-file at once (the app waits for that
@@ -42,8 +43,8 @@ say() { # Spanish, English
 }
 
 usage() {
-    say "uso: sh install.sh [--check] [--models-dir DIR] [--install-dir DIR]" \
-        "usage: sh install.sh [--check] [--models-dir DIR] [--install-dir DIR]" >&2
+    say "uso: sh install.sh [--check] [--models-dir DIR] [--install-dir DIR] [--no-autostart]" \
+        "usage: sh install.sh [--check] [--models-dir DIR] [--install-dir DIR] [--no-autostart]" >&2
     say "     sh install.sh --update [--install-dir DIR] [--wait-pid PID] [--result-file FILE] [--no-launch]" \
         "       sh install.sh --update [--install-dir DIR] [--wait-pid PID] [--result-file FILE] [--no-launch]" >&2
     exit 1
@@ -55,6 +56,7 @@ check=no
 wait_pid=""
 result_file=""
 launch=yes
+autostart=yes
 options=$#
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -71,6 +73,7 @@ while [ $# -gt 0 ]; do
         --update) update=yes; shift ;;
         --check) check=yes; shift ;;
         --no-launch) launch=no; shift ;;
+        --no-autostart) autostart=no; shift ;;
         *) usage ;;
     esac
 done
@@ -289,7 +292,10 @@ start_on_login() {
         esac
     fi
     marker="$config_dir/autostart-set"
-    if [ -e "$marker" ]; then
+    if [ "$autostart" = no ]; then
+        rm -f "$entry" && mkdir -p "$config_dir" &&
+            printf '%s\n' "$bin_dir/iamule-app" > "$marker"
+    elif [ -e "$marker" ]; then
         # Whose it is: uninstalling another copy leaves it.
         printf '%s\n' "$bin_dir/iamule-app" > "$marker"
         [ -f "$entry" ] || return 0

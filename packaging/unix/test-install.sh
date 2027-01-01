@@ -423,6 +423,10 @@ sh "$archive/install.sh" >/dev/null 2>&1
 check a_new_installation_turns_it_on_again starts "$auto_bin"
 sh "$auto_bin/uninstall.sh" >/dev/null 2>&1
 check uninstall_removes_the_autostart not_started
+sh "$archive/install.sh" --no-autostart >/dev/null 2>&1
+check told_not_to_it_does_not_start_on_login sh -c '[ ! -e "$1" ] && [ -e "$2" ]' _ "$auto" "$marker"
+update_it
+check an_update_keeps_that_no not_started
 # An installation from before this existed: its first update turns it on.
 sh "$archive/install.sh" >/dev/null 2>&1
 rm -f "$auto" "$marker"

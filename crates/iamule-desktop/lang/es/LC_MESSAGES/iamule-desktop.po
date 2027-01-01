@@ -394,8 +394,8 @@ msgstr "El chat envía tu sistema, CPU, RAM y GPU a quien responda. Apagado por 
 msgid "Search the internet from the chat"
 msgstr "Buscar en internet desde el chat"
 
-msgid "Searches go from this computer to the chosen search engine (DuckDuckGo, or your SearXNG instance). Off by default."
-msgstr "Las búsquedas salen de este equipo hacia el buscador elegido (DuckDuckGo, o tu instancia SearXNG). Apagado por defecto."
+msgid "Searches go from this computer to the chosen search engine (DuckDuckGo, or your SearXNG instance). On from the start with Internet; with Local only, just if you turn it on."
+msgstr "Las búsquedas salen de este equipo hacia el buscador elegido (DuckDuckGo, o tu instancia SearXNG). Con Internet viene encendido; con Solo local, solo si lo enciendes tú."
 
 msgid "Your own SearXNG instance (optional)"
 msgstr "Instancia SearXNG propia (opcional)"

@@ -551,6 +551,10 @@ try {
     Check 'a_new_installation_turns_it_on_again' { (Autostart) -eq $expected }
     $gone = Uninstall
     Check 'uninstall_removes_the_autostart' { $gone.Code -eq 0 -and $null -eq (Autostart) }
+    $null = Install @('-NoAutostart')
+    Check 'told_not_to_it_does_not_start_with_windows' { $null -eq (Autostart) -and (Test-Path $autoMarker) }
+    $null = Update
+    Check 'an_update_keeps_that_no' { $null -eq (Autostart) }
     # An installation from before this existed: its first update turns it on.
     $null = Install
     Forget-Autostart

@@ -32,8 +32,8 @@ use iamule_desktop::connection::{
 use iamule_desktop::control::{
     HARDWARE_FILE, LANGUAGE_FILE, Opening, SEARCH_FILE, SEARXNG_FILE, Switch, THEME_FILE,
     TRAY_FILE, control_view, explain, node_exe, opening, page_named, parse_args, read_on,
-    read_searxng, read_theme, read_tray, shows_welcome, starts_on_open, switch_internet,
-    system_has_tray,
+    read_search, read_searxng, read_theme, read_tray, shows_welcome, starts_on_open,
+    switch_internet, system_has_tray,
 };
 use iamule_desktop::cuda::{self, Cuda};
 use iamule_desktop::downloads::Downloads;
@@ -432,6 +432,8 @@ struct State {
     tell_hardware: Cell<bool>,
     /// Whether the chat may search the web, and where.
     search: Cell<bool>,
+    /// The person moved that switch: until then it follows the mode.
+    search_chosen: Cell<bool>,
     engine: RefCell<Engine>,
     /// Read the first time a chat that tells the model about it needs it.
     this_pc: OnceCell<Pc>,
@@ -572,6 +574,7 @@ impl State {
             tray: RefCell::new(None),
             tell_hardware: Cell::new(false),
             search: Cell::new(false),
+            search_chosen: Cell::new(false),
             engine: RefCell::new(Engine::DuckDuckGo),
             this_pc: OnceCell::new(),
             updates: Cell::new(false),
@@ -746,6 +749,23 @@ impl State {
     /// the questions are limited to some PCs, which a search would leave.
     fn searches(&self) -> bool {
         self.search.get() && !scope::closed(self.level.borrow().shown())
+    }
+
+    /// Until the person moves the switch of Settings, the chat searches on Internet and
+    /// not in Local mode, which promises to talk only to their network.
+    fn search_by_mode(&self, window: &AppWindow, internet: bool) {
+        if self.search_chosen.get() || self.search.get() == internet {
+            return;
+        }
+        self.set_search(window, internet);
+    }
+
+    /// The chat searches the web or not from now on: the switch, and what follows from it.
+    fn set_search(&self, window: &AppWindow, on: bool) {
+        self.search.set(on);
+        window.set_web_search(on);
+        self.apply_level();
+        self.update_system();
     }
 
     /// Gives the session who receives its questions, and what follows from that.
@@ -2085,7 +2105,10 @@ impl State {
         window.set_can_stop(view.can_stop);
         window.set_read_only(view.read_only);
         window.set_notice(view.notice.into());
-        window.set_internet(self.supervisor.borrow().mode() == Mode::Internet);
+        let internet = self.supervisor.borrow().mode() == Mode::Internet;
+        window.set_internet(internet);
+        // A node opened elsewhere may be in another mode than the saved one.
+        self.search_by_mode(window, internet && governance != Governance::Foreign);
         window.set_share(self.supervisor.borrow().share());
         window.set_download(self.supervisor.borrow().download());
         let step = self.connection_step(governance);
@@ -2370,7 +2393,10 @@ fn run(
     let tell_hardware = read_on(&beside(identity, HARDWARE_FILE));
     window.set_tell_hardware(tell_hardware);
     state.tell_hardware.set(tell_hardware);
-    let web_search = read_on(&beside(identity, SEARCH_FILE));
+    let chosen = read_search(&beside(identity, SEARCH_FILE));
+    state.search_chosen.set(chosen.is_some());
+    // Not chosen: `refresh` sets it from the mode.
+    let web_search = chosen.unwrap_or(false);
     let searxng = read_searxng(&beside(identity, SEARXNG_FILE));
     window.set_web_search(web_search);
     let shown = searxng.clone().unwrap_or_default();
@@ -3380,10 +3406,8 @@ fn run(
                 window.set_settings_notice(failure(&format!("could not write: {e:#}")).into());
                 return;
             }
-            window.set_web_search(on);
-            state.search.set(on);
-            state.apply_level();
-            state.update_system();
+            state.search_chosen.set(true);
+            state.set_search(&window, on);
             window.set_settings_notice("".into());
         }
     });
@@ -4368,6 +4392,27 @@ mod tests {
         state.refresh(&window);
         assert_eq!(window.get_connection().as_str(), "Parado");
         assert!(!window.get_connecting());
+    }
+
+    #[test]
+    fn the_chat_searches_on_internet_and_in_local_mode_only_if_chosen() {
+        i_slint_backend_testing::init_no_event_loop();
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(&dir);
+        let window = AppWindow::new().unwrap();
+        let in_mode = |internet| {
+            assert!(state.first_choice(internet, Some(false), true));
+            state.refresh(&window);
+            assert_eq!(window.get_web_search(), state.search.get());
+            state.search.get()
+        };
+        assert!(in_mode(true));
+        assert!(!in_mode(false));
+        // What the person chose stays in both modes.
+        state.search_chosen.set(true);
+        assert!(!in_mode(true));
+        state.set_search(&window, true);
+        assert!(in_mode(false));
     }
 
     #[test]
