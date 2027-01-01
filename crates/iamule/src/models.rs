@@ -1881,7 +1881,7 @@ pub fn ensure_for(
     for f in &todo {
         eprintln!("  {}  {}", f.name, human(f.size));
     }
-    if !assume_yes && !confirm("Download now? [Y/n] ")? {
+    if !assume_yes && !confirm_download()? {
         return Ok(false);
     }
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -2013,6 +2013,15 @@ pub(crate) enum Step<'a> {
 
 pub fn confirm(question: &str) -> Result<bool> {
     confirm_from(io::stdin().lock(), question)
+}
+
+/// Asks before a download just described on stderr.
+pub fn confirm_download() -> Result<bool> {
+    confirm(if crate::term::spanish() {
+        "¿Lo descargo ahora? [S/n] "
+    } else {
+        "Download now? [Y/n] "
+    })
 }
 
 /// `confirm` reading the answer from `input`: a console, a pipe or a test.

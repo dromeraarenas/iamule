@@ -24,6 +24,8 @@ use crate::ladder::Ladder;
 use crate::measure::Measured;
 use crate::models::ModelId;
 use crate::remote::Recomputed;
+use crate::screens::{self, Answer, Nobody};
+use crate::term::{self, GREY, Term};
 
 #[derive(Args)]
 pub struct AskArgs {
@@ -44,6 +46,17 @@ pub struct AskArgs {
     measure: Option<PathBuf>,
 }
 
+impl AskArgs {
+    /// The terminal the question is drawn on, only with a person reading both streams:
+    /// else each is written as ever, as `--local` always is.
+    pub fn screen(&self) -> Option<Term> {
+        (!self.local)
+            .then(term::stdout)
+            .flatten()
+            .and_then(|_| term::stderr())
+    }
+}
+
 /// Asks `model`, or without it the model the network serves.
 pub async fn run(
     args: AskArgs,
@@ -53,6 +66,7 @@ pub async fn run(
     status_file: &std::path::Path,
 ) -> Result<()> {
     ensure!(!args.prompt.trim().is_empty(), "the question is empty");
+    let screen = args.screen();
     let question = vec![Message {
         role: "user".into(),
         content: args.prompt,
@@ -69,7 +83,7 @@ pub async fn run(
         );
         let client = ChatClient::start(config, model, downloads).await?;
         let measure = args.measure.as_deref();
-        return generate_here(&client, model, question, args.max_tokens, measure).await;
+        return generate_here(&client, model, question, args.max_tokens, measure, None).await;
     }
     let asker = Asker::start(config, model, downloads)?.on_node(status_file);
     let asked = model;
@@ -78,29 +92,74 @@ pub async fn run(
     let model = asker
         .model_at(&reach, model, &Ladder::builtin().ids())
         .await;
-    if asked.is_none() {
-        eprintln!("Model: {model}, the one the network serves.");
+    match screen {
+        Some(term) => {
+            let text = term.lang.pick(
+                "Buscando quién puede contestar…",
+                "Looking for who can answer…",
+            );
+            eprintln!("  {}", term.paint(GREY, text));
+        }
+        None => {
+            if asked.is_none() {
+                eprintln!("Model: {model}, the one the network serves.");
+            }
+            eprintln!("Looking for nodes that can answer with {model}...");
+        }
     }
-    eprintln!("Looking for nodes that can answer with {model}...");
     let mut stdout = std::io::stdout();
     let terminal = stdout.is_terminal();
     let mut said = false;
     let mut asking_peer = None;
+    let mut answer = Answer::default();
+    // The last line said is a wait: the next one takes its place.
+    let mut waiting = false;
     let mut on = |heard: Heard<'_>| match heard {
         Heard::Text(text) => {
             said = true;
-            let _ = write!(stdout, "{}", printable(text, terminal));
+            waiting = false;
+            let text = printable(text, terminal);
+            match screen {
+                Some(term) => {
+                    if !answer.started {
+                        answer.started = true;
+                        eprintln!("\n{}", screens::answering(term, model));
+                    }
+                    let _ = write!(stdout, "{}", answer.push(&text));
+                }
+                None => {
+                    let _ = write!(stdout, "{text}");
+                }
+            }
             let _ = stdout.flush();
         }
         other => {
             // The text so far stops mid-line: what is told starts on a line of its own.
-            if matches!(other, Heard::Failed { said: true, .. }) {
+            let restarts = matches!(other, Heard::Failed { said: true, .. });
+            if restarts {
                 eprint!("\n\n");
             }
-            tell(&asker, &other, &mut asking_peer);
-            // The answer follows, set apart.
-            if matches!(other, Heard::Asking(_)) {
-                eprintln!();
+            match screen {
+                Some(term) => {
+                    if restarts {
+                        answer = Answer::default();
+                    }
+                    if let Some(line) = screens::heard(term, &other) {
+                        let over =
+                            std::mem::replace(&mut waiting, matches!(other, Heard::Waiting(_)));
+                        if over && waiting && term.colour.is_some() {
+                            eprint!("\x1b[A\x1b[2K");
+                        }
+                        eprintln!("{line}");
+                    }
+                }
+                None => {
+                    tell(&asker, &other, &mut asking_peer);
+                    // The answer follows, set apart.
+                    if matches!(other, Heard::Asking(_)) {
+                        eprintln!();
+                    }
+                }
             }
         }
     };
@@ -114,49 +173,79 @@ pub async fn run(
         conversation: Some(new_session()),
     };
     let answered = asker.ask_at(&reach, asking, Restart::Always, &mut on).await;
-    match answered {
+    let result = match answered {
         Ok(answered) => {
             println!();
             let done = &answered.completion;
-            eprintln!(
-                "\n{} tokens in {:.1} s ({:.2} tok/s), written by {}",
-                done.stats.tokens,
-                done.stats.elapsed.as_secs_f64(),
-                done.stats.tokens_per_sec(),
-                answered.by
-            );
+            match screen {
+                Some(term) => {
+                    let seconds = done.stats.elapsed.as_secs_f64();
+                    eprintln!("\n{}", screens::answered(term, answer.words, seconds));
+                }
+                None => eprintln!(
+                    "\n{} tokens in {:.1} s ({:.2} tok/s), written by {}",
+                    done.stats.tokens,
+                    done.stats.elapsed.as_secs_f64(),
+                    done.stats.tokens_per_sec(),
+                    answered.by
+                ),
+            }
             Ok(())
         }
         Err(e) if is_left_to_this_machine(&e) => {
             // The level may have been lowered while the network was asked.
-            let Some(all) = WholeNetwork::of(asker.again(&reach).level()) else {
-                return Err(e);
-            };
-            if said {
-                eprintln!("\n\n[the answer starts over on this machine]");
+            match WholeNetwork::of(asker.again(&reach).level()) {
+                None => Err(e),
+                Some(all) => {
+                    if said && screen.is_none() {
+                        eprintln!("\n\n[the answer starts over on this machine]");
+                    }
+                    match screen {
+                        Some(term) => {
+                            let text = term.lang.pick(
+                                "Nadie más puede escribirla: la escribe este PC.",
+                                "Nobody else can write it: this PC does.",
+                            );
+                            eprintln!("  {}", term.paint(GREY, text));
+                        }
+                        None => eprintln!(
+                            "{e}: this machine writes the answer itself, the nodes running the layers."
+                        ),
+                    }
+                    generate_here(
+                        &asker.local(all),
+                        Some(model),
+                        question,
+                        args.max_tokens,
+                        None,
+                        screen,
+                    )
+                    .await
+                }
             }
-            eprintln!("{e}: this machine writes the answer itself, the nodes running the layers.");
-            generate_here(
-                &asker.local(all),
-                Some(model),
-                question,
-                args.max_tokens,
-                None,
-            )
-            .await
         }
         Err(e) => Err(e),
+    };
+    // On a terminal, nobody answering is explained rather than dumped.
+    if let (Some(term), Err(e)) = (screen, &result)
+        && let Some(why) = Nobody::of(e)
+    {
+        eprintln!("{}", screens::nobody(term, why));
+        std::process::exit(1);
     }
+    result
 }
 
 /// Answers `question` with `client`, which generates here: with `model`, or
 /// without it the model the network serves. Appends where the time went to `measure`.
+/// With `screen`, it says on the terminal only what a person asking needs.
 async fn generate_here(
     client: &ChatClient,
     model: Option<ModelId>,
     question: Vec<Message>,
     max_tokens: usize,
     measure: Option<&Path>,
+    screen: Option<Term>,
 ) -> Result<()> {
     let model = match model {
         Some(model) => model,
@@ -166,26 +255,41 @@ async fn generate_here(
             model
         }
     };
-    eprintln!("Drafting with {}.", client.drafts_with(model).await?);
-    eprintln!("Looking for nodes serving {model}...");
+    let drafts = client.drafts_with(model).await?;
+    if screen.is_none() {
+        eprintln!("Drafting with {drafts}.");
+        eprintln!("Looking for nodes serving {model}...");
+    }
     let chain = client
-        .wait_for_chain(model, COVERAGE_WAIT, |missing| {
-            eprintln!(
+        .wait_for_chain(model, COVERAGE_WAIT, |missing| match screen {
+            Some(term) => {
+                let text = term.lang.pick(
+                    "Todavía falta parte del modelo en la red; espero un poco…",
+                    "Part of the model is still missing; waiting a little…",
+                );
+                eprintln!("  {}", term.paint(GREY, text));
+            }
+            None => eprintln!(
                 "  not covered yet: {missing}. Waiting up to {} s for nodes to take it, longer while they take pieces of it...",
                 COVERAGE_WAIT.as_secs()
-            );
+            ),
         })
         .await?
         .map_err(|missing| no_chain(&missing, client.connected()))?;
-    for (peer, tramo) in &chain {
-        let rtt = rtt_ms(client.rtt(peer));
-        eprintln!(
-            "  layers {:>2}..{:<2} on {peer} (rtt {rtt})",
-            tramo.layers.start, tramo.layers.end
-        );
+    match screen {
+        Some(term) => eprintln!("\n{}", screens::answering(term, model)),
+        None => {
+            for (peer, tramo) in &chain {
+                let rtt = rtt_ms(client.rtt(peer));
+                eprintln!(
+                    "  layers {:>2}..{:<2} on {peer} (rtt {rtt})",
+                    tramo.layers.start, tramo.layers.end
+                );
+            }
+            eprintln!();
+        }
     }
-
-    eprintln!();
+    let mut answer = Answer::default();
     let mut stdout = std::io::stdout();
     let terminal = stdout.is_terminal();
     let mut prepared = client
@@ -205,13 +309,22 @@ async fn generate_here(
             prepared,
             |text| {
                 first_text.get_or_insert_with(|| started.elapsed());
-                let _ = write!(stdout, "{}", printable(text, terminal));
+                let text = printable(text, terminal);
+                let _ = match screen {
+                    Some(_) => write!(stdout, "{}", answer.push(&text)),
+                    None => write!(stdout, "{text}"),
+                };
                 let _ = stdout.flush();
             },
             None,
         )
         .await?;
     println!();
+    if let Some(term) = screen {
+        let seconds = done.stats.elapsed.as_secs_f64();
+        eprintln!("\n{}", screens::answered(term, answer.words, seconds));
+        return Ok(());
+    }
     eprintln!(
         "\n{} tokens in {:.1} s ({:.2} tok/s{}) through {} node{}{}",
         done.stats.tokens,
@@ -252,7 +365,7 @@ async fn generate_here(
 /// The model's text as written to stdout. On a terminal it loses the control characters
 /// other than newlines and tabs, with which the node that writes the answer could rewrite
 /// lines, the title or the clipboard; redirected, it stays exact.
-fn printable(text: &str, terminal: bool) -> Cow<'_, str> {
+pub(crate) fn printable(text: &str, terminal: bool) -> Cow<'_, str> {
     let unwanted = |c: char| c.is_control() && c != '\n' && c != '\t';
     if terminal && text.contains(unwanted) {
         text.replace(unwanted, "").into()

@@ -1,4 +1,6 @@
 import { Palette } from "std-widgets.slint";
+// Bitter, for the greeting and the big titles: only its semi-bold (600) comes with the app.
+import "fonts/bitter-semibold.ttf";
 
 // Colors of the app. `mode` is "dark", "light" or "system"; the window sets it.
 export global Theme {
@@ -6,7 +8,6 @@ export global Theme {
     out property <bool> dark: mode == "dark" || (mode == "system" && Palette.color-scheme == ColorScheme.dark);
     out property <color> background: dark ? #111318 : #f5f6f8;
     out property <color> surface: dark ? #1a1d24 : #ffffff;
-    out property <color> sidebar: dark ? #0c0e12 : #e9ebf0;
     out property <color> text: dark ? #e6e8ee : #1b1d22;
     out property <color> muted: dark ? #8b90a0 : #5c6170;
     out property <color> accent: dark ? #4f8cff : #2563eb;
@@ -17,11 +18,15 @@ export global Theme {
     out property <color> overlay: #000000a0;
     // The gleam that runs along the loading bar.
     out property <color> shine: #ffffff90;
+    // The light of the step under way, on the road of the startup.
+    out property <color> glow: #ffe08a;
     out property <color> ok: dark ? #4ade80 : #15803d;
     out property <color> warn: dark ? #fbbf24 : #b45309;
     out property <color> bad: dark ? #fb7185 : #b91c1c;
     out property <length> space-xs: 4px;
     out property <length> space-s: 8px;
+    // The edge of the sidebar: around its entries.
+    out property <length> space-nav: 6px;
     out property <length> space-m: 12px;
     out property <length> space-l: 16px;
     out property <length> space-xl: 24px;
@@ -29,11 +34,14 @@ export global Theme {
     out property <length> radius-s: 4px;
     out property <length> radius-m: 8px;
     out property <length> radius-l: 12px;
+    out property <length> radius-xl: 20px;
     out property <length> font-small: 12px;
     out property <length> font-body: 14px;
     out property <length> font-title: 18px;
     out property <length> font-hero: 24px;
+    out property <length> font-greeting: 30px;
     out property <string> font-family: "system-ui, sans-serif";
+    out property <string> font-display: "Bitter";
     out property <string> font-mono: "Consolas, Menlo, monospace";
     // The fluent scrollbar is 8px wide, 4px from the edge, and it floats over the content.
     out property <length> scrollbar: 12px;

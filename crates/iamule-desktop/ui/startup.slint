@@ -1,7 +1,6 @@
 // The startup screen: what the node is loading, until everything is ready.
-import { Button, Spinner } from "std-widgets.slint";
+import { Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Bar } from "models.slint";
 
 // How one step of the list stands.
 export enum StartupMark { pending, running, done, skipped }
@@ -12,13 +11,142 @@ export struct StartupRow {
     note: string,
 }
 
+// A light that swells and fades around the step under way.
+component Beat inherits Rectangle {
+    in property <color> light;
+    in property <length> size;
+    property <float> beat: mod(animation-tick(), 1.6s) / 1.6s;
+    width: 0px;
+    height: 0px;
+    Rectangle {
+        x: -self.width / 2;
+        y: -self.height / 2;
+        width: root.size * (0.4 + 0.6 * root.beat);
+        height: self.width;
+        border-radius: self.width / 2;
+        background: root.light;
+        opacity: 0.6 * (1 - root.beat);
+    }
+}
+
+// Three dots that hop one after another: something is under way.
+component Dots inherits HorizontalLayout {
+    spacing: Theme.space-xs;
+    for i in 3: Rectangle {
+        // Each hops in its third of the first half of the turn; then they rest.
+        property <float> turn: mod(animation-tick() + (2 - i) * 160ms, 1.2s) / 1.2s;
+        width: 5px;
+        Rectangle {
+            y: parent.height - self.height - (parent.turn < 0.4 ? Theme.space-s * sin(parent.turn / 0.4 * 180deg) : 0px);
+            width: 5px;
+            height: 5px;
+            border-radius: self.width / 2;
+            background: Theme.accent;
+        }
+    }
+}
+
+// The road to the stable: the mule walks it as the steps are done, and it is the progress bar.
+component Road inherits Rectangle {
+    // How far along the mule is, from 0 to 1.
+    in property <float> way;
+    // The step under way, 4 for none: its post beats, or the window of the stable for the last.
+    in property <int> step: 4;
+    // Where the mule is drawn: it walks up to `way`.
+    property <float> walked: root.way;
+    animate walked {
+        duration: 900ms;
+        easing: ease-in-out;
+    }
+    property <bool> walking: root.way - root.walked > 0.001;
+    property <bool> stride;
+    // The drawings are 1600 wide and 600 high; this is one of their units.
+    property <length> unit: root.width / 1600;
+    // The road of the drawings, two curves that go evenly to the right.
+    property <float> at: 190 + 1140 * root.walked;
+    property <float> t: root.at < 860 ? (root.at - 170) / 690 : (root.at - 860) / 540;
+    property <float> road: root.at < 860
+        ? (1 - root.t) * (1 - root.t) * 548 + 2 * root.t * (1 - root.t) * 486 + root.t * root.t * 530
+        : (1 - root.t) * (1 - root.t) * 530 + 2 * root.t * (1 - root.t) * 564 + root.t * root.t * 500;
+
+    clip: true;
+    accessible-role: progress-indicator;
+    accessible-label: @tr("Getting ready…");
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    accessible-value: round(root.way * 100);
+    Timer {
+        interval: 180ms;
+        running: root.walking;
+        triggered => {
+            root.stride = !root.stride;
+        }
+    }
+    // A low window shows less sky.
+    scene := Rectangle {
+        y: parent.height - self.height;
+        height: 600 * root.unit;
+        Image {
+            width: 100%;
+            height: 100%;
+            image-fit: fill;
+            source: Theme.dark ? @image-url("covers/road-dark.svg") : @image-url("covers/road-light.svg");
+            accessible-role: none;
+        }
+        if root.step < 4: Beat {
+            x: (root.step == 0 ? 310 : root.step == 1 ? 530 : root.step == 2 ? 1055 : 1410) * root.unit;
+            y: (root.step == 0 ? 464 : root.step == 1 ? 449 : root.step == 2 ? 476 : 355) * root.unit;
+            size: 90 * root.unit;
+            light: Theme.glow;
+        }
+        // The road already walked, with its posts lit.
+        Rectangle {
+            x: 0px;
+            width: root.at * root.unit;
+            clip: true;
+            Image {
+                x: 0px;
+                width: scene.width;
+                height: scene.height;
+                image-fit: fill;
+                source: @image-url("covers/road-done.svg");
+                accessible-role: none;
+            }
+        }
+        Image {
+            width: 218 * root.unit;
+            height: 234 * root.unit;
+            x: root.at * root.unit - self.width / 2;
+            y: (root.road + 10) * root.unit - self.height * 0.966;
+            image-fit: fill;
+            source: root.walking ? (root.stride ? @image-url("covers/mule-walk-1.svg") : @image-url("covers/mule-walk-2.svg"))
+                : root.way >= 1 ? @image-url("covers/mule-home.svg")
+                : @image-url("covers/mule-stand.svg");
+            accessible-role: none;
+        }
+    }
+}
+
 export component StartupPage inherits Rectangle {
     in property <[StartupRow]> rows;
     in property <string> problem;
+    // Nothing is under way any more: no light beats.
+    in property <bool> stopped;
     // The load under way: its line, empty for none, and how much of it is done.
     in property <string> load;
     in property <float> fraction;
     callback skip();
+    // The first step still to do, 4 for none, says where the mule is; loading the model is
+    // the long stretch.
+    property <int> step: root.ahead(0) ? 0 : root.ahead(1) ? 1 : root.ahead(2) ? 2 : root.ahead(3) ? 3 : 4;
+    property <float> way: root.step == 0 ? 0
+        : root.step == 1 ? 0.21
+        : root.step == 2 ? 0.4 + 0.46 * clamp(root.fraction, 0, 1)
+        : root.step == 3 ? 0.86
+        : 1;
+    pure function ahead(step: int) -> bool {
+        root.rows[step].mark == StartupMark.pending || root.rows[step].mark == StartupMark.running
+    }
 
     background: Theme.background;
     // Takes the clicks and the keys, so none reaches what is underneath.
@@ -31,90 +159,100 @@ export component StartupPage inherits Rectangle {
     init => {
         keys.focus();
     }
-    // The title and the steps, as wide as their texts, so that what is seen is centred.
-    // Nothing else takes part: a note or a problem appearing moves none of it.
-    steps := VerticalLayout {
-        x: (root.width - self.width) / 2;
-        // One down: the room under the last label is wider than over the title's ink.
-        y: (root.height - self.height) / 2 + 1px;
-        width: self.preferred-width;
-        height: self.preferred-height;
-        spacing: Theme.space-l;
-        Text {
-            text: @tr("Getting ready…");
-            color: Theme.text;
-            font-size: Theme.font-title;
-            font-weight: 700;
-        }
-        for row in root.rows: HorizontalLayout {
-            spacing: Theme.space-m;
-            Rectangle {
-                width: 24px;
-                height: 24px;
-                if row.mark == StartupMark.running: Spinner {
-                    width: 24px;
-                    height: 24px;
-                    indeterminate: true;
-                }
-                if row.mark != StartupMark.running: Text {
-                    width: 24px;
-                    height: 24px;
-                    text: row.mark == StartupMark.done ? "✓" : row.mark == StartupMark.skipped ? "–" : "○";
-                    color: row.mark == StartupMark.done ? Theme.ok : Theme.muted;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    accessible-role: none;
-                }
-            }
-            Rectangle {
-                min-width: bold.preferred-width;
-                Text {
-                    width: 100%;
-                    height: 100%;
-                    text: row.label;
-                    color: row.mark == StartupMark.running || row.mark == StartupMark.done ? Theme.text : Theme.muted;
-                    font-weight: row.mark == StartupMark.running ? 700 : 400;
-                    vertical-alignment: center;
-                }
-                // Keeps the room of the running step's weight, so the list never shifts.
-                bold := Text {
-                    visible: false;
-                    text: row.label;
-                    font-weight: 700;
-                    accessible-role: none;
-                }
-            }
-        }
+    road := Road {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        // Never so high that the texts do not fit under it.
+        height: min(root.width * 0.375, root.height - 240px);
+        way: root.way;
+        step: root.stopped ? 4 : root.step;
     }
-    // Under the list, centred: what the step of the model says, and the way out.
+    // Under the road, centred: the step under way, the four steps, and what they say. The
+    // notes come last, so that one appearing moves nothing.
     VerticalLayout {
         x: (root.width - self.width) / 2;
-        y: steps.y + steps.height + Theme.space-l;
-        width: min(460px, root.width - 2 * Theme.space-l);
+        y: road.height + Theme.space-s;
+        width: root.width - 2 * Theme.space-l;
         height: self.preferred-height;
-        spacing: Theme.space-m;
-        for row in root.rows: VerticalLayout {
-            if row.note != "": Text {
-                text: row.note;
-                color: Theme.muted;
-                font-size: Theme.font-small;
-                horizontal-alignment: center;
-                wrap: word-wrap;
+        spacing: Theme.space-l;
+        Rectangle {
+            height: title.preferred-height;
+            title := Text {
+                text: root.step == 4 ? @tr("Getting ready…") : root.rows[root.step].label;
+                color: Theme.text;
+                font-family: Theme.font-display;
+                font-size: Theme.font-greeting;
+                font-weight: 600;
+            }
+            // Beside the title, which stays centred by itself; on its baseline.
+            if root.step < 4 && !root.stopped: Dots {
+                x: title.x + title.width + Theme.space-s;
+                y: 0px;
+                width: self.preferred-width;
+                height: title.height * 0.78;
             }
         }
-        if root.load != "": VerticalLayout {
-            spacing: Theme.space-xs;
-            Text {
-                text: root.load;
-                color: Theme.muted;
-                font-size: Theme.font-small;
-                horizontal-alignment: center;
-                wrap: word-wrap;
+        HorizontalLayout {
+            alignment: center;
+            spacing: Theme.space-xl;
+            for row in root.rows: HorizontalLayout {
+                spacing: Theme.space-s;
+                Rectangle {
+                    width: Theme.space-m;
+                    if row.mark != StartupMark.running: Text {
+                        text: row.mark == StartupMark.done ? "✓" : row.mark == StartupMark.skipped ? "–" : "○";
+                        color: row.mark == StartupMark.done ? Theme.ok : Theme.muted;
+                        accessible-role: none;
+                    }
+                    if row.mark == StartupMark.running && !root.stopped: Beat {
+                        x: parent.width / 2;
+                        y: parent.height / 2;
+                        size: 26px;
+                        light: Theme.accent;
+                    }
+                    if row.mark == StartupMark.running: Rectangle {
+                        width: Theme.space-s;
+                        height: self.width;
+                        border-radius: self.width / 2;
+                        background: Theme.accent;
+                    }
+                }
+                Rectangle {
+                    min-width: bold.preferred-width;
+                    min-height: bold.preferred-height;
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: row.label;
+                        color: row.mark == StartupMark.running || row.mark == StartupMark.done ? Theme.text : Theme.muted;
+                        font-weight: row.mark == StartupMark.running ? 700 : 400;
+                        vertical-alignment: center;
+                    }
+                    // Keeps the room of the running step's weight, so the list never shifts.
+                    bold := Text {
+                        visible: false;
+                        text: row.label;
+                        font-weight: 700;
+                        accessible-role: none;
+                    }
+                }
             }
-            Bar {
-                height: 6px;
-                fraction: root.fraction;
-                fill: Theme.accent;
+        }
+        if root.load != "": Text {
+            text: root.load;
+            color: Theme.muted;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        VerticalLayout {
+            for row in root.rows: VerticalLayout {
+                if row.note != "": Text {
+                    text: row.note;
+                    color: Theme.muted;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
             }
         }
         if root.problem != "": VerticalLayout {

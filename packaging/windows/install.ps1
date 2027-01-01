@@ -11,12 +11,20 @@
 # status 1, also written to -ResultFile. The rules live only here; setup.exe asks this way
 # and translates the code.
 #
+# With a person at the terminal and no option at all (install.cmd, double-clicked), it opens
+# the program's wizard (`iamule setup`), which asks for the folders, the firewall and the
+# start with Windows, and
+# runs this script again with the answers. -Firewall adds the rules of firewall.ps1, which
+# asks for an administrator; refused, IAMule stays installed without firewall.txt in the
+# program folder. -FirewallLog (the tests) only writes the command down.
+#
 # The root parameters only change where it writes; the tests use them so the real PATH,
 # Start menu and registry stay untouched. -NoLaunch keeps it from opening the app at the end.
 #
 # IAMule starts with Windows, in the background: a value in the user's Run key, written
 # once per installation (a marker in the configuration says so), so that an update never
-# puts back what the person removed. -RunKey is where; only the real installation (the
+# puts back what the person removed. -NoAutostart leaves it off, and counts as that once.
+# -RunKey is where; only the real installation (the
 # default -UninstallKey) writes the real one.
 #
 # -Update is what the app (and `iamule update`) run once a release is downloaded and its
@@ -41,7 +49,10 @@ param(
     [switch]$Pause,
     # setup.exe: say which operation is next, for its list of steps.
     [switch]$Steps,
-    [string]$RunKey = ''
+    [string]$RunKey = '',
+    [switch]$NoAutostart,
+    [switch]$Firewall,
+    [string]$FirewallLog = ''
 )
 $ErrorActionPreference = 'Stop'
 if (-not $RunKey -and $UninstallKey -eq 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\IAMule') {
@@ -93,6 +104,23 @@ function Get-NewVersion {
         throw "iamule.exe next to this installer does not run on this PC"
     }
     ($text -replace '^\s*iamule\s*', '' -replace '\s*\(.*\)\s*$', '').Trim()
+}
+
+# A person at the terminal and nothing said: the wizard asks, then runs this script again
+# with the answers. It offers the folder IAMule is installed in, if any.
+function Test-AsksPerson([int]$options, [bool]$inputRedirected, [bool]$outputRedirected) {
+    $options -eq 0 -and -not $inputRedirected -and -not $outputRedirected -and [Environment]::UserInteractive
+}
+if (Test-AsksPerson $PSBoundParameters.Count ([Console]::IsInputRedirected) ([Console]::IsOutputRedirected)) {
+    $null = Get-NewVersion
+    $offered = $InstallDir
+    if (Test-Path -LiteralPath $UninstallKey) {
+        $there = (Get-ItemProperty -LiteralPath $UninstallKey).InstallLocation
+        if ($there -and (Test-Path -LiteralPath (Join-Path $there 'iamule.exe'))) { $offered = $there }
+    }
+    # A final backslash would escape the closing quote of the argument.
+    & $source setup --installer $PSCommandPath --program-dir $offered.TrimEnd('\')
+    exit $LASTEXITCODE
 }
 
 # The program's files under $dir, those in cuda and ggml included. Only what is
@@ -200,7 +228,11 @@ function Set-Autostart {
         if (-not (Test-Path -LiteralPath $RunKey)) { New-Item -Path $RunKey -Force | Out-Null }
         $current = (Get-Item -LiteralPath $RunKey).GetValue('IAMule', $null)
         if ((Test-Path -LiteralPath $marker) -and $null -eq $current) { return }
-        Set-ItemProperty -LiteralPath $RunKey -Name 'IAMule' -Value $command -Type String
+        if (-not $NoAutostart) {
+            Set-ItemProperty -LiteralPath $RunKey -Name 'IAMule' -Value $command -Type String
+        } elseif ($null -ne $current) {
+            Remove-ItemProperty -LiteralPath $RunKey -Name 'IAMule'
+        }
         New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
         [IO.File]::WriteAllText($marker, '')
     } catch {
@@ -363,6 +395,18 @@ if ($ModelsDir) {
     # The binary decides: it adopts the folder only if it holds IAMule models.
     & (Join-Path $InstallDir 'iamule.exe') models --adopt $beside
     if ($LASTEXITCODE -ne 0) { throw "iamule models --adopt failed" }
+}
+
+# The firewall rules, only on a yes to the wizard (setup.exe adds its own). Refused, or
+# with a folder that gets no rule, IAMule stays installed.
+if ($Firewall) {
+    Step 'firewall'
+    . (Join-Path $here 'firewall.ps1')
+    if (Invoke-Firewall (Get-FirewallCommand $InstallDir) $FirewallLog) {
+        [IO.File]::WriteAllText((Join-Path $InstallDir $FirewallMarker), 'IAMule')
+    } else {
+        Write-Host 'The firewall rule was not added: other computers may not be able to connect to this one.'
+    }
 }
 
 # 8. What next.

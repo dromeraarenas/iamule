@@ -2,6 +2,7 @@ import { Button, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icon } from "icon.slint";
 import { Sidebar, Page } from "sidebar.slint";
+import { Cover } from "cover.slint";
 import { AboutPage } from "about.slint";
 import { NetworkPage, PeerRow } from "network.slint";
 import { AgentRow, ActivityRow, AllowedFolder } from "agents.slint";
@@ -17,7 +18,7 @@ export { StartupRow, StartupMark }
 export { QuestionWindow, AskedCall, AllowedFolder }
 export { OwnPcs, OwnPc, OwnGroup }
 
-export { Page, Theme, TransferRow, PeerRow, DiskRow, ChatModelState, ModelRow, NodeRow, SegmentRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, FileRow, QueuedRow, ChatBlock, BlockKind, ModelChoice }
+export { Page, Theme, Cover, TransferRow, PeerRow, DiskRow, ChatModelState, ModelRow, NodeRow, SegmentRow, AgentRow, ActivityRow, ChatRow, ChatMessageRow, FileRow, QueuedRow, ChatBlock, BlockKind, ModelChoice }
 
 // A band over the page, of the color of what it says.
 component Band inherits Rectangle {
@@ -95,6 +96,8 @@ export component AppWindow inherits Window {
         && !root.dialog-open && !ChatModelState.reading;
     in property <[StartupRow]> startup-rows;
     in property <string> startup-problem;
+    // A process is gone: the startup stands still.
+    in property <bool> startup-stopped;
     in property <string> startup-load;
     in property <float> startup-fraction;
     callback startup-skip();
@@ -305,190 +308,205 @@ export component AppWindow inherits Window {
         root.gpu-draft = root.gpu-share;
     }
 
+    // The column of the sidebar goes on beside the bands.
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: sidebar.width;
+        height: root.height;
+        background: Theme.surface;
+    }
+
     HorizontalLayout {
-        // Keeps the place of the Sidebar, which is declared after the pages to be drawn above them.
-        Rectangle {
+        // Keeps the place of the Sidebar, which is declared after the pages to be drawn above
+        // them. Home has its own column under it.
+        if root.page != Page.home: Rectangle {
             width: sidebar.width;
         }
         VerticalLayout {
-            // An error is a slim band with an icon and its text, never an illustration.
-            if root.notice != "": Band {
-                tint: Theme.bad;
-                Icon {
-                    source: @image-url("icons/warning.svg");
-                    colorize: Theme.bad;
-                    size: 20px;
-                }
-                Text {
-                    text: root.notice;
-                    color: Theme.text;
-                    wrap: word-wrap;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-            }
-            if root.offline-notice != "": Band {
-                tint: Theme.warn;
-                Icon {
-                    source: @image-url("icons/warning.svg");
-                    colorize: Theme.warn;
-                    size: 20px;
-                }
-                Text {
-                    text: root.offline-notice;
-                    color: Theme.text;
-                    wrap: word-wrap;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    accessible-role: text;
-                    accessible-label: self.text;
-                }
-            }
-            if root.page == Page.home && root.reach-notice != "": Band {
-                tint: (root.reach-open ? Theme.ok : Theme.warn);
-                if !root.reach-open: Icon {
-                    source: @image-url("icons/warning.svg");
-                    colorize: Theme.warn;
-                    size: 20px;
-                }
-                Text {
-                    text: root.reach-notice;
-                    color: Theme.text;
-                    wrap: word-wrap;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    accessible-role: text;
-                    accessible-label: self.text;
-                }
-                if !root.reach-open: VerticalLayout {
-                    alignment: center;
-                    Button {
-                        text: @tr("Try opening the port again");
-                        enabled: !root.read-only && !root.reach-checking;
-                        clicked => {
-                            root.port-retry();
-                        }
+            bands := VerticalLayout {
+                vertical-stretch: 0;
+                // Beside the sidebar, which Home draws over its column.
+                padding-left: root.page == Page.home ? sidebar.width : 0px;
+                // An error is a slim band with an icon and its text, never an illustration.
+                if root.notice != "": Band {
+                    tint: Theme.bad;
+                    Icon {
+                        source: @image-url("icons/warning.svg");
+                        colorize: Theme.bad;
+                        size: 20px;
                     }
-                }
-            }
-            if (root.page == Page.home || root.page == Page.network) && root.review-notice != "": Band {
-                tint: Theme.accent;
-                Text {
-                    text: root.review-notice;
-                    color: Theme.text;
-                    wrap: word-wrap;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    accessible-role: text;
-                    accessible-label: self.text;
-                }
-            }
-            // On the home screen an icon beside the model says it.
-            if root.page != Page.home && root.this-pc-line != "": Band {
-                tint: !root.has-duty ? Theme.muted : root.duty-pinned ? Theme.warn : Theme.accent;
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
-                    spacing: Theme.space-xs;
                     Text {
-                        text: root.this-pc-line;
+                        text: root.notice;
                         color: Theme.text;
                         wrap: word-wrap;
-                        accessible-role: text;
-                        accessible-label: self.text;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
                     }
-                    if root.page == Page.network && root.network-line != "": Text {
-                        text: root.network-line;
-                        color: Theme.muted;
-                        font-size: Theme.font-small;
+                }
+                if root.offline-notice != "": Band {
+                    tint: Theme.warn;
+                    Icon {
+                        source: @image-url("icons/warning.svg");
+                        colorize: Theme.warn;
+                        size: 20px;
+                    }
+                    Text {
+                        text: root.offline-notice;
+                        color: Theme.text;
                         wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
                         accessible-role: text;
                         accessible-label: self.text;
                     }
                 }
-                if root.has-duty: VerticalLayout {
-                    alignment: center;
-                    Button {
-                        text: root.duty-pinned ? @tr("Back to Auto") : @tr("Back to Auto now");
-                        // A node run by hand keeps its pin; a loan of ours can always end.
-                        enabled: (!root.read-only || !root.duty-pinned) && root.can-back-to-auto;
-                        clicked => {
-                            root.back-to-auto();
+                if root.page == Page.home && root.reach-notice != "": Band {
+                    tint: (root.reach-open ? Theme.ok : Theme.warn);
+                    if !root.reach-open: Icon {
+                        source: @image-url("icons/warning.svg");
+                        colorize: Theme.warn;
+                        size: 20px;
+                    }
+                    Text {
+                        text: root.reach-notice;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
+                    if !root.reach-open: VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: @tr("Try opening the port again");
+                            enabled: !root.read-only && !root.reach-checking;
+                            clicked => {
+                                root.port-retry();
+                            }
                         }
                     }
                 }
-            }
-            if root.duty-error != "": Band {
-                tint: Theme.warn;
-                Text {
-                    text: root.duty-error;
-                    color: Theme.text;
-                    wrap: word-wrap;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    accessible-role: text;
-                    accessible-label: self.text;
+                if (root.page == Page.home || root.page == Page.network) && root.review-notice != "": Band {
+                    tint: Theme.accent;
+                    Text {
+                        text: root.review-notice;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
                 }
-            }
-            if root.unpinned-text != "": Band {
-                tint: Theme.accent;
-                Text {
-                    text: root.unpinned-text;
-                    color: Theme.text;
-                    wrap: word-wrap;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    accessible-role: text;
-                    accessible-label: self.text;
-                }
-                VerticalLayout {
-                    alignment: center;
-                    Button {
-                        text: @tr("Pin it again");
-                        enabled: root.can-pin-again && !root.read-only;
-                        clicked => {
-                            root.pin-again();
+                // On the home screen an icon beside the model says it.
+                if root.page != Page.home && root.this-pc-line != "": Band {
+                    tint: !root.has-duty ? Theme.muted : root.duty-pinned ? Theme.warn : Theme.accent;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: Theme.space-xs;
+                        Text {
+                            text: root.this-pc-line;
+                            color: Theme.text;
+                            wrap: word-wrap;
+                            accessible-role: text;
+                            accessible-label: self.text;
+                        }
+                        if root.page == Page.network && root.network-line != "": Text {
+                            text: root.network-line;
+                            color: Theme.muted;
+                            font-size: Theme.font-small;
+                            wrap: word-wrap;
+                            accessible-role: text;
+                            accessible-label: self.text;
+                        }
+                    }
+                    if root.has-duty: VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: root.duty-pinned ? @tr("Back to Auto") : @tr("Back to Auto now");
+                            // A node run by hand keeps its pin; a loan of ours can always end.
+                            enabled: (!root.read-only || !root.duty-pinned) && root.can-back-to-auto;
+                            clicked => {
+                                root.back-to-auto();
+                            }
                         }
                     }
                 }
-                VerticalLayout {
-                    alignment: center;
-                    Button {
-                        text: @tr("Got it");
-                        clicked => {
-                            root.unpinned-seen();
+                if root.duty-error != "": Band {
+                    tint: Theme.warn;
+                    Text {
+                        text: root.duty-error;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
+                }
+                if root.unpinned-text != "": Band {
+                    tint: Theme.accent;
+                    Text {
+                        text: root.unpinned-text;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: @tr("Pin it again");
+                            enabled: root.can-pin-again && !root.read-only;
+                            clicked => {
+                                root.pin-again();
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: @tr("Got it");
+                            clicked => {
+                                root.unpinned-seen();
+                            }
                         }
                     }
                 }
-            }
-            if root.page == Page.home && root.upgrade-model != "": Band {
-                tint: Theme.ok;
-                Text {
-                    text: root.upgrade-size == "" ? @tr("The network can use {}. To help, this PC has to download it.", root.upgrade-model)
-                        : @tr("The network can use {}. To help, this PC has to download up to {}.", root.upgrade-model, root.upgrade-size);
-                    color: Theme.text;
-                    wrap: word-wrap;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    accessible-role: text;
-                    accessible-label: self.text;
-                }
-                VerticalLayout {
-                    alignment: center;
-                    Button {
-                        text: @tr("Download");
-                        primary: true;
-                        clicked => {
-                            root.upgrade-answered(true);
+                if root.page == Page.home && root.upgrade-model != "": Band {
+                    tint: Theme.ok;
+                    Text {
+                        text: root.upgrade-size == "" ? @tr("The network can use {}. To help, this PC has to download it.", root.upgrade-model)
+                            : @tr("The network can use {}. To help, this PC has to download up to {}.", root.upgrade-model, root.upgrade-size);
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: @tr("Download");
+                            primary: true;
+                            clicked => {
+                                root.upgrade-answered(true);
+                            }
                         }
                     }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    Button {
-                        text: @tr("Not now");
-                        clicked => {
-                            root.upgrade-answered(false);
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: @tr("Not now");
+                            clicked => {
+                                root.upgrade-answered(false);
+                            }
                         }
                     }
                 }
@@ -496,6 +514,9 @@ export component AppWindow inherits Window {
             Rectangle {
                 vertical-stretch: 1;
                 if root.page == Page.home: HomePage {
+                    head-height: max(0px, sidebar.head-height - bands.preferred-height);
+                    foot-height: sidebar.foot-height;
+                    web-search: root.web-search;
                     deleting-id <=> root.home-deleting-id;
                     naming <=> root.home-naming;
                     data-state: root.data-state;
@@ -759,6 +780,11 @@ export component AppWindow inherits Window {
         page <=> root.page;
         downloads-active: root.downloads-active;
         update-waiting: root.check-updates && (root.update-version != "" || root.update-network != "");
+        new-chat => {
+            root.selected-agent = "";
+            root.chat-new();
+            root.page = Page.home;
+        }
     }
 
     // Over everything: nothing can be used until the question is answered.
@@ -774,6 +800,7 @@ export component AppWindow inherits Window {
     if root.startup-visible: StartupPage {
         rows: root.startup-rows;
         problem: root.startup-problem;
+        stopped: root.startup-stopped;
         load: root.startup-load;
         fraction: root.startup-fraction;
         skip => {

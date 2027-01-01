@@ -6,6 +6,12 @@ if not exist "%~dp0iamule.exe" (
   exit /b 1
 )
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" %*
+rem 2: the person gave up in the wizard, which said so.
+if "%errorlevel%"=="2" (
+  echo.
+  pause
+  exit /b 2
+)
 if errorlevel 1 (
   echo.
   echo The installation failed. See the message above.

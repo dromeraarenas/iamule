@@ -154,10 +154,43 @@ msgstr ""
 msgid "Delete chat: {}"
 msgstr ""
 
-msgid "Welcome to IAMule"
+msgid "Good morning"
 msgstr ""
 
-msgid "Type to start. The chat is saved on this computer, and whoever answers can read it."
+msgid "Good afternoon"
+msgstr ""
+
+msgid "Good evening"
+msgstr ""
+
+msgid "Where shall we start?"
+msgstr ""
+
+msgid "Summarize a document"
+msgstr ""
+
+msgid "Summarize this document."
+msgstr ""
+
+msgid "Explain a picture"
+msgstr ""
+
+msgid "Explain this picture to me."
+msgstr ""
+
+msgid "Search the internet"
+msgstr ""
+
+msgid "Search the internet: "
+msgstr ""
+
+msgid "Write an email"
+msgstr ""
+
+msgid "Help me write an email to "
+msgstr ""
+
+msgid "The chat is saved on this computer, and whoever answers can read it."
 msgstr ""
 
 msgid "Searched: {}"
@@ -361,7 +394,7 @@ msgstr ""
 msgid "Search the internet from the chat"
 msgstr ""
 
-msgid "Searches go from this computer to the chosen search engine (DuckDuckGo, or your SearXNG instance). Off by default."
+msgid "Searches go from this computer to the chosen search engine (DuckDuckGo, or your SearXNG instance). On from the start with Internet; with Local only, just if you turn it on."
 msgstr ""
 
 msgid "Your own SearXNG instance (optional)"

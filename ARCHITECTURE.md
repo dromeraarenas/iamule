@@ -67,6 +67,9 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
 - **Client and API**
   - `crates/iamule/src/client.rs`: network chat client (tokenizer, chat template, stops).
   - `crates/iamule/src/ask.rs`: `iamule ask` CLI command.
+  - `crates/iamule/src/term.rs`: what the output to a terminal may use: colours, width, language and the mule.
+  - `crates/iamule/src/screens.rs`: what the commands show a person at a terminal; to a pipe or a file they write the plain text of always.
+  - `crates/iamule/src/setup.rs`: the wizard of the terminal installers (`iamule setup`).
   - `crates/iamule/src/measure.rs`: where the time of an answer went, per node (`ask --local --measure`).
   - `crates/iamule/src/asker.rs`: lightweight client asking the network (`Asker::ask`, `Asker::ask_among_at`), within the PCs the saved level allows (`Level`, in `iamule-control`).
   - `crates/iamule/src/own_peers.rs`: the list of the owner's PCs, for closed questions.
@@ -198,8 +201,8 @@ Data: `crates/iamule/manifests/*.json` (32 manifests) and `crates/iamule/vocab/g
 
 ### `crates/iamule-desktop`
 
-- Source (`crates/iamule-desktop/src/*.rs`): `lib.rs`, `main.rs`, `agent_config.rs`, `agents.rs`, `attach.rs` (files attached to a question), `bridge.rs`, `chat.rs`, `chats.rs`, `client.rs`, `connection.rs`, `control.rs`, `downloads.rs` (what `GET /api/downloads` returns), `export.rs` (saving what the model wrote), `pdf.rs` (an answer as PDF, with the system's fonts), `pdftext.rs` (the text of a PDF, read by a child process of the app with limits of time and memory), `preview.rs` (opening HTML and SVG in a sandboxed frame), `questions.rs` (the window that asks about held tool calls, and the thread that polls for them), `scope.rs` (who may receive a question: what the window shows and says about it), `i18n.rs`, `instance.rs`, `library.rs`, `session.rs`, `settings.rs`, `status.rs`, `testserver.rs`, `update.rs`, `view.rs`; `i18n.rs` reads the gettext catalogues in `lang/` that Slint bundles too.
-- UI (`crates/iamule-desktop/ui/*.slint`): `about`, `agents`, `app`, `chat`, `downloads`, `empty`, `folder_hint`, `home`, `models`, `network`, `question`, `settings`, `sidebar`, `simple`, `theme`.
+- Source (`crates/iamule-desktop/src/*.rs`): `lib.rs`, `main.rs`, `agent_config.rs`, `agents.rs`, `attach.rs` (files attached to a question), `bridge.rs`, `chat.rs`, `chats.rs`, `client.rs`, `connection.rs`, `control.rs`, `downloads.rs` (what `GET /api/downloads` returns), `export.rs` (saving what the model wrote), `pdf.rs` (an answer as PDF, with the system's fonts), `pdftext.rs` (the text of a PDF, read by a child process of the app with limits of time and memory), `preview.rs` (opening HTML and SVG in a sandboxed frame), `questions.rs` (the window that asks about held tool calls, and the thread that polls for them), `season.rs` (the time of the year and of the day, for the cover of an empty chat), `scope.rs` (who may receive a question: what the window shows and says about it), `i18n.rs`, `instance.rs`, `library.rs`, `session.rs`, `settings.rs`, `status.rs`, `testserver.rs`, `update.rs`, `view.rs`; `i18n.rs` reads the gettext catalogues in `lang/` that Slint bundles too.
+- UI (`crates/iamule-desktop/ui/*.slint`): `about`, `agents`, `app`, `chat`, `cover`, `downloads`, `empty`, `folder_hint`, `home`, `models`, `network`, `question`, `settings`, `sidebar`, `simple`, `startup`, `theme`, `welcome`.
 - Build and tests: `crates/iamule-desktop/build.rs`, `crates/iamule-desktop/tests/{catalogues,chat_real,exe_icon,icons,opencode_real,questions,theme,ui,ui_language,ui_settings}.rs`.
 
 ## Request flow

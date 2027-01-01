@@ -23,13 +23,18 @@ https://github.com/TadeuszWolfGang/Rusopus, MIT or Apache-2.0, a port of
 libopus, which is BSD-3-Clause; modified: its debugging code is removed) is used
 here under Apache-2.0, whose text is in that directory.
 
+The desktop app is distributed with the Bitter typeface (semi-bold), unmodified,
+Copyright 2011 The Bitter Project Authors (https://github.com/solmatas/BitterPro),
+under the SIL Open Font License 1.1, whose text is in
+crates/iamule-desktop/ui/fonts/OFL.txt.
+
 Speech-to-text also uses `symphonia` (MPL-2.0), unmodified; its source is at
 https://github.com/pdeljanov/Symphonia
 
 PDF text: the desktop app reads attached PDF files with pdf-extract (MIT) over
 lopdf (MIT). It writes PDF files with krilla (MIT OR Apache-2.0), using fontdb
 (MIT) and ttf-parser (MIT OR Apache-2.0) to find and measure the fonts of the
-system; no font is shipped.
+system.
 Speech-to-text uses `opus-decoder` (MIT/Apache-2.0) and `symphonia` (MPL-2.0);
 their licenses are available from crates.io and in the Cargo registry cache.
 

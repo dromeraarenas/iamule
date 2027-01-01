@@ -154,11 +154,44 @@ msgstr "Copiar chat"
 msgid "Delete chat: {}"
 msgstr "Borrar chat: {}"
 
-msgid "Welcome to IAMule"
-msgstr "Te damos la bienvenida a IAMule"
+msgid "Good morning"
+msgstr "Buenos días"
 
-msgid "Type to start. The chat is saved on this computer, and whoever answers can read it."
-msgstr "Escribe para empezar. El chat se guarda en este equipo, y quien responda puede leerlo."
+msgid "Good afternoon"
+msgstr "Buenas tardes"
+
+msgid "Good evening"
+msgstr "Buenas noches"
+
+msgid "Where shall we start?"
+msgstr "¿Por dónde empezamos?"
+
+msgid "Summarize a document"
+msgstr "Resumir un documento"
+
+msgid "Summarize this document."
+msgstr "Resume este documento."
+
+msgid "Explain a picture"
+msgstr "Explicar una imagen"
+
+msgid "Explain this picture to me."
+msgstr "Explícame esta imagen."
+
+msgid "Search the internet"
+msgstr "Buscar en internet"
+
+msgid "Search the internet: "
+msgstr "Busca en internet: "
+
+msgid "Write an email"
+msgstr "Escribir un correo"
+
+msgid "Help me write an email to "
+msgstr "Ayúdame a escribir un correo para "
+
+msgid "The chat is saved on this computer, and whoever answers can read it."
+msgstr "El chat se guarda en este equipo, y quien responda puede leerlo."
 
 msgid "Searched: {}"
 msgstr "Buscado: {}"
@@ -361,8 +394,8 @@ msgstr "El chat envía tu sistema, CPU, RAM y GPU a quien responda. Apagado por 
 msgid "Search the internet from the chat"
 msgstr "Buscar en internet desde el chat"
 
-msgid "Searches go from this computer to the chosen search engine (DuckDuckGo, or your SearXNG instance). Off by default."
-msgstr "Las búsquedas salen de este equipo hacia el buscador elegido (DuckDuckGo, o tu instancia SearXNG). Apagado por defecto."
+msgid "Searches go from this computer to the chosen search engine (DuckDuckGo, or your SearXNG instance). On from the start with Internet; with Local only, just if you turn it on."
+msgstr "Las búsquedas salen de este equipo hacia el buscador elegido (DuckDuckGo, o tu instancia SearXNG). Con Internet viene encendido; con Solo local, solo si lo enciendes tú."
 
 msgid "Your own SearXNG instance (optional)"
 msgstr "Instancia SearXNG propia (opcional)"

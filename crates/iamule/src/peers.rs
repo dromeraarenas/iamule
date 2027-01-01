@@ -905,6 +905,7 @@ impl PeerTable {
                         Some(holdings) => describe(holdings.as_ref()),
                         None => "(has not said what it holds yet)".into(),
                     },
+                    "holds": entry.holdings.as_ref().map(|h| holds_json(h.as_ref())),
                 })
             })
             .collect();
@@ -935,6 +936,7 @@ impl PeerTable {
             "model": network.lines().next().unwrap_or_default(),
             "network": network,
             "serving": describe_with_gpu(holdings, &self.own_gpu, &self.own_gpu_trunk),
+            "holds": holds_json(holdings),
             "preparing": self.preparing,
             "no_room": self.no_room,
             "contribution": {
@@ -967,6 +969,22 @@ impl PeerTable {
             Err(e) => tracing::debug!("could not render the status JSON: {e}"),
         }
     }
+}
+
+/// The model a node holds layers of, and which: what `iamule status` draws.
+fn holds_json(holdings: Option<&Holdings>) -> Value {
+    let layers: Vec<[u32; 2]> = holdings.map_or_else(Vec::new, |h| {
+        (h.tramos.iter().filter(|t| t.trunk).map(|t| &t.layers))
+            .chain(&h.disk)
+            .map(|layers| [layers.start, layers.end])
+            .collect()
+    });
+    json!({
+        "model": holdings.map_or("", |h| h.model.as_str()),
+        "layers": layers,
+        "helps": holdings.is_some_and(|h| h.tramos.iter().any(|t| !t.trunk)),
+        "taking": holdings.is_some_and(|h| !h.taking.is_empty() || !h.disk_taking.is_empty()),
+    })
 }
 
 /// Node `me` holding `holdings`, as its own chains see it: at no distance.

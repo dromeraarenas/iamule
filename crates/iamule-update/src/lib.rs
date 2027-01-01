@@ -589,8 +589,7 @@ fn installer_at(
 
 #[cfg(windows)]
 fn installer_command(script: &Path, options: &InstallerOptions) -> Command {
-    // The system's own PowerShell, not whatever `powershell` the PATH finds first.
-    let mut command = Command::new(system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe"));
+    let mut command = Command::new(powershell());
     command
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(script)
@@ -624,6 +623,12 @@ fn installer_command(script: &Path, options: &InstallerOptions) -> Command {
         command.arg("--no-launch");
     }
     command
+}
+
+/// The system's own PowerShell, not whatever `powershell` the PATH finds first.
+#[cfg(windows)]
+pub fn powershell() -> PathBuf {
+    system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe")
 }
 
 /// The Windows system folder (System32), as the system says it.

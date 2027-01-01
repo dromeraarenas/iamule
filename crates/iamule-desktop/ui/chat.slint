@@ -2,7 +2,7 @@ import { Button, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icon } from "icon.slint";
 import { NameInput } from "agents.slint";
-import { EmptyState } from "empty.slint";
+import { Cover, CoverImage, Chip } from "cover.slint";
 import { Action, Bar } from "models.slint";
 import { Hint } from "sidebar.slint";
 import { Composer, LoadBar, RoundButton } from "composer.slint";
@@ -539,6 +539,8 @@ component ModelPicker inherits Rectangle {
 
 // The open chat: its messages, the model it talks to and the box to write in.
 export component ChatPanel inherits Rectangle {
+    // The web search is on: it is suggested.
+    in property <bool> web-search;
     in property <[ChatMessageRow]> messages;
     // The whole chat as text, for "Copiar chat".
     in property <string> transcript;
@@ -662,6 +664,24 @@ export component ChatPanel inherits Rectangle {
         }
     }
 
+    // An empty chat: the cover of the season, a greeting and where to start.
+    property <bool> fresh: root.messages.length == 0 && root.queue.length == 0 && !root.busy && ChatModelState.waiting == "";
+    // As wide as the panel, without leaving the box and the greeting without room.
+    property <length> cover-height: max(0px, min(root.width / Cover.ratio, root.height - 340px, root.height * 0.5));
+    // What the person was already writing stays.
+    function suggest(text: string) {
+        if (message.text == "") {
+            message.text = text;
+        }
+        message.take-focus();
+    }
+    if root.fresh: CoverImage {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.cover-height;
+    }
+
     // Esc closes the selector wherever the focus is inside the chat.
     FocusScope {
       capture-key-pressed(event) => {
@@ -677,89 +697,8 @@ export component ChatPanel inherits Rectangle {
         HorizontalLayout {
             // Over the rest, so that the hints of its icons are not covered.
             z: 1;
+            height: 28px;
             spacing: Theme.space-m;
-            VerticalLayout {
-                alignment: center;
-                horizontal-stretch: 0;
-                Rectangle {
-                    height: 38px;
-                    background: closed-touch.has-hover ? Theme.hover : Theme.surface;
-                    border-color: closed-focus.has-focus ? Theme.accent : Theme.border;
-                    border-width: 1px;
-                    border-radius: Theme.radius-m;
-                    accessible-role: button;
-                    accessible-label: @tr("Chat model");
-                    accessible-value: ChatModelState.current.label;
-                    accessible-description: ChatModelState.current.sub == "" ? ChatModelState.current.help : ChatModelState.current.sub + " · " + ChatModelState.current.help;
-                    accessible-action-default => {
-                        root.open-picker();
-                    }
-                    HorizontalLayout {
-                        padding-left: Theme.space-m;
-                        padding-right: Theme.space-m;
-                        spacing: Theme.space-s;
-                        Text {
-                            text: ChatModelState.current.label;
-                            color: ChatModelState.current.bar == 2 ? Theme.muted : Theme.text;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                            max-width: 320px;
-                            overflow: elide;
-                            accessible-role: none;
-                        }
-                        if ChatModelState.current.percent != "": Text {
-                            text: ChatModelState.current.percent;
-                            color: Theme.muted;
-                            font-size: Theme.font-small;
-                            vertical-alignment: center;
-                            accessible-role: progress-indicator;
-                            accessible-label: @tr("Download of {}", ChatModelState.current.label);
-                            accessible-value: ChatModelState.current.percent;
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            Icon {
-                                source: @image-url("icons/chevron.svg");
-                                colorize: Theme.muted;
-                                size: 18px;
-                            }
-                        }
-                    }
-                    closed-focus := FocusScope {
-                        width: 0px;
-                        key-pressed(event) => {
-                            if (event.text == Key.Return || event.text == " ") {
-                                root.open-picker();
-                                return accept;
-                            }
-                            reject
-                        }
-                    }
-                    closed-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            root.open-picker();
-                        }
-                    }
-                }
-            }
-            if root.duty-line != "": VerticalLayout {
-                alignment: center;
-                IconButton {
-                    label: root.duty-pinned ? @tr("Back to Auto") : @tr("Back to Auto now");
-                    hint: self.label + " · " + root.duty-line;
-                    hint-from-left: true;
-                    tabbable: true;
-                    icon: @image-url("icons/undo.svg");
-                    tint: root.duty-pinned ? Theme.warn : Theme.accent;
-                    hint-below: true;
-                    enabled: root.duty-enabled;
-                    accessible-description: root.duty-line;
-                    pressed => {
-                        root.back-to-auto();
-                    }
-                }
-            }
             Rectangle {
                 horizontal-stretch: 1;
             }
@@ -840,22 +779,6 @@ export component ChatPanel inherits Rectangle {
                 }
             }
         }
-        if root.picking: ModelPicker {
-            // Its help floats over the messages.
-            z: 1;
-            room: max(220px, root.height - 300px);
-            rows: root.model-rows;
-            current: root.model-index;
-            query(text) => {
-                root.model-query(text);
-            }
-            choose(index) => {
-                root.choose(index);
-            }
-            close => {
-                root.picking = false;
-            }
-        }
         if ChatModelState.missing != "": Text {
             text: ChatModelState.missing;
             color: Theme.warn;
@@ -898,9 +821,65 @@ export component ChatPanel inherits Rectangle {
         }
         Rectangle {
             vertical-stretch: 1;
-            if root.messages.length == 0 && root.queue.length == 0 && !root.busy && ChatModelState.waiting == "": EmptyState {
-                title: @tr("Welcome to IAMule");
-                body: @tr("Type to start. The chat is saved on this computer, and whoever answers can read it.");
+            if root.fresh: VerticalLayout {
+                // Without room under the picture (the list of models is open), nothing is said.
+                visible: parent.height >= self.y + self.height;
+                y: max(0px, root.cover-height - parent.y);
+                height: self.preferred-height;
+                padding-top: Theme.space-m;
+                spacing: Theme.space-s;
+                Text {
+                    text: Cover.greeting;
+                    color: Theme.text;
+                    font-family: Theme.font-display;
+                    font-size: Theme.font-greeting;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: @tr("Where shall we start?");
+                    color: Theme.muted;
+                    font-size: Theme.font-title;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    padding-top: Theme.space-s;
+                    spacing: Theme.space-m;
+                    alignment: center;
+                    Chip {
+                        text: @tr("Summarize a document");
+                        clicked => {
+                            root.suggest(@tr("Summarize this document."));
+                            root.attach();
+                        }
+                    }
+                    if ChatModelState.images: Chip {
+                        text: @tr("Explain a picture");
+                        clicked => {
+                            root.suggest(@tr("Explain this picture to me."));
+                            ChatModelState.attach-only(1);
+                        }
+                    }
+                    if root.web-search: Chip {
+                        text: @tr("Search the internet");
+                        clicked => {
+                            root.suggest(@tr("Search the internet: "));
+                        }
+                    }
+                    if !root.web-search: Chip {
+                        text: @tr("Write an email");
+                        clicked => {
+                            root.suggest(@tr("Help me write an email to "));
+                        }
+                    }
+                }
+                Text {
+                    text: @tr("The chat is saved on this computer, and whoever answers can read it.");
+                    color: Theme.muted;
+                    font-size: Theme.font-small;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
             }
             list := ScrollView {
                 changed viewport-y => {
@@ -1315,13 +1294,29 @@ export component ChatPanel inherits Rectangle {
                 root.see-downloads();
             }
         }
+        if root.picking: ModelPicker {
+            // Its help floats over what is above.
+            z: 1;
+            room: max(220px, root.height - 300px);
+            rows: root.model-rows;
+            current: root.model-index;
+            query(text) => {
+                root.model-query(text);
+            }
+            choose(index) => {
+                root.choose(index);
+            }
+            close => {
+                root.picking = false;
+            }
+        }
         Rectangle {
             // As tall as what is written, not a share of the empty chat above.
             height: writer.preferred-height;
             background: Theme.surface;
             border-width: 1px;
             border-color: message.focused ? Theme.accent : Theme.border;
-            border-radius: Theme.radius-l;
+            border-radius: Theme.radius-xl;
             // A press anywhere in the box writes in it.
             TouchArea {
                 mouse-cursor: text;
@@ -1329,72 +1324,151 @@ export component ChatPanel inherits Rectangle {
                     message.take-focus();
                 }
             }
-            writer := HorizontalLayout {
-                padding: Theme.space-s;
-                padding-left: Theme.space-m;
-                spacing: Theme.space-s;
-                VerticalLayout {
-                    alignment: end;
-                    padding-bottom: Theme.space-xs;
-                    HorizontalLayout {
-                        spacing: Theme.space-s;
+            writer := VerticalLayout {
+                padding: Theme.space-m;
+                padding-left: Theme.space-l;
+                spacing: Theme.space-m;
+                message := Composer {
+                    label: @tr("Message");
+                    placeholder: @tr("Write…");
+                    accepted => {
+                        root.submit();
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-m;
+                    VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            spacing: Theme.space-s;
+                            IconButton {
+                                label: @tr("Attach text, code, PDF, image, audio and video files");
+                                hint: @tr("Attach");
+                                hint-from-left: true;
+                                tabbable: true;
+                                icon: @image-url("icons/attach.svg");
+                                pressed => {
+                                    root.attach();
+                                }
+                            }
+                            IconButton {
+                                label: ChatModelState.images ? @tr("Attach images") : @tr("This model does not understand images");
+                                tabbable: true;
+                                icon: @image-url("icons/image.svg");
+                                enabled: ChatModelState.images;
+                                pressed => {
+                                    ChatModelState.attach-only(1);
+                                }
+                            }
+                            // Turned into text on this PC, so every model takes it.
+                            IconButton {
+                                label: @tr("Attach audio");
+                                tabbable: true;
+                                icon: @image-url("icons/audio.svg");
+                                pressed => {
+                                    ChatModelState.attach-only(2);
+                                }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            height: 34px;
+                            background: closed-touch.has-hover ? Theme.hover : Theme.background;
+                            border-color: closed-focus.has-focus ? Theme.accent : Theme.border;
+                            border-width: 1px;
+                            border-radius: self.height / 2;
+                            accessible-role: button;
+                            accessible-label: @tr("Chat model");
+                            accessible-value: ChatModelState.current.label;
+                            accessible-description: ChatModelState.current.sub == "" ? ChatModelState.current.help : ChatModelState.current.sub + " · " + ChatModelState.current.help;
+                            accessible-action-default => {
+                                root.open-picker();
+                            }
+                            HorizontalLayout {
+                                padding-left: Theme.space-m;
+                                padding-right: Theme.space-m;
+                                spacing: Theme.space-s;
+                                Text {
+                                    text: ChatModelState.current.label;
+                                    color: ChatModelState.current.bar == 2 ? Theme.muted : Theme.text;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    max-width: 320px;
+                                    overflow: elide;
+                                    accessible-role: none;
+                                }
+                                if ChatModelState.current.percent != "": Text {
+                                    text: ChatModelState.current.percent;
+                                    color: Theme.muted;
+                                    font-size: Theme.font-small;
+                                    vertical-alignment: center;
+                                    accessible-role: progress-indicator;
+                                    accessible-label: @tr("Download of {}", ChatModelState.current.label);
+                                    accessible-value: ChatModelState.current.percent;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Icon {
+                                        source: @image-url("icons/chevron.svg");
+                                        colorize: Theme.muted;
+                                        size: 18px;
+                                    }
+                                }
+                            }
+                            closed-focus := FocusScope {
+                                width: 0px;
+                                key-pressed(event) => {
+                                    if (event.text == Key.Return || event.text == " ") {
+                                        root.open-picker();
+                                        return accept;
+                                    }
+                                    reject
+                                }
+                            }
+                            closed-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.open-picker();
+                                }
+                            }
+                        }
+                    }
+                    if root.duty-line != "": VerticalLayout {
+                        alignment: center;
                         IconButton {
-                            label: @tr("Attach text, code, PDF, image, audio and video files");
-                            hint: @tr("Attach");
+                            label: root.duty-pinned ? @tr("Back to Auto") : @tr("Back to Auto now");
+                            hint: self.label + " · " + root.duty-line;
                             hint-from-left: true;
                             tabbable: true;
-                            icon: @image-url("icons/attach.svg");
+                            icon: @image-url("icons/undo.svg");
+                            tint: root.duty-pinned ? Theme.warn : Theme.accent;
+                            enabled: root.duty-enabled;
+                            accessible-description: root.duty-line;
                             pressed => {
-                                root.attach();
-                            }
-                        }
-                        IconButton {
-                            label: ChatModelState.images ? @tr("Attach images") : @tr("This model does not understand images");
-                            tabbable: true;
-                            icon: @image-url("icons/image.svg");
-                            enabled: ChatModelState.images;
-                            pressed => {
-                                ChatModelState.attach-only(1);
-                            }
-                        }
-                        // Turned into text on this PC, so every model takes it.
-                        IconButton {
-                            label: @tr("Attach audio");
-                            tabbable: true;
-                            icon: @image-url("icons/audio.svg");
-                            pressed => {
-                                ChatModelState.attach-only(2);
+                                root.back-to-auto();
                             }
                         }
                     }
-                }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
-                    // The same air above and below, with one line or eight.
-                    padding-top: Theme.space-s;
-                    padding-bottom: Theme.space-s;
-                    message := Composer {
-                        label: @tr("Message");
-                        placeholder: @tr("Write…");
-                        accepted => {
-                            root.submit();
-                        }
+                    Rectangle {
+                        horizontal-stretch: 1;
                     }
-                }
-                VerticalLayout {
-                    alignment: end;
-                    // Stop while an answer comes, written text or not: Enter queues it.
-                    RoundButton {
-                        property <bool> stops: root.busy || root.queued;
-                        label: self.stops ? @tr("Stop") : @tr("Send");
-                        stop: self.stops;
-                        enabled: self.stops || (message.text != "" && !ChatModelState.reading);
-                        pressed => {
-                            if (!self.stops) {
-                                root.submit();
-                            } else if (!root.just-sent) {
-                                root.stop();
+                    VerticalLayout {
+                        alignment: end;
+                        // Stop while an answer comes, written text or not: Enter queues it.
+                        RoundButton {
+                            property <bool> stops: root.busy || root.queued;
+                            label: self.stops ? @tr("Stop") : @tr("Send");
+                            stop: self.stops;
+                            enabled: self.stops || (message.text != "" && !ChatModelState.reading);
+                            pressed => {
+                                if (!self.stops) {
+                                    root.submit();
+                                } else if (!root.just-sent) {
+                                    root.stop();
+                                }
                             }
                         }
                     }

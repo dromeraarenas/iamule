@@ -46,6 +46,12 @@ pub fn read_on(file: &Path) -> bool {
         .eq_ignore_ascii_case("on")
 }
 
+/// What the person chose about searching the web from the chat; `None` if they never did:
+/// then Internet searches, and Local mode, which only talks to their network, does not.
+pub fn read_search(file: &Path) -> Option<bool> {
+    file.exists().then(|| read_on(file))
+}
+
 /// The SearXNG instance the person saved; `None` for none (DuckDuckGo).
 pub fn read_searxng(file: &Path) -> Option<String> {
     let text = fs::read_to_string(file).ok()?;
@@ -314,6 +320,16 @@ mod tests {
             fs::write(&file, text).unwrap();
             assert_eq!(read_on(&file), on, "{text:?}");
         }
+    }
+
+    #[test]
+    fn the_search_choice_is_none_until_it_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_search(&dir.path().join("missing")), None);
+        let (_dir, file) = read_with("off");
+        assert_eq!(read_search(&file), Some(false));
+        let (_dir, file) = read_with("on");
+        assert_eq!(read_search(&file), Some(true));
     }
 
     #[test]

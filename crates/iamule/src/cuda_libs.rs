@@ -236,7 +236,7 @@ pub fn ensure_libs(
         human(total),
         dir.display()
     );
-    if !assume_yes && !models::confirm("Download now? [Y/n] ")? {
+    if !assume_yes && !models::confirm_download()? {
         return Ok(false);
     }
     let why = Why::new(Purpose::Libraries, gpu);

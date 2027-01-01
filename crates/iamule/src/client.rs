@@ -304,7 +304,7 @@ pub(crate) fn ensure_pieces(
         models::human(bytes),
         store.dir().display()
     );
-    if !assume_yes && !models::confirm("Download now? [Y/n] ")? {
+    if !assume_yes && !models::confirm_download()? {
         return Ok(false);
     }
     for id in missing {

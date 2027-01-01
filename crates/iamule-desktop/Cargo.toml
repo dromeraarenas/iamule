@@ -21,6 +21,8 @@ update-test = ["iamule-update/update-test"]
 
 [dependencies]
 anyhow = "1.0.104"
+# The local date and hour, for the home screen; Slint already brings it.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 iamule-control = { path = "../iamule-control" }
 iamule-update = { path = "../iamule-update" }
 fontdb = "0.23"
